@@ -2,7 +2,7 @@
 
 use futures::Stream;
 use futures::StreamExt;
-use rewrite_core::{Database, DomBroadcast, NodeId, Parser, Specificity, Subscriptions};
+use rewrite_core::{Database, DomBroadcast, NodeId, Parser, Subscriptions};
 use rewrite_css::{CssParser, ParsedRule, Styler};
 use rewrite_html::{DomTree, DomUpdate, HtmlParser, NodeData};
 use std::sync::Arc;
@@ -28,17 +28,15 @@ impl<'br> Page<'br> {
     pub fn new(
         runtime: &'br Runtime,
         tree: Arc<DomTree>,
+        db: Arc<Database>,
         styler: Arc<Styler>,
         subscriptions: Arc<Subscriptions>,
     ) -> Self {
-        let database = Arc::new(Database::new(tree.clone()));
-
-        // Register the database as a subscriber so it receives all
-        // property notifications from the Styler.
-        subscriptions.add_subscriber(Box::new(DatabaseSubscriber(database.clone())));
-
+        // The Styler writes resolved properties directly into the database
+        // (and only broadcasts to layout subscribers when a value actually
+        // changes), so the database no longer needs to be a subscriber.
         Self {
-            db: database,
+            db,
             tree,
             styler,
             subscriptions,
@@ -190,23 +188,5 @@ fn is_style_element(tree: &DomTree, node: NodeId) -> bool {
     match tree.get_node(node) {
         Some(NodeData::Element { tag, .. }) => tree.interner.resolve(tag) == "style",
         _ => false,
-    }
-}
-
-/// Subscriber wrapper that feeds CSS property notifications into the `Database`.
-struct DatabaseSubscriber(Arc<Database>);
-
-impl rewrite_core::Subscriber for DatabaseSubscriber {
-    fn on_property(&self, node: rewrite_core::NodeId, property: &rewrite_css::Property<'static>) {
-        // Store with INLINE specificity — the Styler already resolved the
-        // cascade, so the property we receive here is the current winner
-        // and should always overwrite any previous value.
-        self.0
-            .set_property(node, property.clone(), Specificity::INLINE);
-    }
-
-    fn on_dom(&self, _update: DomBroadcast) {
-        // DOM structure is handled by the tree itself; the Database
-        // discovers parent relationships lazily via TreeAccess.
     }
 }

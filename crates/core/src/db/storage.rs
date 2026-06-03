@@ -154,8 +154,14 @@ impl Database {
         prop_id: PropertyId<'static>,
     ) -> Option<Property<'static>> {
         // CSS spec: border-width computes to 0 when border-style is none.
-        if is_border_width_prop(&prop_id) && !self.has_border_style(node, &prop_id) {
-            return None;
+        // The border-width value therefore depends on the border-style; record
+        // that read so a border-style change invalidates the width read (the
+        // gating happens here, bypassing the styler's `get_property`).
+        if is_border_width_prop(&prop_id) {
+            crate::record_css_read(node, &border_style_for_width(&prop_id));
+            if !self.has_border_style(node, &prop_id) {
+                return None;
+            }
         }
 
         let group = classify(&prop_id)?;

@@ -241,6 +241,15 @@ fn flex_item_main_dispatch_query(
         _ => return None,
     };
 
+    // This dispatch only yields a main-axis imperative while `axis` actually
+    // is the main axis for the *current* direction. The formula is selected
+    // for a fixed axis, but the direction is read at resolution time and may
+    // have changed since (e.g. `flex-direction: row` → `column` during load):
+    // the entry is now de-selected, so there is no main-axis value for it.
+    if !is_main_axis(axis, direction) {
+        return None;
+    }
+
     Some(flex_item_main_imperative(
         direction,
         axis,

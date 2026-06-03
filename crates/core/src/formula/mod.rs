@@ -19,9 +19,10 @@
 mod macros;
 mod resolver;
 
-pub use resolver::{ResolveContext, StylerAccess};
+pub use resolver::{LayoutEnv, ResolveContext, StylerAccess, css_sentinel, record_css_read};
 
 use lightningcss::properties::PropertyId;
+use std::ptr::from_ref;
 
 use crate::{MultiRelationship, NodeId, SingleRelationship, Subpixel};
 
@@ -308,6 +309,42 @@ pub enum FormulaDependency {
     None,
 }
 
+/// Compact bitset of formula dependency types.
+///
+/// Used by `Formula::dependency_flags()` to efficiently represent the
+/// union of all dependency types in a formula tree (including `BinOp`
+/// operands).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DependencyFlags(u8);
+
+impl DependencyFlags {
+    pub const SELF_CSS: Self = Self(1 << 0);
+    pub const PARENT: Self = Self(1 << 1);
+    pub const CHILDREN: Self = Self(1 << 2);
+    pub const SIBLINGS: Self = Self(1 << 3);
+    pub const VIEWPORT: Self = Self(1 << 4);
+
+    /// All dependency types set.
+    pub const ALL: Self = Self(0b0001_1111);
+
+    pub const fn empty() -> Self {
+        Self(0)
+    }
+
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// Returns true if any bit in `other` is also set in `self`.
+    pub const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+
+    pub fn insert(&mut self, other: DependencyFlags) {
+        self.0 = self.0 | other.0;
+    }
+}
+
 impl Formula {
     /// Collect all CSS property IDs that this formula reads.
     ///
@@ -357,7 +394,17 @@ impl Formula {
         }
     }
 
-    /// Check if this formula depends on a specific CSS property.
+    /// Check if this formula reads a specific CSS property on the current node.
+    ///
+    /// Only returns `true` for formulas that directly read `prop_id` via
+    /// `CssValue`/`CssValueOrDefault`, or `BinOp`s containing such reads.
+    /// `Related(Parent/PrevSibling/...)` and `Aggregate` read from OTHER
+    /// nodes, not the current node, so they return `false` — changes to
+    /// those nodes are handled by propagation, not by per-node property
+    /// refresh.
+    ///
+    /// `Related(Self_, ...)` returns `true` conservatively since the
+    /// query function may return a formula that reads the current node.
     pub fn depends_on_css_property(&self, prop_id: &PropertyId<'static>) -> bool {
         match self {
             Formula::CssValue(p) | Formula::CssValueOrDefault(p, _) => p == prop_id,
@@ -378,80 +425,145 @@ impl Formula {
                     || params.gap.depends_on_css_property(prop_id)
                     || params.line_gap.depends_on_css_property(prop_id)
             }
-            // These don't read CSS properties directly, but Related/Aggregate
-            // might through their query functions - we can't know statically
-            Formula::Related(_, _) | Formula::Aggregate(_, _) | Formula::Imperative(_) => {
-                // Conservative: assume they might depend on any property
-                true
+            // Related(Self_) might read self CSS via query function.
+            // Related(Parent/PrevSibling/BlockContainer) reads OTHER nodes.
+            Formula::Related(rel, _) => {
+                matches!(rel, SingleRelationship::Self_)
             }
-            Formula::Constant(_)
-            | Formula::ViewportWidth
-            | Formula::ViewportHeight
-            | Formula::InlineMeasure(_, _) => false,
+            // Aggregate/Imperative read other nodes — handled by propagation.
+            Formula::Aggregate(_, _) | Formula::Imperative(_) => false,
+            // InlineMeasure reads font properties (font-size, font-family,
+            // font-weight, font-style) indirectly via measure_text().
+            // Report dependency on these so text is re-measured when they change.
+            Formula::InlineMeasure(_, _) => matches!(
+                prop_id,
+                PropertyId::FontSize
+                    | PropertyId::FontFamily
+                    | PropertyId::FontWeight
+                    | PropertyId::FontStyle
+                    | PropertyId::LineHeight
+            ),
+            Formula::Constant(_) | Formula::ViewportWidth | Formula::ViewportHeight => false,
         }
     }
 
-    /// Returns what this formula depends on.
+    /// Collect pointers of all sub-formulas that read a CSS property.
     ///
-    /// This is used to determine which nodes need re-resolution when
-    /// a node is added or a property changes.
-    pub fn dependencies(&self) -> &'static [FormulaDependency] {
+    /// Walks the formula tree and collects `self` plus any sub-formulas
+    /// where `depends_on_css_property` is true. These are the cache
+    /// entries that become stale when the property changes.
+    pub fn collect_stale_ptrs_for_css(
+        &'static self,
+        prop_id: &PropertyId<'static>,
+        out: &mut Vec<usize>,
+    ) {
+        if !self.depends_on_css_property(prop_id) {
+            return;
+        }
+        out.push(from_ref(self) as usize);
+        if let Formula::BinOp(_, lhs, rhs) = self {
+            lhs.collect_stale_ptrs_for_css(prop_id, out);
+            rhs.collect_stale_ptrs_for_css(prop_id, out);
+        }
+    }
+
+    /// Collect pointers of all sub-formulas that have a given dependency.
+    ///
+    /// Used during propagation: when a parent's value changes, collect
+    /// child formulas with `PARENT` dependency so only those are
+    /// refreshed.
+    pub fn collect_stale_ptrs_for_dep(&'static self, dep: DependencyFlags, out: &mut Vec<usize>) {
+        if !self.dependency_flags().intersects(dep) {
+            return;
+        }
+        out.push(from_ref(self) as usize);
+        if let Formula::BinOp(_, lhs, rhs) = self {
+            lhs.collect_stale_ptrs_for_dep(dep, out);
+            rhs.collect_stale_ptrs_for_dep(dep, out);
+        }
+    }
+
+    /// Collect the dependency types for this formula into a flags set.
+    ///
+    /// Walks the formula tree recursively. For `BinOp`, collects the
+    /// union of both operands' dependencies. Returns a compact bitset
+    /// so callers can test individual dependency types.
+    pub fn dependency_flags(&self) -> DependencyFlags {
+        let mut flags = DependencyFlags::empty();
+        self.collect_dependency_flags(&mut flags);
+        flags
+    }
+
+    /// Recursive helper for `dependency_flags`.
+    fn collect_dependency_flags(&self, flags: &mut DependencyFlags) {
         match self {
-            Formula::Constant(_) => &[FormulaDependency::None],
-            Formula::ViewportWidth | Formula::ViewportHeight => &[FormulaDependency::Viewport],
+            Formula::Constant(_) => {}
+            Formula::ViewportWidth | Formula::ViewportHeight => {
+                flags.insert(DependencyFlags::VIEWPORT);
+            }
             Formula::CssValue(_) | Formula::CssValueOrDefault(_, _) => {
-                &[FormulaDependency::SelfCss]
+                flags.insert(DependencyFlags::SELF_CSS);
             }
             Formula::Related(rel, _) => match rel {
                 SingleRelationship::Parent | SingleRelationship::BlockContainer => {
-                    &[FormulaDependency::Parent]
+                    flags.insert(DependencyFlags::PARENT);
                 }
-                SingleRelationship::Self_ => &[FormulaDependency::SelfCss],
-                SingleRelationship::PrevSibling => &[FormulaDependency::Siblings],
+                SingleRelationship::Self_ => {
+                    // Related(Self_, query_fn) calls a query function that may
+                    // inspect parent display, siblings, etc. Conservatively
+                    // include PARENT since local_offset_query and size_query
+                    // check parent's display to determine layout mode.
+                    flags.insert(DependencyFlags::SELF_CSS);
+                    flags.insert(DependencyFlags::PARENT);
+                }
+                SingleRelationship::PrevSibling => {
+                    flags.insert(DependencyFlags::SIBLINGS);
+                }
             },
             Formula::Aggregate(_, list) => {
                 let FormulaList::Related(rel, _) = list;
                 match rel {
                     MultiRelationship::Children | MultiRelationship::OrderedChildren => {
-                        &[FormulaDependency::Children]
+                        flags.insert(DependencyFlags::CHILDREN);
                     }
                     MultiRelationship::PrevSiblings
                     | MultiRelationship::NextSiblings
                     | MultiRelationship::OrderedPrevSiblings
-                    | MultiRelationship::Siblings => &[FormulaDependency::Siblings],
+                    | MultiRelationship::Siblings => {
+                        flags.insert(DependencyFlags::SIBLINGS);
+                    }
                 }
             }
             Formula::BinOp(_, lhs, rhs) => {
-                // For binop, we'd need to combine dependencies - simplified for now
-                let _ = (lhs, rhs);
-                &[
-                    FormulaDependency::SelfCss,
-                    FormulaDependency::Parent,
-                    FormulaDependency::Children,
-                    FormulaDependency::Siblings,
-                ]
+                lhs.collect_dependency_flags(flags);
+                rhs.collect_dependency_flags(flags);
             }
             Formula::InlineMeasure(_, _) => {
-                &[FormulaDependency::SelfCss, FormulaDependency::Children]
+                flags.insert(DependencyFlags::SELF_CSS);
+                flags.insert(DependencyFlags::CHILDREN);
+                // Font properties are inherited — parent changes affect measurement.
+                flags.insert(DependencyFlags::PARENT);
             }
-            Formula::LineAggregate(_) => &[FormulaDependency::Children],
+            Formula::LineAggregate(_) => {
+                flags.insert(DependencyFlags::CHILDREN);
+            }
             Formula::LineItemAggregate(params) => match params.relationship {
                 MultiRelationship::Children | MultiRelationship::OrderedChildren => {
-                    &[FormulaDependency::Children, FormulaDependency::Parent]
+                    flags.insert(DependencyFlags::CHILDREN);
+                    flags.insert(DependencyFlags::PARENT);
                 }
-                _ => &[FormulaDependency::Siblings, FormulaDependency::Parent],
+                _ => {
+                    flags.insert(DependencyFlags::SIBLINGS);
+                    flags.insert(DependencyFlags::PARENT);
+                }
             },
             Formula::PrevLinesAggregate(_) => {
-                &[FormulaDependency::Siblings, FormulaDependency::Parent]
+                flags.insert(DependencyFlags::SIBLINGS);
+                flags.insert(DependencyFlags::PARENT);
             }
             Formula::Imperative(_) => {
-                // Imperative functions can depend on anything
-                &[
-                    FormulaDependency::SelfCss,
-                    FormulaDependency::Parent,
-                    FormulaDependency::Children,
-                    FormulaDependency::Siblings,
-                ]
+                // Imperative functions can depend on anything.
+                flags.insert(DependencyFlags::ALL);
             }
         }
     }

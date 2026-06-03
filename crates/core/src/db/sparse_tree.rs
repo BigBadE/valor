@@ -13,6 +13,7 @@ use crate::{NodeId, Specificity};
 use boxcar::Vec as BoxcarVec;
 use dashmap::DashMap;
 use lightningcss::properties::{Property, PropertyId};
+use rustc_hash::FxBuildHasher;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Sentinel value: no node.
@@ -52,14 +53,17 @@ impl Default for SparseRelationships {
 /// stored. The tree maintains its own relationship pointers that skip
 /// over DOM nodes not present in this group.
 pub struct SparseTree {
-    /// Per-node property storage, indexed by `LocalId`.
-    props: BoxcarVec<DashMap<PropertyId<'static>, SparseEntry>>,
+    /// Per-node property storage, indexed by `LocalId`. Uses `FxBuildHasher`
+    /// — `PropertyId` keys are hashed on every cascade/read and SipHash was a
+    /// measured hot spot.
+    props: BoxcarVec<DashMap<PropertyId<'static>, SparseEntry, FxBuildHasher>>,
 
     /// Relationship pointers within this sparse tree, indexed by `LocalId`.
     relationships: BoxcarVec<SparseRelationships>,
 
     /// `NodeId` to `LocalId` mapping (only for nodes present in this tree).
-    dom_to_local: DashMap<NodeId, LocalId>,
+    /// `FxBuildHasher` for the same reason — `NodeId` lookups dominate reads.
+    dom_to_local: DashMap<NodeId, LocalId, FxBuildHasher>,
 
     /// `LocalId` to `NodeId` reverse mapping, indexed by `LocalId`.
     local_to_dom: BoxcarVec<NodeId>,
@@ -71,7 +75,7 @@ impl SparseTree {
         Self {
             props: BoxcarVec::new(),
             relationships: BoxcarVec::new(),
-            dom_to_local: DashMap::new(),
+            dom_to_local: DashMap::with_hasher(FxBuildHasher),
             local_to_dom: BoxcarVec::new(),
         }
     }
@@ -97,7 +101,7 @@ impl SparseTree {
         if let Some(existing) = self.dom_to_local.get(&node) {
             return *existing;
         }
-        let idx = self.props.push(DashMap::new()) as u32;
+        let idx = self.props.push(DashMap::with_hasher(FxBuildHasher)) as u32;
         self.relationships.push(SparseRelationships::default());
         self.local_to_dom.push(node);
         let local = LocalId(idx);

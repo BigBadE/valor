@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 dashmap = "6.1"
+rustc-hash = "2.1"
 smallvec = "1.13"
 crossbeam = "0.8"
 rayon = "1.10"

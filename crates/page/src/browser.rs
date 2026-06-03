@@ -2,7 +2,7 @@
 
 use crate::Page;
 use lasso::ThreadedRodeo;
-use rewrite_core::Subscriptions;
+use rewrite_core::{Database, Subscriptions};
 use rewrite_css::Styler;
 use rewrite_html::DomTree;
 use rewrite_renderer::Renderer;
@@ -45,8 +45,13 @@ impl Browser {
     /// The renderer is automatically registered as a subscriber.
     pub fn new_page(&self) -> (Page<'_>, Arc<Renderer>) {
         let tree = Arc::new(DomTree::new(self.interner.clone()));
-        let styler = Arc::new(Styler::new(tree.clone(), self.subscriptions.clone()));
-        let page = Page::new(&self.runtime, tree, styler, self.subscriptions.clone());
+        let db = Arc::new(Database::new(tree.clone()));
+        let styler = Arc::new(Styler::new(
+            tree.clone(),
+            db.clone(),
+            self.subscriptions.clone(),
+        ));
+        let page = Page::new(&self.runtime, tree, db, styler, self.subscriptions.clone());
 
         let renderer = Arc::new(Renderer::new(page.styler.clone(), page.db.clone()));
 
@@ -61,8 +66,13 @@ impl Browser {
     /// The caller can register their own subscriber via `subscriptions()`.
     pub fn new_page_headless(&self) -> Page<'_> {
         let tree = Arc::new(DomTree::new(self.interner.clone()));
-        let styler = Arc::new(Styler::new(tree.clone(), self.subscriptions.clone()));
-        Page::new(&self.runtime, tree, styler, self.subscriptions.clone())
+        let db = Arc::new(Database::new(tree.clone()));
+        let styler = Arc::new(Styler::new(
+            tree.clone(),
+            db.clone(),
+            self.subscriptions.clone(),
+        ));
+        Page::new(&self.runtime, tree, db, styler, self.subscriptions.clone())
     }
 }
 

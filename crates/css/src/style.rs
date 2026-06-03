@@ -4,10 +4,9 @@ use crate::ParsedRule;
 use lightningcss::declaration::DeclarationBlock;
 use lightningcss::properties::{Property, PropertyId};
 use lightningcss::stylesheet::ParserOptions;
-use rewrite_core::{NodeId, Specificity, Subscriptions};
+use rewrite_core::{Database, NodeId, Specificity, Subscriptions};
 use rewrite_html::{DomTree, NodeData};
 use std::sync::Arc;
-use std::time::Instant;
 
 /// Minimum specificity to be considered "confident" - at least one class or id.
 const CONFIDENCE_THRESHOLD: Specificity = Specificity::new(0, 1, 0);
@@ -19,48 +18,48 @@ pub struct Styler {
     /// Kept in sync with DomTree - a new empty vec is added for each node in style_node.
     matched_rules: boxcar::Vec<boxcar::Vec<usize>>,
     tree: Arc<DomTree>,
+    db: Arc<Database>,
     subscriptions: Arc<Subscriptions>,
 }
 
 impl Styler {
-    /// Create a new Styler with the given tree and subscriptions.
-    pub fn new(tree: Arc<DomTree>, subscriptions: Arc<Subscriptions>) -> Self {
+    /// Create a new Styler with the given tree, database, and subscriptions.
+    pub fn new(tree: Arc<DomTree>, db: Arc<Database>, subscriptions: Arc<Subscriptions>) -> Self {
         Self {
             rules: boxcar::Vec::new(),
             matched_rules: boxcar::Vec::new(),
             tree,
+            db,
             subscriptions,
+        }
+    }
+
+    /// Apply a winning property: write it to the database and only broadcast
+    /// to layout subscribers if the stored value actually changed. The Styler
+    /// has already resolved the cascade, so the value passed here is the
+    /// authoritative winner — stored with `INLINE` specificity so it always
+    /// overwrites. `set_property` returns `false` when the value is unchanged
+    /// (or unclassified), letting us skip the expensive incremental relayout.
+    fn notify_if_changed(&self, node: NodeId, property: &Property<'static>) {
+        if self
+            .db
+            .set_property(node, property.clone(), Specificity::INLINE)
+        {
+            self.subscriptions.notify_property(node, property);
         }
     }
 
     /// Add a rule and apply it to all existing nodes in the tree.
     pub fn add_rule(&self, rule: ParsedRule) {
-        let t0 = Instant::now();
         let rule_idx = self.rules.count();
         let node_count = self.tree.nodes.count();
         self.rules.push(rule);
 
-        let t_match_start = Instant::now();
-        let matching_nodes: Vec<NodeId> = (0..node_count)
-            .map(|idx| NodeId(idx as u32))
-            .filter(|&node_id| self.rules[rule_idx].matches(node_id, &self.tree))
-            .collect();
-        let t_match_end = Instant::now();
-
-        let t_apply_start = Instant::now();
-        for &node_id in &matching_nodes {
-            self.apply_rule(node_id, rule_idx);
-        }
-        let t_apply_end = Instant::now();
-
-        let elapsed = t0.elapsed();
-        if elapsed.as_millis() >= 100 {
-            let matches = matching_nodes.len();
-            eprintln!(
-                "          [add_rule] rule #{rule_idx}: {node_count} nodes, {matches} matches, total={elapsed:.2?} (match={:.2?}, apply={:.2?})",
-                t_match_end - t_match_start,
-                t_apply_end - t_apply_start
-            );
+        for idx in 0..node_count {
+            let node_id = NodeId(idx as u32);
+            if self.rules[rule_idx].matches(node_id, &self.tree) {
+                self.apply_rule(node_id, rule_idx);
+            }
         }
     }
 
@@ -107,13 +106,6 @@ impl Styler {
     /// Apply a rule to a node: record the match and notify for winning properties.
     /// Only notifies if the rule is confident (high specificity).
     fn apply_rule(&self, node_id: NodeId, rule_idx: usize) {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static DOMINATED_NS: AtomicU64 = AtomicU64::new(0);
-        static NOTIFY_NS: AtomicU64 = AtomicU64::new(0);
-        static PUSH_NS: AtomicU64 = AtomicU64::new(0);
-        static CALL_COUNT: AtomicU64 = AtomicU64::new(0);
-        static NOTIFY_COUNT: AtomicU64 = AtomicU64::new(0);
-
         let rule = &self.rules[rule_idx];
         let rule_specificity = rule.specificity();
         let props = rule.properties();
@@ -123,46 +115,21 @@ impl Styler {
         // Check each normal property - notify if confident and not dominated
         for prop in &props.normal {
             let prop_id = prop.property_id();
-            let t0 = Instant::now();
-            let dominated = self.is_dominated(node_rules, &prop_id, rule_specificity, false);
-            DOMINATED_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            if is_confident && !dominated {
-                let t1 = Instant::now();
-                self.subscriptions.notify_property(node_id, prop);
-                NOTIFY_NS.fetch_add(t1.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                NOTIFY_COUNT.fetch_add(1, Ordering::Relaxed);
+            if is_confident && !self.is_dominated(node_rules, &prop_id, rule_specificity, false) {
+                self.notify_if_changed(node_id, prop);
             }
         }
 
         // Check each important property - notify if confident and not dominated
         for prop in &props.important {
             let prop_id = prop.property_id();
-            let t0 = Instant::now();
-            let dominated = self.is_dominated(node_rules, &prop_id, rule_specificity, true);
-            DOMINATED_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            if is_confident && !dominated {
-                let t1 = Instant::now();
-                self.subscriptions.notify_property(node_id, prop);
-                NOTIFY_NS.fetch_add(t1.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                NOTIFY_COUNT.fetch_add(1, Ordering::Relaxed);
+            if is_confident && !self.is_dominated(node_rules, &prop_id, rule_specificity, true) {
+                self.notify_if_changed(node_id, prop);
             }
         }
 
         // Record the match
-        let t0 = Instant::now();
         self.matched_rules[node_id.0 as usize].push(rule_idx);
-        PUSH_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-
-        let calls = CALL_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
-        if calls % 5000 == 0 {
-            eprintln!(
-                "            [apply_rule] calls={calls}, notifies={}, dominated={:.2?}, notify={:.2?}, push={:.2?}",
-                NOTIFY_COUNT.load(Ordering::Relaxed),
-                std::time::Duration::from_nanos(DOMINATED_NS.load(Ordering::Relaxed)),
-                std::time::Duration::from_nanos(NOTIFY_NS.load(Ordering::Relaxed)),
-                std::time::Duration::from_nanos(PUSH_NS.load(Ordering::Relaxed)),
-            );
-        }
     }
 
     /// Check if there's an existing rule with higher specificity for this property.
@@ -270,9 +237,6 @@ impl Styler {
     /// and notify only the winning value.
     /// Call this after stylesheet parsing is complete.
     pub fn flush(&self) {
-        let t0 = Instant::now();
-        let mut total_notifications = 0usize;
-
         // Collect all property IDs from low-confidence rules per node,
         // then resolve the full cascade to find the winner.
         for node_idx in 0..self.matched_rules.count() {
@@ -298,21 +262,8 @@ impl Styler {
             // For each property, resolve the full cascade and notify the winner.
             for prop_id in &prop_ids {
                 if let Some(winner) = self.cascade_winner(node_id, prop_id) {
-                    self.subscriptions.notify_property(node_id, winner);
-                    total_notifications += 1;
+                    self.notify_if_changed(node_id, winner);
                 }
-            }
-        }
-
-        let elapsed = t0.elapsed();
-        if elapsed.as_secs() >= 1 {
-            let node_count = self.matched_rules.count();
-            eprintln!(
-                "          [flush stats] nodes={node_count}, notifications={total_notifications}, time={elapsed:.2?}"
-            );
-            if total_notifications > 0 {
-                let per_notify = elapsed / total_notifications as u32;
-                eprintln!("          [flush stats] per notification: {per_notify:.2?}");
             }
         }
     }

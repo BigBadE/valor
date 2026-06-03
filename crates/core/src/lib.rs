@@ -13,9 +13,10 @@ pub mod types;
 pub use css::*;
 pub use db::*;
 pub use formula::{
-    Aggregation, Formula, FormulaDependency, FormulaList, ImperativeFn, LineAggregateParams,
-    LineItemAggregateParams, MeasureAxis, MeasureMode, Operation, PrevLinesAggregateParams,
-    QueryFn, ResolveContext, StylerAccess, TextMeasurement,
+    Aggregation, DependencyFlags, Formula, FormulaDependency, FormulaList, ImperativeFn, LayoutEnv,
+    LineAggregateParams, LineItemAggregateParams, MeasureAxis, MeasureMode, Operation,
+    PrevLinesAggregateParams, QueryFn, ResolveContext, StylerAccess, TextMeasurement, css_sentinel,
+    record_css_read,
 };
 pub use rayon_dispatch::rayon_dispatch;
 pub use types::*;

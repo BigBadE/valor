@@ -84,11 +84,13 @@ impl NodeStylerContext {
 
 impl StylerAccess for NodeStylerContext {
     fn get_property(&self, prop_id: &PropertyId<'static>) -> Option<Subpixel> {
+        rewrite_core::record_css_read(self.node, prop_id);
         let prop = self.db.get_property(self.node, prop_id.clone())?;
         property_to_subpixel(&prop, self)
     }
 
     fn get_css_property(&self, prop_id: &PropertyId<'static>) -> Option<Property<'static>> {
+        rewrite_core::record_css_read(self.node, prop_id);
         self.db.get_property(self.node, prop_id.clone())
     }
 
@@ -296,6 +298,13 @@ impl StylerAccess for NodeStylerContext {
     }
 
     fn measure_text(&self, text: &str, max_width: Option<f32>) -> Option<TextMeasurement> {
+        // Record the font reads (these go straight to the DB, bypassing
+        // `get_property`) so a font change on this node — or an ancestor it
+        // inherits from — invalidates this measurement.
+        rewrite_core::record_css_read(self.node, &PropertyId::FontFamily);
+        rewrite_core::record_css_read(self.node, &PropertyId::FontWeight);
+        rewrite_core::record_css_read(self.node, &PropertyId::FontStyle);
+        rewrite_core::record_css_read(self.node, &PropertyId::FontSize);
         let font_family = self.db.get_property(self.node, PropertyId::FontFamily);
         let font_weight = self.db.get_property(self.node, PropertyId::FontWeight);
         let font_style = self.db.get_property(self.node, PropertyId::FontStyle);

@@ -62,8 +62,8 @@ async fn fetch_chrome() -> Result<PathBuf> {
         let cache_dir = PathBuf::from(home).join(".cache").join("chromiumoxide");
         let _ = std::fs::create_dir_all(&cache_dir);
     }
-    let options = BrowserFetcherOptions::default()
-        .map_err(|err| anyhow!("BrowserFetcher options: {err}"))?;
+    let options =
+        BrowserFetcherOptions::default().map_err(|err| anyhow!("BrowserFetcher options: {err}"))?;
     let fetcher = BrowserFetcher::new(options);
     let info = fetcher.fetch().await.map_err(|err| {
         let mut msg = format!("BrowserFetcher failed: {err}");

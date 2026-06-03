@@ -2,30 +2,21 @@
 
 use lightningcss::properties::{Property, PropertyId};
 use rewrite_core::{
-    Axis, Database, DomBroadcast, Formula, NodeId, ResolveContext, Subpixel, Subscriber,
+    Axis, Database, DomBroadcast, Formula, LayoutEnv, NodeId, PropertyGroup, ResolveContext,
+    StylerAccess, Subpixel, Subscriber, classify_property,
 };
 use rewrite_css::{NodeStylerContext, Styler};
 use rewrite_layout::{offset_query, property_query, size_query};
-use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Computed layout box values for a single node.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ComputedBox {
     pub width: Option<Subpixel>,
     pub height: Option<Subpixel>,
     pub x: Option<Subpixel>,
     pub y: Option<Subpixel>,
-}
-
-/// Per-node record of which formulas are currently active.
-#[derive(Default)]
-struct NodeFormulas {
-    width: Option<&'static Formula>,
-    height: Option<&'static Formula>,
-    offset_x: Option<&'static Formula>,
-    offset_y: Option<&'static Formula>,
 }
 
 /// Create a `NodeStylerContext` from shared state.
@@ -39,11 +30,32 @@ fn make_ctx(
     NodeStylerContext::new(styler.clone(), db.clone(), node, vw, vh)
 }
 
-/// Persistent layout state that owns a `ResolveContext` and tracks
-/// formula assignments per node.
+/// Adapter giving the resolver what it needs to drive change propagation: a
+/// styler for any node and that node's selected layout formulas. Borrows the
+/// shared styler/db so it can be built per propagation without cloning state.
+struct RenderEnv<'a> {
+    styler: &'a Arc<Styler>,
+    db: &'a Arc<Database>,
+    vw: u32,
+    vh: u32,
+}
+
+impl LayoutEnv for RenderEnv<'_> {
+    fn styler(&self, node: NodeId) -> Box<dyn StylerAccess> {
+        Box::new(make_ctx(self.styler, self.db, node, self.vw, self.vh))
+    }
+
+    fn active_formulas(&self, node: NodeId) -> Vec<&'static Formula> {
+        let ctx = make_ctx(self.styler, self.db, node, self.vw, self.vh);
+        LayoutState::active_formulas(&ctx)
+    }
+}
+
+/// Persistent layout state that owns a `ResolveContext`. The resolver's
+/// reverse-dependency graph is the single source of truth for what is stale;
+/// this struct holds no separate per-node formula tracking.
 pub struct LayoutState {
     ctx: ResolveContext,
-    formulas: HashMap<NodeId, NodeFormulas>,
     styler: Arc<Styler>,
     db: Arc<Database>,
 }
@@ -58,14 +70,16 @@ impl LayoutState {
     ) -> Self {
         Self {
             ctx: ResolveContext::new(viewport_width, viewport_height),
-            formulas: HashMap::new(),
             styler,
             db,
         }
     }
 
-    /// Read cached layout values for a node. The node must have been
-    /// previously resolved via `on_property_change` or `on_node_created`.
+    /// Read a node's layout values from the cache.
+    ///
+    /// Values are maintained eagerly: every property/DOM change immediately
+    /// invalidates and re-resolves the affected nodes, so reads are pure
+    /// cache lookups with no computation.
     pub fn get_node(&self, node: NodeId) -> ComputedBox {
         let vw = self.ctx.viewport_width;
         let vh = self.ctx.viewport_height;
@@ -104,154 +118,170 @@ impl LayoutState {
         PropertyId::BorderLeftWidth,
     ];
 
-    /// Full resolve of all layout dimensions and box-model properties for a node.
-    pub fn resolve_node(&mut self, node: NodeId) -> ComputedBox {
+    /// The active layout formulas for a node (width, height, x, y, and the
+    /// box-model properties serialization reads), in resolution order.
+    fn active_formulas(ctx: &NodeStylerContext) -> Vec<&'static Formula> {
+        let mut fs = Vec::new();
+        fs.extend(size_query(ctx, Axis::Horizontal));
+        fs.extend(size_query(ctx, Axis::Vertical));
+        fs.extend(offset_query(ctx, Axis::Horizontal));
+        fs.extend(offset_query(ctx, Axis::Vertical));
+        for prop_id in &Self::BOX_MODEL_PROPS {
+            fs.extend(property_query(ctx, prop_id));
+        }
+        fs
+    }
+
+    // ========================================================================
+    // Event handlers
+    // ========================================================================
+
+    /// Whether a property can affect any layout geometry (size, offset, or
+    /// box-model) under the current formula model. Purely visual properties
+    /// (colors, backgrounds, opacity, text-align, etc.) never feed a layout
+    /// formula, so notifications for them can skip the incremental relayout
+    /// entirely — avoiding the ~20 cascade queries the slow path performs.
+    fn affects_layout(prop_id: &PropertyId<'static>) -> bool {
+        use PropertyId::{
+            BorderBottomStyle, BorderLeftStyle, BorderRightStyle, BorderStyle, BorderTopStyle,
+            Font, FontFamily, FontSize, FontStyle, FontWeight, LineHeight,
+        };
+        match prop_id {
+            // Font + line-height feed text measurement (InlineMeasure) and are
+            // inherited, so descendants' text-dependent formulas need them.
+            FontSize | FontFamily | FontWeight | FontStyle | Font | LineHeight => true,
+            // border-style gates border-width: CSS computes border-width to 0
+            // when the corresponding border-style is `none` (see Database).
+            BorderTopStyle | BorderRightStyle | BorderBottomStyle | BorderLeftStyle
+            | BorderStyle => true,
+            // Box model, layout mode, and positioning groups drive geometry.
+            _ => matches!(
+                classify_property(prop_id),
+                Some(PropertyGroup::BoxModel | PropertyGroup::Layout | PropertyGroup::Position)
+            ),
+        }
+    }
+
+    /// Whether a property is inherited (so a change flows to descendants).
+    /// Only the layout-affecting inherited properties — fonts and
+    /// line-height, which feed text measurement and `em` lengths.
+    fn is_inherited(prop_id: &PropertyId<'static>) -> bool {
+        matches!(
+            prop_id,
+            PropertyId::FontSize
+                | PropertyId::FontFamily
+                | PropertyId::FontWeight
+                | PropertyId::FontStyle
+                | PropertyId::Font
+                | PropertyId::LineHeight
+        )
+    }
+
+    /// Collect `node` and all DOM descendants into `out`.
+    fn collect_subtree(&self, node: NodeId, out: &mut Vec<NodeId>) {
+        out.push(node);
+        for child in self.db.dom_children(node) {
+            self.collect_subtree(child, out);
+        }
+    }
+
+    /// Handle a CSS property change on a node.
+    ///
+    /// Seeds the property's dependency anchor `(node, sentinel(prop))` and
+    /// propagates the change through the dependency graph with an equality
+    /// cutoff: each entry that read this property is recomputed, and only those
+    /// whose value actually changes propagate to their own readers. This
+    /// touches exactly the formulas and measurements that the change moves —
+    /// including reads hidden in query functions (display/position) and the
+    /// value resolver (em/rem/%) — and stops the moment a change is absorbed.
+    pub fn on_property_change(&mut self, node: NodeId, property: &Property<'static>) {
+        let prop_id = property.property_id();
+
+        // Fast gate: purely visual properties (colors, backgrounds, etc.)
+        // never feed a layout formula, so skip relayout entirely.
+        if !Self::affects_layout(&prop_id) {
+            return;
+        }
+
+        // Skip nodes not yet attached to the DOM. An unparented node (inline
+        // styles applied at CreateNode, before AppendChild) would resolve its
+        // size/offset against the wrong context (it looks like the root),
+        // caching entries under formulas it won't use once parented. It is
+        // resolved correctly in `on_node_created` when attached.
+        if self.db.dom_parent(node).is_none() {
+            return;
+        }
+
+        // The dependency anchor for this property on this node. Inherited
+        // properties also flow to descendants (their text measurement / `em`
+        // lengths read the inherited value), so seed the same anchor on each
+        // descendant — this reaches only the inheritance-dependent reads, not
+        // the whole subtree's layout.
+        let mut seeds = vec![ResolveContext::css_key(node, &prop_id)];
+        if Self::is_inherited(&prop_id) {
+            let mut subtree = Vec::new();
+            self.collect_subtree(node, &mut subtree);
+            seeds.extend(
+                subtree
+                    .into_iter()
+                    .map(|d| ResolveContext::css_key(d, &prop_id)),
+            );
+        }
+
+        let env = RenderEnv {
+            styler: &self.styler,
+            db: &self.db,
+            vw: self.ctx.viewport_width,
+            vh: self.ctx.viewport_height,
+        };
+        self.ctx.propagate(&seeds, &env);
+    }
+
+    /// Handle a new DOM node being attached to its parent.
+    ///
+    /// First resolve the new node itself — it has no inbound edges yet (nothing
+    /// has read it), so propagation alone would never reach it. Then seed the
+    /// parent's child-set key and propagate: a new child changes exactly the
+    /// parent's *child set*, so this reaches precisely the formulas that iterate
+    /// its children — block height, flex container sizes, the flex batch,
+    /// sibling offset-sums — cutting off wherever a value is unaffected.
+    pub fn on_node_created(&mut self, node: NodeId, parent: NodeId) {
+        self.resolve_node(node);
+        let env = RenderEnv {
+            styler: &self.styler,
+            db: &self.db,
+            vw: self.ctx.viewport_width,
+            vh: self.ctx.viewport_height,
+        };
+        self.ctx
+            .propagate(&[ResolveContext::children_key(parent)], &env);
+    }
+
+    /// Resolve a single node's active layout formulas from scratch, populating
+    /// the cache and establishing its dependency edges. Used to bring a brand-
+    /// new node into the graph; thereafter it is maintained by propagation.
+    fn resolve_node(&mut self, node: NodeId) {
         let vw = self.ctx.viewport_width;
         let vh = self.ctx.viewport_height;
         let query_ctx = make_ctx(&self.styler, &self.db, node, vw, vh);
-        let nf = self.formulas.entry(node).or_default();
-        let mut result = ComputedBox::default();
-
-        let width_formula = size_query(&query_ctx, Axis::Horizontal);
-        nf.width = width_formula;
-        if let Some(formula) = width_formula {
-            result.width = self.ctx.resolve(formula, node, &query_ctx);
-        }
-
-        let height_formula = size_query(&query_ctx, Axis::Vertical);
-        nf.height = height_formula;
-        if let Some(formula) = height_formula {
-            result.height = self.ctx.resolve(formula, node, &query_ctx);
-        }
-
-        let offset_x_formula = offset_query(&query_ctx, Axis::Horizontal);
-        nf.offset_x = offset_x_formula;
-        if let Some(formula) = offset_x_formula {
-            result.x = self.ctx.resolve(formula, node, &query_ctx);
-        }
-
-        let offset_y_formula = offset_query(&query_ctx, Axis::Vertical);
-        nf.offset_y = offset_y_formula;
-        if let Some(formula) = offset_y_formula {
-            result.y = self.ctx.resolve(formula, node, &query_ctx);
-        }
-
-        // Resolve box-model properties (margin, padding, border) so they
-        // are cached for later reads.
-        for prop_id in &Self::BOX_MODEL_PROPS {
-            if let Some(formula) = property_query(&query_ctx, prop_id) {
-                self.ctx.resolve(formula, node, &query_ctx);
-            }
-        }
-
-        result
-    }
-
-    /// Handle a new DOM node being created.
-    ///
-    /// Invalidates and resolves the new node, then propagates to its
-    /// parent (whose child-dependent formulas like auto-height change).
-    pub fn on_node_created(&mut self, node: NodeId, parent: NodeId) {
-        // The node may have been partially resolved during on_property_change
-        // calls that fired before the DOM parent link was established.
-        // Invalidate to recompute with correct parent context.
-        self.ctx.invalidate_node(node);
-        self.resolve_node(node);
-
-        // Parent's child-dependent formulas (auto-height, flex sizing) and
-        // siblings' offset formulas may now be stale.
-        let mut visited = HashSet::new();
-        visited.insert(node);
-        self.propagate_changes(parent, &mut visited);
-    }
-
-    /// Handle a property change on a node.
-    ///
-    /// Invalidates only this node's cached formulas, re-resolves, and
-    /// propagates to nodes that depend on it.
-    pub fn on_property_change(&mut self, node: NodeId, _property: &Property<'static>) {
-        self.ctx.invalidate_node(node);
-        self.resolve_node(node);
-
-        let mut visited = HashSet::new();
-        visited.insert(node);
-        self.propagate_changes(node, &mut visited);
-    }
-
-    /// Propagate changes from a node to all nodes that depend on it.
-    ///
-    /// Walks parent, siblings, and children to find dependents, then
-    /// invalidates and re-resolves each. If a dependent's values changed,
-    /// recursively propagates further. Uses `visited` to prevent cycles.
-    fn propagate_changes(&mut self, node: NodeId, visited: &mut HashSet<NodeId>) {
-        let mut dependents: Vec<NodeId> = Vec::new();
-
-        // Parent might depend on children
-        if let Some(parent) = self.db.dom_parent(node) {
-            if !visited.contains(&parent) {
-                dependents.push(parent);
-            }
-        }
-
-        // Siblings might depend on siblings
-        if let Some(parent) = self.db.dom_parent(node) {
-            for sibling in self.db.dom_children(parent) {
-                if sibling != node && !visited.contains(&sibling) {
-                    dependents.push(sibling);
-                }
-            }
-        }
-
-        // Children might depend on parent
-        for child in self.db.dom_children(node) {
-            if !visited.contains(&child) {
-                dependents.push(child);
-            }
-        }
-
-        for dependent in dependents {
-            self.re_resolve_and_propagate(dependent, visited);
+        // Capture the formula-selection reads (e.g. `size_query` reading the
+        // parent's display to detect a flex context) under a selection reader,
+        // so a later change to those properties re-selects this node.
+        self.ctx.begin_selection(node);
+        let formulas = Self::active_formulas(&query_ctx);
+        self.ctx.end_selection();
+        for f in formulas {
+            self.ctx.resolve(f, node, &query_ctx);
         }
     }
 
-    /// Invalidate, re-resolve a node, and propagate if its values changed.
-    fn re_resolve_and_propagate(&mut self, node: NodeId, visited: &mut HashSet<NodeId>) {
-        if !visited.insert(node) {
-            return; // Already visited
-        }
-
-        let old_values = self.get_node(node);
-        self.ctx.invalidate_node(node);
-        self.resolve_node(node);
-        let new_values = self.get_node(node);
-
-        if old_values.width != new_values.width
-            || old_values.height != new_values.height
-            || old_values.x != new_values.x
-            || old_values.y != new_values.y
-        {
-            self.propagate_changes(node, visited);
-        }
-    }
-
-    /// Read a cached box-model property value. Returns `None` if not cached.
+    /// Read a box-model property value for a node from the cache.
     pub fn get_property(&self, node: NodeId, prop_id: &PropertyId<'static>) -> Option<Subpixel> {
         let vw = self.ctx.viewport_width;
         let vh = self.ctx.viewport_height;
         let query_ctx = make_ctx(&self.styler, &self.db, node, vw, vh);
         let formula = property_query(&query_ctx, prop_id)?;
         self.ctx.get_cached(formula, node)
-    }
-
-    /// Resolve all nodes, reusing cached values from incremental updates.
-    ///
-    /// Nodes already resolved during `on_property_change` /
-    /// `on_node_created` will be cache hits. Only uncached or
-    /// never-resolved nodes are computed fresh.
-    pub fn resolve_nodes(&mut self, nodes: &[NodeId]) {
-        for &node in nodes {
-            self.resolve_node(node);
-        }
     }
 }
 
@@ -295,7 +325,6 @@ impl Subscriber for Renderer {
     fn on_property(&self, node: NodeId, property: &Property<'static>) {
         let mut layout = self.layout.lock().expect("lock poisoned");
         layout.on_property_change(node, property);
-        // TODO: Store computed values for GPU rendering
     }
 
     fn on_dom(&self, update: DomBroadcast) {
