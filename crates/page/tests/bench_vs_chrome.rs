@@ -425,3 +425,43 @@ fn measure_chrome(
         Some((goto_ms, reflow_ms))
     })
 }
+
+/// Per-`Formula`-variant cache-entry histogram for a decorated (flex-heavy) and
+/// a realistic (block-heavy) page. Working-set profiling for fusion work.
+#[test]
+#[ignore]
+fn entry_profile() {
+    for (label, html, n) in [
+        ("decorated L", generate_html(100, 100, 150).0, 10702usize),
+        ("realistic R-L", generate_realistic(5, 6).0, 17107),
+    ] {
+        let html_with_reset = common::prepend_css_reset(&html);
+        let browser = Browser::default();
+        let page = browser.new_page_headless();
+        let collector = Arc::new(LayoutCollector {
+            layout: Mutex::new(LayoutState::new(
+                page.styler.clone(),
+                page.db.clone(),
+                common::VIEWPORT_WIDTH,
+                common::VIEWPORT_HEIGHT,
+            )),
+        });
+        browser
+            .subscriptions()
+            .add_subscriber(Box::new(CollectorSubscriber(collector.clone())));
+        page.load_html(stream::iter(vec![html_with_reset]));
+        let mut g = collector.layout.lock().expect("lock").entry_histogram();
+        g.sort_by(|a, b| b.1.cmp(&a.1));
+        let total: usize = g.iter().map(|(_, c)| *c).sum();
+        eprintln!(
+            "=== {label}: {n} nodes | {total} entries ({:.1}/node) ===",
+            total as f64 / n as f64
+        );
+        for (lab, count) in &g {
+            eprintln!(
+                "    {lab:<20} {count:>9} ({:.2}/node)",
+                *count as f64 / n as f64
+            );
+        }
+    }
+}

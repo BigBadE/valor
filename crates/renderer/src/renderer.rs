@@ -81,6 +81,11 @@ impl LayoutState {
         self.ctx.entry_count()
     }
 
+    /// Cache-entry histogram by `Formula` variant (working-set profiling).
+    pub fn entry_histogram(&self) -> Vec<(&'static str, usize)> {
+        self.ctx.entry_histogram()
+    }
+
     /// Read a node's layout values from the cache.
     ///
     /// Values are maintained eagerly: every property/DOM change immediately

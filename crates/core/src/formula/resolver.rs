@@ -367,6 +367,45 @@ impl ResolveContext {
         self.cache.iter().map(|row| row.len()).sum()
     }
 
+    /// Bucket cache entries by `Formula` variant (for working-set profiling /
+    /// fusion analysis). Returns `(label, count)` pairs, unsorted.
+    pub fn entry_histogram(&self) -> Vec<(&'static str, usize)> {
+        use std::collections::HashMap as Map;
+        let mut counts: Map<&'static str, usize> = Map::new();
+        for row in self.cache.iter() {
+            for &ptr in row.keys() {
+                let label = if ptr & BATCH_BIT != 0 {
+                    "batch"
+                } else if ptr <= SENTINEL_BUCKET {
+                    "css-sentinel"
+                } else if ptr <= SENTINEL_MAX {
+                    "struct-sentinel"
+                } else {
+                    // SAFETY: a formula-pointer key (> SENTINEL_MAX, no BATCH_BIT)
+                    // is a `&'static Formula` address — the same deref `compute`
+                    // performs to recover a formula from its key.
+                    match unsafe { &*(ptr as *const Formula) } {
+                        Formula::Constant(_) => "Constant",
+                        Formula::ViewportWidth | Formula::ViewportHeight => "Viewport",
+                        Formula::BinOp(..) => "BinOp",
+                        Formula::CssValue(_) => "CssValue",
+                        Formula::CssValueOrDefault(..) => "CssValueOrDefault",
+                        Formula::Related(..) => "Related",
+                        Formula::Aggregate(..) => "Aggregate",
+                        Formula::InlineMeasure(..) => "InlineMeasure",
+                        Formula::LineAggregate(_) => "LineAggregate",
+                        Formula::LineItemAggregate(_) => "LineItemAggregate",
+                        Formula::PrevLinesAggregate(_) => "PrevLinesAggregate",
+                        Formula::Imperative(_) => "Imperative",
+                        Formula::Compute(_) => "Compute",
+                    }
+                };
+                *counts.entry(label).or_insert(0) += 1;
+            }
+        }
+        counts.into_iter().collect()
+    }
+
     // --- Cache accessors (per-node nested storage) -------------------------
     // Each holds the `DashMap` guard for a single statement only, so no guard
     // is ever live across a nested `resolve` (which would deadlock the shard).

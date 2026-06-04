@@ -30,6 +30,10 @@ use rewrite_core::{
 
 use super::size::size_query;
 
+/// Resolve callback type matching `ComputeFn` (see [`compute!`]).
+type ResolveFn<'a> =
+    dyn FnMut(&'static Formula, NodeId, &dyn StylerAccess) -> Option<Subpixel> + 'a;
+
 // ============================================================================
 // Static formulas for flex CSS properties
 // ============================================================================
@@ -961,83 +965,121 @@ fn flex_item_basis_query_for_lines(
 
 /// Query: returns the item's resolved main size (margin-box) for offset aggregation.
 /// Per CSS Flexbox spec, flex items are laid out using their outer (margin-box) size.
+///
+/// Fused into one `Compute` per axis (margin-box = border-box size + margins):
+/// the former `add!`/`related!` tree was ~3 entries per item; resolved per item
+/// inside aggregations, so this is hot. Same value as the declarative formula.
 fn flex_item_main_query(styler: &dyn StylerAccess, axis: Axis) -> Option<&'static Formula> {
     if is_flex_excluded(styler) {
         return None;
     }
-    // Return margin-box size: border-box + start margin + end margin
     Some(match axis {
-        Axis::Horizontal => add!(
-            related!(Self_, size_query, Axis::Horizontal),
-            css_prop!(MarginLeft),
-            css_prop!(MarginRight),
-        ),
-        Axis::Vertical => add!(
-            related!(Self_, size_query, Axis::Vertical),
-            css_prop!(MarginTop),
-            css_prop!(MarginBottom),
-        ),
+        Axis::Horizontal => compute!(fused_flex_item_main_h),
+        Axis::Vertical => compute!(fused_flex_item_main_v),
     })
 }
 
+fn fused_flex_item_main_h(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
+    let size = size_query(styler, Axis::Horizontal).and_then(|f| resolve(f, node, styler))?;
+    let ml = resolve(css_prop!(MarginLeft), node, styler).unwrap_or(Subpixel::ZERO);
+    let mr = resolve(css_prop!(MarginRight), node, styler).unwrap_or(Subpixel::ZERO);
+    Some(size + ml + mr)
+}
+
+fn fused_flex_item_main_v(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
+    let size = size_query(styler, Axis::Vertical).and_then(|f| resolve(f, node, styler))?;
+    let mt = resolve(css_prop!(MarginTop), node, styler).unwrap_or(Subpixel::ZERO);
+    let mb = resolve(css_prop!(MarginBottom), node, styler).unwrap_or(Subpixel::ZERO);
+    Some(size + mt + mb)
+}
+
 /// Query: returns the item's cross size, handling stretch.
+///
+/// Fused into one `Compute` per axis. The branch logic (explicit size /
+/// percentage / nowrap-stretch / wrap- or non-stretch content size) runs
+/// inline; only the nowrap-stretch case — the common one for stretched items —
+/// previously built a 6-deep `sub!` tree with `related!`/`related_val!` parent
+/// reads (~7 entries/item). Same values as the declarative formula.
 fn flex_item_cross_query(styler: &dyn StylerAccess, axis: Axis) -> Option<&'static Formula> {
     if is_flex_excluded(styler) {
         return None;
     }
-    let size_prop = match axis {
-        Axis::Horizontal => PropertyId::Width,
-        Axis::Vertical => PropertyId::Height,
-    };
-    if let Some(prop) = styler.get_css_property(&size_prop) {
-        // Check if this is a percentage value that needs to resolve against
-        // the flex container's content size (not the generic containing block).
-        if let Some(formula) = flex_cross_percentage_formula(&prop, axis) {
-            return Some(formula);
-        }
-        // For absolute lengths or keywords, use the standard CSS value formula.
-        return Some(match axis {
-            Axis::Horizontal => css_val!(Width),
-            Axis::Vertical => css_val!(Height),
-        });
-    }
+    Some(match axis {
+        Axis::Horizontal => compute!(fused_flex_item_cross_h),
+        Axis::Vertical => compute!(fused_flex_item_cross_v),
+    })
+}
 
-    // Stretch: fill the flex line's cross size.
-    // Per CSS Flexbox §9.4, stretched items fill the line's cross size, not
-    // the container's cross size. For single-line (nowrap) containers, the line
-    // is the container, but for multi-line (wrap), each line is independent.
+fn fused_flex_item_cross_h(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
+    if let Some(prop) = styler.get_css_property(&PropertyId::Width) {
+        if let Some(formula) = flex_cross_percentage_formula(&prop, Axis::Horizontal) {
+            return resolve(formula, node, styler);
+        }
+        return resolve(css_val!(Width), node, styler);
+    }
     if effective_cross_alignment(styler) == CrossAlign::Stretch {
-        let wrap = parent_flex_wrap(styler);
-        if is_wrapping(wrap) {
-            // For wrapping containers, use content-based sizing instead of stretch.
-            // The item's cross size is its natural content size.
-            // TODO: implement proper line-based stretch for wrapping containers
-            return content_based_size(styler, axis);
+        if is_wrapping(parent_flex_wrap(styler)) {
+            return content_based_size(styler, Axis::Horizontal)
+                .and_then(|f| resolve(f, node, styler));
         }
-        // For nowrap containers, stretch to fill the container's cross size.
-        return Some(match axis {
-            Axis::Horizontal => sub!(
-                related!(Parent, size_query, Axis::Horizontal),
-                related_val!(Parent, css_prop!(PaddingLeft)),
-                related_val!(Parent, css_prop!(PaddingRight)),
-                related_val!(Parent, css_prop!(BorderLeftWidth)),
-                related_val!(Parent, css_prop!(BorderRightWidth)),
-                css_prop!(MarginLeft),
-                css_prop!(MarginRight),
-            ),
-            Axis::Vertical => sub!(
-                related!(Parent, size_query, Axis::Vertical),
-                related_val!(Parent, css_prop!(PaddingTop)),
-                related_val!(Parent, css_prop!(PaddingBottom)),
-                related_val!(Parent, css_prop!(BorderTopWidth)),
-                related_val!(Parent, css_prop!(BorderBottomWidth)),
-                css_prop!(MarginTop),
-                css_prop!(MarginBottom),
-            ),
-        });
+        // nowrap stretch: parent content width − own horizontal margins.
+        let parent = styler.related(SingleRelationship::Parent);
+        let p = parent.as_ref();
+        let pid = parent.node_id();
+        let psize = size_query(p, Axis::Horizontal).and_then(|f| resolve(f, pid, p))?;
+        let pl = resolve(css_prop!(PaddingLeft), pid, p).unwrap_or(Subpixel::ZERO);
+        let pr = resolve(css_prop!(PaddingRight), pid, p).unwrap_or(Subpixel::ZERO);
+        let bl = resolve(css_prop!(BorderLeftWidth), pid, p).unwrap_or(Subpixel::ZERO);
+        let br = resolve(css_prop!(BorderRightWidth), pid, p).unwrap_or(Subpixel::ZERO);
+        let ml = resolve(css_prop!(MarginLeft), node, styler).unwrap_or(Subpixel::ZERO);
+        let mr = resolve(css_prop!(MarginRight), node, styler).unwrap_or(Subpixel::ZERO);
+        return Some(psize - pl - pr - bl - br - ml - mr);
     }
+    content_based_size(styler, Axis::Horizontal).and_then(|f| resolve(f, node, styler))
+}
 
-    content_based_size(styler, axis)
+fn fused_flex_item_cross_v(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
+    if let Some(prop) = styler.get_css_property(&PropertyId::Height) {
+        if let Some(formula) = flex_cross_percentage_formula(&prop, Axis::Vertical) {
+            return resolve(formula, node, styler);
+        }
+        return resolve(css_val!(Height), node, styler);
+    }
+    if effective_cross_alignment(styler) == CrossAlign::Stretch {
+        if is_wrapping(parent_flex_wrap(styler)) {
+            return content_based_size(styler, Axis::Vertical)
+                .and_then(|f| resolve(f, node, styler));
+        }
+        // nowrap stretch: parent content height − own vertical margins.
+        let parent = styler.related(SingleRelationship::Parent);
+        let p = parent.as_ref();
+        let pid = parent.node_id();
+        let psize = size_query(p, Axis::Vertical).and_then(|f| resolve(f, pid, p))?;
+        let pt = resolve(css_prop!(PaddingTop), pid, p).unwrap_or(Subpixel::ZERO);
+        let pb = resolve(css_prop!(PaddingBottom), pid, p).unwrap_or(Subpixel::ZERO);
+        let bt = resolve(css_prop!(BorderTopWidth), pid, p).unwrap_or(Subpixel::ZERO);
+        let bb = resolve(css_prop!(BorderBottomWidth), pid, p).unwrap_or(Subpixel::ZERO);
+        let mt = resolve(css_prop!(MarginTop), node, styler).unwrap_or(Subpixel::ZERO);
+        let mb = resolve(css_prop!(MarginBottom), node, styler).unwrap_or(Subpixel::ZERO);
+        return Some(psize - pt - pb - bt - bb - mt - mb);
+    }
+    content_based_size(styler, Axis::Vertical).and_then(|f| resolve(f, node, styler))
 }
 
 /// Check if a size property is a percentage and return a formula that resolves
@@ -1166,19 +1208,34 @@ fn flex_item_cross_margin_box_query(
     if is_flex_excluded(styler) {
         return None;
     }
-    // Return margin-box: border-box cross size + cross margins
     Some(match axis {
-        Axis::Horizontal => add!(
-            related!(Self_, flex_item_cross_query, Axis::Horizontal),
-            css_prop!(MarginLeft),
-            css_prop!(MarginRight),
-        ),
-        Axis::Vertical => add!(
-            related!(Self_, flex_item_cross_query, Axis::Vertical),
-            css_prop!(MarginTop),
-            css_prop!(MarginBottom),
-        ),
+        Axis::Horizontal => compute!(fused_flex_item_cross_margin_box_h),
+        Axis::Vertical => compute!(fused_flex_item_cross_margin_box_v),
     })
+}
+
+fn fused_flex_item_cross_margin_box_h(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
+    let cross =
+        flex_item_cross_query(styler, Axis::Horizontal).and_then(|f| resolve(f, node, styler))?;
+    let ml = resolve(css_prop!(MarginLeft), node, styler).unwrap_or(Subpixel::ZERO);
+    let mr = resolve(css_prop!(MarginRight), node, styler).unwrap_or(Subpixel::ZERO);
+    Some(cross + ml + mr)
+}
+
+fn fused_flex_item_cross_margin_box_v(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
+    let cross =
+        flex_item_cross_query(styler, Axis::Vertical).and_then(|f| resolve(f, node, styler))?;
+    let mt = resolve(css_prop!(MarginTop), node, styler).unwrap_or(Subpixel::ZERO);
+    let mb = resolve(css_prop!(MarginBottom), node, styler).unwrap_or(Subpixel::ZERO);
+    Some(cross + mt + mb)
 }
 
 /// Query: returns the item's MIN-CONTENT cross size as margin-box.
@@ -1844,10 +1901,31 @@ fn flex_offset_row_query(styler: &dyn StylerAccess, _axis: Axis) -> Option<&'sta
     let jc = justify_content_of(styler);
     let wrap = parent_flex_wrap(styler);
     if is_wrapping(wrap) {
-        Some(build_main_offset_wrap_h_row(jc))
-    } else {
-        Some(build_main_offset_normal_h_row(jc))
+        return Some(build_main_offset_wrap_h_row(jc));
     }
+    // Common case (flex-start / stretch): fuse the `margin + prefix + count*gap`
+    // tree into one Compute. Other justify modes keep their declarative trees —
+    // returning the fused form only here means no extra entry for those modes.
+    match jc {
+        JustifyMode::FlexStart | JustifyMode::Stretch => {
+            Some(compute!(fused_flex_main_offset_h_row_start))
+        }
+        _ => Some(build_main_offset_normal_h_row(jc)),
+    }
+}
+
+fn fused_flex_main_offset_h_row_start(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
+    let ml = resolve(css_prop!(MarginLeft), node, styler).unwrap_or(Subpixel::ZERO);
+    let prefix = resolve(imperative!(flex_prefix_main_h), node, styler).unwrap_or(Subpixel::ZERO);
+    let count = resolve(imperative!(flex_prefix_count), node, styler).unwrap_or(Subpixel::ZERO);
+    let parent = styler.related(SingleRelationship::Parent);
+    let gap =
+        resolve(css_prop!(ColumnGap), parent.node_id(), parent.as_ref()).unwrap_or(Subpixel::ZERO);
+    Some(ml + prefix + count * gap)
 }
 
 /// Offset query for column (vertical main, normal order).
@@ -1862,10 +1940,28 @@ fn flex_offset_col_query(styler: &dyn StylerAccess, _axis: Axis) -> Option<&'sta
     let jc = justify_content_of(styler);
     let wrap = parent_flex_wrap(styler);
     if is_wrapping(wrap) {
-        Some(build_main_offset_wrap_v_col(jc))
-    } else {
-        Some(build_main_offset_normal_v_col(jc))
+        return Some(build_main_offset_wrap_v_col(jc));
     }
+    match jc {
+        JustifyMode::FlexStart | JustifyMode::Stretch => {
+            Some(compute!(fused_flex_main_offset_v_col_start))
+        }
+        _ => Some(build_main_offset_normal_v_col(jc)),
+    }
+}
+
+fn fused_flex_main_offset_v_col_start(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
+    let mt = resolve(css_prop!(MarginTop), node, styler).unwrap_or(Subpixel::ZERO);
+    let prefix = resolve(imperative!(flex_prefix_main_v), node, styler).unwrap_or(Subpixel::ZERO);
+    let count = resolve(imperative!(flex_prefix_count), node, styler).unwrap_or(Subpixel::ZERO);
+    let parent = styler.related(SingleRelationship::Parent);
+    let gap =
+        resolve(css_prop!(RowGap), parent.node_id(), parent.as_ref()).unwrap_or(Subpixel::ZERO);
+    Some(mt + prefix + count * gap)
 }
 
 /// Offset query for row-reverse.
