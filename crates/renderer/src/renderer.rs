@@ -117,33 +117,18 @@ impl LayoutState {
         result
     }
 
-    /// All box-model properties that serialization may read.
-    const BOX_MODEL_PROPS: [PropertyId<'static>; 12] = [
-        PropertyId::MarginTop,
-        PropertyId::MarginRight,
-        PropertyId::MarginBottom,
-        PropertyId::MarginLeft,
-        PropertyId::PaddingTop,
-        PropertyId::PaddingRight,
-        PropertyId::PaddingBottom,
-        PropertyId::PaddingLeft,
-        PropertyId::BorderTopWidth,
-        PropertyId::BorderRightWidth,
-        PropertyId::BorderBottomWidth,
-        PropertyId::BorderLeftWidth,
-    ];
-
-    /// The active layout formulas for a node (width, height, x, y, and the
-    /// box-model properties serialization reads), in resolution order.
+    /// The active layout formulas for a node: width, height, x, y. These are the
+    /// only formulas the finalize pull needs to materialize — box-model
+    /// properties are leaf CSS reads (resolved inline, no cache entry) that the
+    /// size/offset computes already consume internally, and that serialization
+    /// (`get_property`) resolves on demand. Pulling them here would just repeat
+    /// those reads and discard the results.
     fn active_formulas(ctx: &NodeStylerContext) -> Vec<&'static Formula> {
         let mut fs = Vec::new();
         fs.extend(size_query(ctx, Axis::Horizontal));
         fs.extend(size_query(ctx, Axis::Vertical));
         fs.extend(offset_query(ctx, Axis::Horizontal));
         fs.extend(offset_query(ctx, Axis::Vertical));
-        for prop_id in &Self::BOX_MODEL_PROPS {
-            fs.extend(property_query(ctx, prop_id));
-        }
         fs
     }
 

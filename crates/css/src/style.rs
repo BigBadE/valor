@@ -10,6 +10,7 @@ use rewrite_core::{Database, NodeId, Specificity, Subscriptions};
 use rewrite_html::{DomTree, NodeData};
 use rustc_hash::FxBuildHasher;
 use smallvec::SmallVec;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Minimum specificity to be considered "confident" - at least one class or id.
@@ -430,23 +431,61 @@ impl Styler {
     pub fn flush(&self) {
         use rayon::prelude::*;
 
-        // Phase 1 (parallel, pure): resolve each node's winning low-confidence
-        // properties. Reads only immutable tables; returns borrows, no clones.
-        let winners: Vec<(NodeId, &Property<'static>)> = (0..self.matched_rules.count())
+        let count = self.matched_rules.count();
+
+        // Style sharing: a node's cascade winners are a pure function of its
+        // matched-rule sequence (see `node_winners` — it reads nothing
+        // node-specific), so nodes with identical sequences resolve to identical
+        // winners. We compute a per-node signature, resolve the cascade ONCE per
+        // distinct signature, and reuse it for every node that shares it. On a
+        // page of repeated components (a grid of cells, a list, bare divs) this
+        // collapses the cascade resolution from O(nodes) to O(distinct-styles).
+
+        // Phase 1a (parallel): each node's signature = its matched rule indices,
+        // in stored order (order matters for same-specificity tie-breaks).
+        let signatures: Vec<Box<[usize]>> = (0..count)
             .into_par_iter()
-            .flat_map_iter(|node_idx| {
-                let node_id = NodeId(node_idx as u32);
-                self.node_winners(node_id)
-                    .into_iter()
-                    .map(move |w| (node_id, w))
+            .map(|i| {
+                self.matched_rules[i]
+                    .iter()
+                    .map(|(_, &r)| r)
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice()
             })
             .collect();
 
-        // Phase 2 (parallel): apply winners to the DB concurrently, keeping
-        // only the ones whose stored value actually changed.
-        let changed: Vec<(NodeId, &Property<'static>)> = winners
+        // Phase 1b (sequential, cheap): map each distinct signature to a
+        // representative node, and resolve that representative's winners once.
+        let mut rep: HashMap<&[usize], NodeId> = HashMap::new();
+        for (i, sig) in signatures.iter().enumerate() {
+            rep.entry(sig).or_insert(NodeId(i as u32));
+        }
+        let winners_by_rep: HashMap<NodeId, Vec<&Property<'static>>> = rep
+            .values()
+            .copied()
+            .collect::<Vec<_>>()
             .into_par_iter()
+            .map(|node| (node, self.node_winners(node)))
+            .collect();
+
+        // Phase 2 (parallel): apply each node's (shared) winners to the DB.
+        // Winners equal to their box-model initial (zero margin/padding) are
+        // *not* stored: a later read returns the same zero via the sparse
+        // default, so skipping keeps the node's box-model group absent — cheaper
+        // reads (the sparse-default fast path fires) and less storage — with
+        // identical layout/serialization. (A reset `* { margin:0; padding:0 }`
+        // otherwise writes a zero to every node.)
+        let changed: Vec<(NodeId, &Property<'static>)> = (0..count)
+            .into_par_iter()
+            .flat_map_iter(|i| {
+                let node_id = NodeId(i as u32);
+                let rep_node = rep[signatures[i].as_ref()];
+                winners_by_rep[&rep_node].iter().map(move |&w| (node_id, w))
+            })
             .filter(|&(node_id, winner)| {
+                if is_zero_box_default(winner) {
+                    return false;
+                }
                 self.db
                     .set_property(node_id, winner.clone(), Specificity::INLINE)
             })
@@ -493,6 +532,51 @@ impl Styler {
             }
         }
         winners
+    }
+}
+
+/// Whether `property` is a box-model margin/padding equal to its initial value
+/// (zero in any unit, or `0%`). Such a value need not be stored: reads fall back
+/// to the same zero default. `auto`/`calc()` are never treated as zero.
+fn is_zero_box_default(property: &Property<'static>) -> bool {
+    use lightningcss::values::length::LengthPercentageOrAuto as Lpa;
+    use lightningcss::values::length::LengthValue;
+    use lightningcss::values::percentage::DimensionPercentage;
+
+    fn length_value_is_zero(lv: &LengthValue) -> bool {
+        use LengthValue::{Cm, Em, In, Lh, Mm, Pc, Pt, Px, Q, Rem, Rlh};
+        // A zero length is 0px in every unit. Listed units cover authored
+        // zeros (notably unitless `0`, which parses to `Px(0.0)`); other,
+        // rarer units conservatively fall through to `false` (still correct,
+        // just not skipped).
+        matches!(
+            lv,
+            Px(v) | In(v) | Cm(v) | Mm(v) | Q(v) | Pt(v) | Pc(v) | Em(v) | Rem(v) | Lh(v) | Rlh(v)
+            if *v == 0.0
+        )
+    }
+
+    fn lpa_is_zero(v: &Lpa) -> bool {
+        match v {
+            Lpa::Auto => false,
+            Lpa::LengthPercentage(lp) => match lp {
+                DimensionPercentage::Dimension(lv) => length_value_is_zero(lv),
+                DimensionPercentage::Percentage(p) => p.0 == 0.0,
+                DimensionPercentage::Calc(_) => false,
+            },
+        }
+    }
+
+    match property {
+        Property::MarginTop(v)
+        | Property::MarginRight(v)
+        | Property::MarginBottom(v)
+        | Property::MarginLeft(v)
+        | Property::PaddingTop(v)
+        | Property::PaddingRight(v)
+        | Property::PaddingBottom(v)
+        | Property::PaddingLeft(v) => lpa_is_zero(v),
+        _ => false,
     }
 }
 
