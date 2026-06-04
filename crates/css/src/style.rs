@@ -1,22 +1,55 @@
 //! CSS style application - matches selectors against DOM and stores properties.
 
 use crate::ParsedRule;
+use crate::selectors::{BucketKey, selector_list_keys};
+use dashmap::DashMap;
 use lightningcss::declaration::DeclarationBlock;
 use lightningcss::properties::{Property, PropertyId};
 use lightningcss::stylesheet::ParserOptions;
 use rewrite_core::{Database, NodeId, Specificity, Subscriptions};
 use rewrite_html::{DomTree, NodeData};
+use rustc_hash::FxBuildHasher;
+use smallvec::SmallVec;
 use std::sync::Arc;
 
 /// Minimum specificity to be considered "confident" - at least one class or id.
 const CONFIDENCE_THRESHOLD: Specificity = Specificity::new(0, 1, 0);
 
+/// Candidate-count above which a rule's matching loop is run on rayon. Below
+/// it, the rayon fork/join overhead outweighs the work, so we stay serial.
+const PARALLEL_MATCH_THRESHOLD: usize = 256;
+
 /// Holds parsed CSS rules and applies them to the DOM.
+///
+/// Matching is driven by two inverted indexes keyed by the *subject*
+/// (rightmost) compound of each selector — see [`crate::selectors`]. The rule
+/// index lets a node test only the rules whose key it carries; the node index
+/// lets a new rule touch only the nodes that could match it. Both replace the
+/// former O(rules × nodes) scans with O(candidates).
 pub struct Styler {
     rules: boxcar::Vec<ParsedRule>,
     /// Maps each node (by index) to indices of matching rules in `rules`.
     /// Kept in sync with DomTree - a new empty vec is added for each node in style_node.
     matched_rules: boxcar::Vec<boxcar::Vec<usize>>,
+    /// Rule index: bucket key → indices of stylesheet rules whose subject
+    /// compound carries that key.
+    rule_index: DashMap<BucketKey, Vec<usize>, FxBuildHasher>,
+    /// Rules whose subject compound has no indexable key (`*`, `[attr]`,
+    /// `:hover`, …): tested against every node.
+    universal_rules: boxcar::Vec<usize>,
+    /// Node index: bucket key → nodes carrying that key. Lets a new rule find
+    /// its candidate nodes without scanning the whole tree.
+    node_index: DashMap<BucketKey, Vec<NodeId>, FxBuildHasher>,
+    /// Every styled node, in id order — the candidate set for a universal rule.
+    all_nodes: boxcar::Vec<NodeId>,
+    /// Nodes whose `display` has been set by a *confident* rule (class/id/
+    /// inline). Until a node's display is confident, its layout shouldn't be
+    /// forced — a tentative `display` (a low-confidence UA `div{display:block}`)
+    /// would just be re-laid-out once the real value lands, so layout defers.
+    confident_display: dashmap::DashSet<NodeId, FxBuildHasher>,
+    /// Set once all stylesheets are parsed and the cascade is final. From then
+    /// on every value is confident, so layout for all remaining nodes is forced.
+    parse_done: std::sync::atomic::AtomicBool,
     tree: Arc<DomTree>,
     db: Arc<Database>,
     subscriptions: Arc<Subscriptions>,
@@ -28,10 +61,105 @@ impl Styler {
         Self {
             rules: boxcar::Vec::new(),
             matched_rules: boxcar::Vec::new(),
+            rule_index: DashMap::with_hasher(FxBuildHasher),
+            universal_rules: boxcar::Vec::new(),
+            node_index: DashMap::with_hasher(FxBuildHasher),
+            all_nodes: boxcar::Vec::new(),
+            confident_display: dashmap::DashSet::with_hasher(FxBuildHasher),
+            parse_done: std::sync::atomic::AtomicBool::new(false),
             tree,
             db,
             subscriptions,
         }
+    }
+
+    /// Whether `node`'s layout may be forced yet: true once its `display` is
+    /// confidently known (a class/id/inline rule set it) or once parsing is
+    /// complete. Layout subscribers gate on this to avoid relayout churn on
+    /// tentative values.
+    pub fn is_layout_ready(&self, node: NodeId) -> bool {
+        self.parse_done.load(std::sync::atomic::Ordering::Acquire)
+            || self.confident_display.contains(&node)
+    }
+
+    /// The bucket keys a node carries: its tag (lowercased), each class, its id.
+    fn node_bucket_keys(&self, node: NodeId) -> SmallVec<[BucketKey; 4]> {
+        let mut keys = SmallVec::new();
+        let NodeData::Element { tag, attributes } = &self.tree.nodes[node.0 as usize] else {
+            return keys;
+        };
+        keys.push(BucketKey::Tag(
+            self.tree.interner.resolve(tag).to_ascii_lowercase(),
+        ));
+        if let Some(class_key) = self.tree.interner.get("class")
+            && let Some(classes) = attributes.get(&class_key)
+        {
+            for c in classes.split_whitespace() {
+                keys.push(BucketKey::Class(c.to_string()));
+            }
+        }
+        if let Some(id_key) = self.tree.interner.get("id")
+            && let Some(id) = attributes.get(&id_key)
+        {
+            keys.push(BucketKey::Id(id.to_string()));
+        }
+        keys
+    }
+
+    /// Record a node in the node index (for rule→node candidate lookup).
+    fn index_node(&self, node: NodeId) {
+        self.all_nodes.push(node);
+        for key in self.node_bucket_keys(node) {
+            self.node_index.entry(key).or_default().push(node);
+        }
+    }
+
+    /// Record a rule in the rule index under each of its selectors' keys.
+    fn index_rule(&self, rule_idx: usize, keys: &[Option<BucketKey>]) {
+        for key in keys {
+            match key {
+                Some(k) => {
+                    self.rule_index.entry(k.clone()).or_default().push(rule_idx);
+                }
+                None => {
+                    self.universal_rules.push(rule_idx);
+                }
+            }
+        }
+    }
+
+    /// Candidate rule indices for a node: rules keyed by the node's tag/class/id
+    /// plus the universal bucket, in ascending (source) order, deduplicated.
+    fn candidate_rules(&self, node: NodeId) -> Vec<usize> {
+        let mut out: Vec<usize> = Vec::new();
+        for key in self.node_bucket_keys(node) {
+            if let Some(bucket) = self.rule_index.get(&key) {
+                out.extend(bucket.iter().copied());
+            }
+        }
+        for (_, &idx) in self.universal_rules.iter() {
+            out.push(idx);
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Candidate nodes for a rule with the given per-selector keys: nodes
+    /// carrying any of the keys (or all nodes if any selector is universal).
+    fn candidate_nodes(&self, keys: &[Option<BucketKey>]) -> Vec<NodeId> {
+        if keys.iter().any(Option::is_none) {
+            return self.all_nodes.iter().map(|(_, &n)| n).collect();
+        }
+        let mut out: Vec<NodeId> = Vec::new();
+        for key in keys.iter().flatten() {
+            if let Some(bucket) = self.node_index.get(key) {
+                out.extend(bucket.iter().copied());
+            }
+        }
+        out.sort_unstable_by_key(|n| n.0);
+        out.dedup();
+        out
     }
 
     /// Apply a winning property: write it to the database and only broadcast
@@ -49,35 +177,70 @@ impl Styler {
         }
     }
 
-    /// Add a rule and apply it to all existing nodes in the tree.
+    /// Add a stylesheet rule and apply it to its candidate nodes.
+    ///
+    /// The rule is indexed by its subject-compound key(s); only nodes carrying
+    /// one of those keys (or every node, for a universal selector) are tested.
     pub fn add_rule(&self, rule: ParsedRule) {
         let rule_idx = self.rules.count();
-        let node_count = self.tree.nodes.count();
+        let keys = match &rule {
+            ParsedRule::Stylesheet { selectors, .. } => Some(selector_list_keys(selectors)),
+            ParsedRule::Inline { .. } => None,
+        };
         self.rules.push(rule);
 
-        for idx in 0..node_count {
-            let node_id = NodeId(idx as u32);
-            if self.rules[rule_idx].matches(node_id, &self.tree) {
-                self.apply_rule(node_id, rule_idx);
+        let Some(keys) = keys else {
+            // Inline rules target a specific node and are applied directly in
+            // `style_node`; they are never added through this path.
+            return;
+        };
+        self.index_rule(rule_idx, &keys);
+
+        // Match the rule against its candidate nodes. Each candidate is tested
+        // independently — `matches` reads only the immutable rule/DOM tables,
+        // and `apply_rule` touches only that node's own `matched_rules` entry
+        // and its own (now concurrency-safe) DB rows — so for rules with many
+        // candidates (a common class, the universal bucket) the loop fans out
+        // across rayon. The per-node results are independent of order, so the
+        // final matched set and cascade are identical to the serial loop.
+        //
+        // Selector matching inside `add_rule` is the dominant cost of loading a
+        // page with a real stylesheet (each rule × its candidates), so this is
+        // where the parallelism pays.
+        let candidates = self.candidate_nodes(&keys);
+        if candidates.len() >= PARALLEL_MATCH_THRESHOLD {
+            use rayon::prelude::*;
+            candidates.into_par_iter().for_each(|node_id| {
+                if self.rules[rule_idx].matches(node_id, &self.tree) {
+                    self.apply_rule(node_id, rule_idx);
+                }
+            });
+        } else {
+            for node_id in candidates {
+                if self.rules[rule_idx].matches(node_id, &self.tree) {
+                    self.apply_rule(node_id, rule_idx);
+                }
             }
         }
     }
 
-    /// Apply all rules to a newly added node, including its inline styles.
+    /// Apply matching rules to a newly added node, including its inline styles.
     /// Called during CreateNode — the node may not have a parent yet.
     pub fn style_node(&self, node_id: NodeId) {
-        // Ensure storage exists for this node
+        // Ensure storage exists for this node.
         while self.matched_rules.count() <= node_id.0 as usize {
             self.matched_rules.push(boxcar::Vec::new());
         }
+        self.index_node(node_id);
 
-        // Apply stylesheet rules
-        self.rules
-            .iter()
-            .filter(|(_, rule)| rule.matches(node_id, &self.tree))
-            .for_each(|(idx, _)| self.apply_rule(node_id, idx));
+        // Apply candidate stylesheet rules in source order.
+        for idx in self.candidate_rules(node_id) {
+            if self.rules[idx].matches(node_id, &self.tree) {
+                self.apply_rule(node_id, idx);
+            }
+        }
 
-        // Parse and add inline styles as a rule
+        // Parse and add inline styles as a rule (applied directly to this node).
         if let Some(rule) = parse_inline_styles(node_id, &self.tree) {
             let rule_idx = self.rules.count();
             self.rules.push(rule);
@@ -85,20 +248,19 @@ impl Styler {
         }
     }
 
-    /// Re-match stylesheet rules after the node has been placed in the tree.
+    /// Re-match candidate rules after the node has been placed in the tree.
     /// Called during AppendChild — ancestor-dependent selectors (e.g. `div > p`)
     /// can now match because the node has a parent.
     pub fn restyle_node(&self, node_id: NodeId) {
         let node_rules = &self.matched_rules[node_id.0 as usize];
 
-        for (rule_idx, rule) in self.rules.iter() {
-            // Skip rules already matched for this node
-            if node_rules.iter().any(|(_, &idx)| idx == rule_idx) {
+        for idx in self.candidate_rules(node_id) {
+            // Skip rules already matched for this node.
+            if node_rules.iter().any(|(_, &i)| i == idx) {
                 continue;
             }
-
-            if rule.matches(node_id, &self.tree) {
-                self.apply_rule(node_id, rule_idx);
+            if self.rules[idx].matches(node_id, &self.tree) {
+                self.apply_rule(node_id, idx);
             }
         }
     }
@@ -116,6 +278,7 @@ impl Styler {
         for prop in &props.normal {
             let prop_id = prop.property_id();
             if is_confident && !self.is_dominated(node_rules, &prop_id, rule_specificity, false) {
+                self.mark_if_display(node_id, &prop_id);
                 self.notify_if_changed(node_id, prop);
             }
         }
@@ -124,12 +287,21 @@ impl Styler {
         for prop in &props.important {
             let prop_id = prop.property_id();
             if is_confident && !self.is_dominated(node_rules, &prop_id, rule_specificity, true) {
+                self.mark_if_display(node_id, &prop_id);
                 self.notify_if_changed(node_id, prop);
             }
         }
 
         // Record the match
         self.matched_rules[node_id.0 as usize].push(rule_idx);
+    }
+
+    /// Mark a node's display as confident before notifying it, so a layout
+    /// subscriber processing that notification sees the node as ready.
+    fn mark_if_display(&self, node_id: NodeId, prop_id: &PropertyId<'static>) {
+        if matches!(prop_id, PropertyId::Display) {
+            self.confident_display.insert(node_id);
+        }
     }
 
     /// Check if there's an existing rule with higher specificity for this property.
@@ -236,36 +408,91 @@ impl Styler {
     /// Flush all low-confidence rules: resolve the cascade for each property
     /// and notify only the winning value.
     /// Call this after stylesheet parsing is complete.
+    ///
+    /// Both phases run in parallel across rayon:
+    ///
+    /// - **Phase 1 (resolve)** is embarrassingly parallel: each node reads only
+    ///   its own matched rules and the immutable rule table, with no cross-node
+    ///   dependencies (inheritance is resolved later, on demand, during layout).
+    ///   It collects each node's winning properties as borrows into the rule
+    ///   table (no clones).
+    /// - **Phase 2 (apply)** writes the winners to the sparse-tree DB. This is
+    ///   now safe to parallelize: the DB is order-independent and concurrency-
+    ///   safe (no relationship links to wire up — inheritance walks DOM
+    ///   ancestors on read), and each `(node, property)` winner is distinct, so
+    ///   the concurrent writes never collide.
+    ///
+    /// Subscriber notification is done sequentially *after* the parallel writes:
+    /// during flush every subscriber is still gated (layout forcing waits for
+    /// the `finalize` broadcast), so the per-property notify is effectively a
+    /// no-op here — running it serially just avoids pointless contention on the
+    /// subscribers' mutex from every rayon worker.
     pub fn flush(&self) {
-        // Collect all property IDs from low-confidence rules per node,
-        // then resolve the full cascade to find the winner.
-        for node_idx in 0..self.matched_rules.count() {
-            let node_id = NodeId(node_idx as u32);
-            let node_rules = &self.matched_rules[node_idx];
+        use rayon::prelude::*;
 
-            // Collect unique property IDs from low-confidence rules for this node.
-            let mut prop_ids: Vec<PropertyId<'static>> = Vec::new();
-            for (_, &rule_idx) in node_rules.iter() {
-                let rule = &self.rules[rule_idx];
-                if rule.specificity() >= CONFIDENCE_THRESHOLD {
-                    continue;
-                }
-                let props = rule.properties();
-                for prop in props.normal.iter().chain(props.important.iter()) {
-                    let pid = prop.property_id();
-                    if !prop_ids.contains(&pid) {
-                        prop_ids.push(pid);
-                    }
-                }
+        // Phase 1 (parallel, pure): resolve each node's winning low-confidence
+        // properties. Reads only immutable tables; returns borrows, no clones.
+        let winners: Vec<(NodeId, &Property<'static>)> = (0..self.matched_rules.count())
+            .into_par_iter()
+            .flat_map_iter(|node_idx| {
+                let node_id = NodeId(node_idx as u32);
+                self.node_winners(node_id)
+                    .into_iter()
+                    .map(move |w| (node_id, w))
+            })
+            .collect();
+
+        // Phase 2 (parallel): apply winners to the DB concurrently, keeping
+        // only the ones whose stored value actually changed.
+        let changed: Vec<(NodeId, &Property<'static>)> = winners
+            .into_par_iter()
+            .filter(|&(node_id, winner)| {
+                self.db
+                    .set_property(node_id, winner.clone(), Specificity::INLINE)
+            })
+            .collect();
+
+        // Notify changed properties sequentially (gated no-op during flush).
+        for (node_id, winner) in changed {
+            self.subscriptions.notify_property(node_id, winner);
+        }
+
+        // All stylesheets parsed: the cascade is now final, so every node's
+        // layout may be forced.
+        self.parse_done
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.subscriptions.notify_finalize();
+    }
+
+    /// Resolve the cascade winners for a single node's low-confidence
+    /// properties, returned as borrows into the rule table. The unit of
+    /// parallel work in [`Self::flush`]; performs no DB mutation.
+    fn node_winners(&self, node_id: NodeId) -> Vec<&Property<'static>> {
+        let node_rules = &self.matched_rules[node_id.0 as usize];
+
+        // Collect unique property IDs from low-confidence rules for this node.
+        let mut prop_ids: Vec<PropertyId<'static>> = Vec::new();
+        for (_, &rule_idx) in node_rules.iter() {
+            let rule = &self.rules[rule_idx];
+            if rule.specificity() >= CONFIDENCE_THRESHOLD {
+                continue;
             }
-
-            // For each property, resolve the full cascade and notify the winner.
-            for prop_id in &prop_ids {
-                if let Some(winner) = self.cascade_winner(node_id, prop_id) {
-                    self.notify_if_changed(node_id, winner);
+            let props = rule.properties();
+            for prop in props.normal.iter().chain(props.important.iter()) {
+                let pid = prop.property_id();
+                if !prop_ids.contains(&pid) {
+                    prop_ids.push(pid);
                 }
             }
         }
+
+        let mut winners = Vec::with_capacity(prop_ids.len());
+        for prop_id in &prop_ids {
+            if let Some(winner) = self.cascade_winner(node_id, prop_id) {
+                winners.push(winner);
+            }
+        }
+        winners
     }
 }
 

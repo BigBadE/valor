@@ -19,7 +19,7 @@
 mod macros;
 mod resolver;
 
-pub use resolver::{LayoutEnv, ResolveContext, StylerAccess, css_sentinel, record_css_read};
+pub use resolver::{ResolveContext, StylerAccess, StylerFactory, css_sentinel, record_css_read};
 
 use lightningcss::properties::PropertyId;
 use std::ptr::from_ref;
@@ -112,6 +112,18 @@ pub type ImperativeFn = fn(
     styler: &dyn StylerAccess,
     resolve: &mut dyn FnMut(&'static Formula, NodeId, &dyn StylerAccess) -> Option<Subpixel>,
 ) -> Option<Vec<(NodeId, Subpixel)>>;
+
+/// Per-node imperative resolver: computes a *single* value for one node by
+/// running arbitrary Rust, reading inputs through the `resolve` callback. Unlike
+/// [`ImperativeFn`] (a container batch), this caches as one ordinary entry, so
+/// its reads are captured as that entry's forward deps and incrementality is
+/// preserved at the node level. Used to "fuse" a node's box (size/offset) into
+/// a few entries instead of a deep tree of `BinOp`/`CssValue`/`Related` nodes.
+pub type ComputeFn = fn(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut dyn FnMut(&'static Formula, NodeId, &dyn StylerAccess) -> Option<Subpixel>,
+) -> Option<Subpixel>;
 
 // ============================================================================
 // Formula List
@@ -233,6 +245,11 @@ pub enum Formula {
     /// The function returns results for multiple nodes at once. The resolver
     /// inserts all of them into the cache, so sibling lookups are O(1).
     Imperative(ImperativeFn),
+
+    /// Per-node imperative: computes one value for the current node inline (see
+    /// [`ComputeFn`]). Caches as a single entry whose forward deps are captured
+    /// from the reads it makes — used to fuse a node's box computation.
+    Compute(ComputeFn),
 }
 
 /// Parameters for `Formula::LineAggregate`.
@@ -390,7 +407,8 @@ impl Formula {
             | Formula::ViewportWidth
             | Formula::ViewportHeight
             | Formula::InlineMeasure(_, _)
-            | Formula::Imperative(_) => {}
+            | Formula::Imperative(_)
+            | Formula::Compute(_) => {}
         }
     }
 
@@ -430,8 +448,8 @@ impl Formula {
             Formula::Related(rel, _) => {
                 matches!(rel, SingleRelationship::Self_)
             }
-            // Aggregate/Imperative read other nodes — handled by propagation.
-            Formula::Aggregate(_, _) | Formula::Imperative(_) => false,
+            // Aggregate/Imperative/Compute read other nodes — handled by propagation.
+            Formula::Aggregate(_, _) | Formula::Imperative(_) | Formula::Compute(_) => false,
             // InlineMeasure reads font properties (font-size, font-family,
             // font-weight, font-style) indirectly via measure_text().
             // Report dependency on these so text is re-measured when they change.
@@ -561,8 +579,8 @@ impl Formula {
                 flags.insert(DependencyFlags::SIBLINGS);
                 flags.insert(DependencyFlags::PARENT);
             }
-            Formula::Imperative(_) => {
-                // Imperative functions can depend on anything.
+            Formula::Imperative(_) | Formula::Compute(_) => {
+                // Imperative/Compute functions can depend on anything.
                 flags.insert(DependencyFlags::ALL);
             }
         }

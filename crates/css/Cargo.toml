@@ -12,6 +12,10 @@ parcel_selectors = "0.28"
 cssparser = "0.33"
 lasso = "0.7"
 boxcar = "0.2"
+dashmap = "6.1"
+rustc-hash = "2.1"
+smallvec = "1.13"
+rayon = "1.10"
 
 [lints]
 workspace = true

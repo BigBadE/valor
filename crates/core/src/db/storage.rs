@@ -57,6 +57,13 @@ impl Database {
         }
     }
 
+    /// Whether `node` has *any* explicitly-set property in `prop_id`'s group.
+    /// When false, every property in that group has its default value on this
+    /// node — the sparse-tree "this node is boring" oracle. O(1).
+    pub fn group_present(&self, node: NodeId, prop_id: &PropertyId<'static>) -> bool {
+        classify(prop_id).is_some_and(|group| self.tree_for_group(group).contains(node))
+    }
+
     /// Set a property for a node, routing it to the appropriate sparse
     /// tree based on its property group.
     ///
@@ -76,62 +83,11 @@ impl Database {
             return false;
         };
 
-        let tree = self.tree_for_group(group);
-        let dom_tree = &self.tree;
-
-        tree.set_property(node, property, specificity, |node_id| {
-            // Walk up DOM ancestors to find the nearest one already in this sparse tree.
-            let mut current = dom_tree.parent(node_id);
-            while let Some(ancestor) = current {
-                if tree.contains(ancestor) {
-                    return Some(ancestor);
-                }
-                current = dom_tree.parent(ancestor);
-            }
-            None
-        })
-    }
-
-    /// Fix sparse-tree relationships for a node after its DOM parent
-    /// has been set.
-    ///
-    /// Call this after `AppendChild` so that nodes which entered a
-    /// sparse tree during `CreateNode` (before having a DOM parent)
-    /// get their sparse parent pointers corrected.
-    pub fn relink_node(&self, node: NodeId) {
-        let dom_tree = &self.tree;
-
-        let find_parent = |tree: &SparseTree, node_id: NodeId| -> Option<NodeId> {
-            let mut current = dom_tree.parent(node_id);
-            while let Some(ancestor) = current {
-                if tree.contains(ancestor) {
-                    return Some(ancestor);
-                }
-                current = dom_tree.parent(ancestor);
-            }
-            None
-        };
-
-        let is_ancestor = |ancestor: NodeId, descendant: NodeId| -> bool {
-            let mut current = dom_tree.parent(descendant);
-            while let Some(candidate) = current {
-                if candidate == ancestor {
-                    return true;
-                }
-                current = dom_tree.parent(candidate);
-            }
-            false
-        };
-
-        for tree in [
-            &self.text,
-            &self.background,
-            &self.box_model,
-            &self.layout,
-            &self.position,
-        ] {
-            tree.relink_node(node, |node_id| find_parent(tree, node_id), &is_ancestor);
-        }
+        // Order-independent and concurrency-safe: the sparse tree stores no
+        // relationship links (inheritance walks DOM ancestors on read), so a
+        // node can be inserted in any order, from any thread.
+        self.tree_for_group(group)
+            .set_property(node, property, specificity)
     }
 
     /// Get a property for a node by `PropertyId`.
@@ -195,17 +151,6 @@ impl Database {
                 | Property::BorderBottomStyle(LineStyle::None)
                 | Property::BorderLeftStyle(LineStyle::None)
         )
-    }
-
-    /// Get sparse-tree neighbors (parent, children, siblings) for a
-    /// node in the sparse tree that owns the given property. Returns
-    /// an empty vec if the property isn't classified or the node isn't
-    /// in the relevant tree.
-    pub fn neighbors(&self, node: NodeId, prop_id: &PropertyId<'static>) -> Vec<NodeId> {
-        let Some(group) = classify(prop_id) else {
-            return Vec::new();
-        };
-        self.tree_for_group(group).neighbors(node)
     }
 
     /// Get the DOM parent of a node, if any.

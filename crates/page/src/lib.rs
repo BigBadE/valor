@@ -78,7 +78,6 @@ impl<'br> Page<'br> {
                         Arc::new(std::sync::Mutex::new(Vec::new()));
 
                     let css_chunks_cb = css_chunks.clone();
-                    let db = self.db.clone();
 
                     let mut parser = HtmlParser::new(
                         move |update| {
@@ -92,7 +91,6 @@ impl<'br> Page<'br> {
                                     let parent = *parent;
                                     let child = *child;
                                     let node_id = tree.apply_update(update);
-                                    db.relink_node(child);
                                     styler.restyle_node(child);
 
                                     // Buffer CSS text from <style> elements.

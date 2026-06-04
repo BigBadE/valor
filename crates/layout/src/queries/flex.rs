@@ -1897,6 +1897,81 @@ fn flex_offset_col_reverse_query(
 }
 
 // ============================================================================
+// Prefix-sum offset batches (O(n) per container, replacing O(n²) per-item
+// `aggregate!(Sum/Count, OrderedPrevSiblings, ...)`).
+//
+// A flex item's main offset is built from two prefix quantities over its
+// preceding (ordered, non-excluded) siblings: the sum of their main margin-box
+// sizes, and their count (for inter-item gaps). Computed per item via
+// `aggregate!(... OrderedPrevSiblings ...)`, each is O(i), making a container
+// O(n²). These imperative batches compute the whole prefix sequence for a
+// container in one O(n) left-to-right pass, cached once per container; each
+// item then reads its value in O(1). The surrounding justify-content / spacing
+// math is unchanged — only the prefix sub-expressions are linearized.
+// ============================================================================
+
+/// Per item, the sum of preceding ordered siblings' main margin-box sizes
+/// (matches `aggregate!(Sum, OrderedPrevSiblings, flex_item_main_query, axis)`).
+fn flex_prefix_main_impl(
+    axis: Axis,
+    styler: &dyn StylerAccess,
+    resolve: &mut dyn FnMut(&'static Formula, NodeId, &dyn StylerAccess) -> Option<Subpixel>,
+) -> Option<Vec<(NodeId, Subpixel)>> {
+    let parent = styler.related(SingleRelationship::Parent);
+    let children = parent.related_iter(MultiRelationship::OrderedChildren);
+    let mut out = Vec::with_capacity(children.len());
+    let mut running = Subpixel::ZERO;
+    for child in &children {
+        out.push((child.node_id(), running));
+        if let Some(formula) = flex_item_main_query(child.as_ref(), axis)
+            && let Some(size) = resolve(formula, child.node_id(), child.as_ref())
+        {
+            running += size;
+        }
+    }
+    Some(out)
+}
+
+/// Horizontal main-axis prefix-sum batch.
+fn flex_prefix_main_h(
+    _node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut dyn FnMut(&'static Formula, NodeId, &dyn StylerAccess) -> Option<Subpixel>,
+) -> Option<Vec<(NodeId, Subpixel)>> {
+    flex_prefix_main_impl(Axis::Horizontal, styler, resolve)
+}
+
+/// Vertical main-axis prefix-sum batch.
+fn flex_prefix_main_v(
+    _node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut dyn FnMut(&'static Formula, NodeId, &dyn StylerAccess) -> Option<Subpixel>,
+) -> Option<Vec<(NodeId, Subpixel)>> {
+    flex_prefix_main_impl(Axis::Vertical, styler, resolve)
+}
+
+/// Per item, the count of preceding non-excluded ordered siblings, as
+/// `Subpixel::raw(count)` (matches `aggregate!(Count, OrderedPrevSiblings,
+/// always_query)`, where `Count` yields `Subpixel::raw(len)`).
+fn flex_prefix_count(
+    _node: NodeId,
+    styler: &dyn StylerAccess,
+    _resolve: &mut dyn FnMut(&'static Formula, NodeId, &dyn StylerAccess) -> Option<Subpixel>,
+) -> Option<Vec<(NodeId, Subpixel)>> {
+    let parent = styler.related(SingleRelationship::Parent);
+    let children = parent.related_iter(MultiRelationship::OrderedChildren);
+    let mut out = Vec::with_capacity(children.len());
+    let mut count: i32 = 0;
+    for child in &children {
+        out.push((child.node_id(), Subpixel::raw(count)));
+        if always_query(child.as_ref()).is_some() {
+            count += 1;
+        }
+    }
+    Some(out)
+}
+
+// ============================================================================
 // Main-axis auto margin offset formulas
 // ============================================================================
 
@@ -1925,31 +2000,21 @@ fn build_main_auto_margin_offset_h_row(start_auto: bool) -> &'static Formula {
     if start_auto {
         // Include this item's start auto margin in offset
         add!(
-            aggregate!(
-                Sum,
-                OrderedPrevSiblings,
-                flex_item_main_query,
-                Axis::Horizontal
-            ),
+            imperative!(flex_prefix_main_h),
             aggregate!(Sum, OrderedPrevSiblings, flex_item_auto_margin_row_query),
             per_auto_h!(),
             mul!(
-                aggregate!(Count, OrderedPrevSiblings, always_query),
+                imperative!(flex_prefix_count),
                 related_val!(Parent, css_prop!(ColumnGap))
             )
         )
     } else {
         // margin-right only auto: no start margin offset, but prev siblings may have auto margins
         add!(
-            aggregate!(
-                Sum,
-                OrderedPrevSiblings,
-                flex_item_main_query,
-                Axis::Horizontal
-            ),
+            imperative!(flex_prefix_main_h),
             aggregate!(Sum, OrderedPrevSiblings, flex_item_auto_margin_row_query),
             mul!(
-                aggregate!(Count, OrderedPrevSiblings, always_query),
+                imperative!(flex_prefix_count),
                 related_val!(Parent, css_prop!(ColumnGap))
             )
         )
@@ -1975,30 +2040,20 @@ fn build_main_auto_margin_offset_v_col(start_auto: bool) -> &'static Formula {
 
     if start_auto {
         add!(
-            aggregate!(
-                Sum,
-                OrderedPrevSiblings,
-                flex_item_main_query,
-                Axis::Vertical
-            ),
+            imperative!(flex_prefix_main_v),
             aggregate!(Sum, OrderedPrevSiblings, flex_item_auto_margin_col_query),
             per_auto_v!(),
             mul!(
-                aggregate!(Count, OrderedPrevSiblings, always_query),
+                imperative!(flex_prefix_count),
                 related_val!(Parent, css_prop!(RowGap))
             )
         )
     } else {
         add!(
-            aggregate!(
-                Sum,
-                OrderedPrevSiblings,
-                flex_item_main_query,
-                Axis::Vertical
-            ),
+            imperative!(flex_prefix_main_v),
             aggregate!(Sum, OrderedPrevSiblings, flex_item_auto_margin_col_query),
             mul!(
-                aggregate!(Count, OrderedPrevSiblings, always_query),
+                imperative!(flex_prefix_count),
                 related_val!(Parent, css_prop!(RowGap))
             )
         )
@@ -2021,14 +2076,9 @@ fn build_main_offset_normal_h_row(jc: JustifyMode) -> &'static Formula {
             // offset = margin_left + prev_sizes + prev_count * gap
             add!(
                 css_prop!(MarginLeft),
-                aggregate!(
-                    Sum,
-                    OrderedPrevSiblings,
-                    flex_item_main_query,
-                    Axis::Horizontal
-                ),
+                imperative!(flex_prefix_main_h),
                 mul!(
-                    aggregate!(Count, OrderedPrevSiblings, always_query),
+                    imperative!(flex_prefix_count),
                     related_val!(Parent, css_prop!(ColumnGap))
                 )
             )
@@ -2038,14 +2088,9 @@ fn build_main_offset_normal_h_row(jc: JustifyMode) -> &'static Formula {
             add!(
                 css_prop!(MarginLeft),
                 max!(justify_free_h_row!(), constant!(Subpixel::ZERO)),
-                aggregate!(
-                    Sum,
-                    OrderedPrevSiblings,
-                    flex_item_main_query,
-                    Axis::Horizontal
-                ),
+                imperative!(flex_prefix_main_h),
                 mul!(
-                    aggregate!(Count, OrderedPrevSiblings, always_query),
+                    imperative!(flex_prefix_count),
                     related_val!(Parent, css_prop!(ColumnGap))
                 )
             )
@@ -2057,14 +2102,9 @@ fn build_main_offset_normal_h_row(jc: JustifyMode) -> &'static Formula {
                     max!(justify_free_h_row!(), constant!(Subpixel::ZERO)),
                     constant!(Subpixel::raw(2))
                 ),
-                aggregate!(
-                    Sum,
-                    OrderedPrevSiblings,
-                    flex_item_main_query,
-                    Axis::Horizontal
-                ),
+                imperative!(flex_prefix_main_h),
                 mul!(
-                    aggregate!(Count, OrderedPrevSiblings, always_query),
+                    imperative!(flex_prefix_count),
                     related_val!(Parent, css_prop!(ColumnGap))
                 )
             )
@@ -2074,14 +2114,9 @@ fn build_main_offset_normal_h_row(jc: JustifyMode) -> &'static Formula {
             // offset = margin_left + prev_sizes + prev_count * (gap + per_gap)
             add!(
                 css_prop!(MarginLeft),
-                aggregate!(
-                    Sum,
-                    OrderedPrevSiblings,
-                    flex_item_main_query,
-                    Axis::Horizontal
-                ),
+                imperative!(flex_prefix_main_h),
                 mul!(
-                    aggregate!(Count, OrderedPrevSiblings, always_query),
+                    imperative!(flex_prefix_count),
                     add!(
                         related_val!(Parent, css_prop!(ColumnGap)),
                         div!(
@@ -2117,14 +2152,9 @@ fn build_main_offset_normal_h_row(jc: JustifyMode) -> &'static Formula {
                     ),
                     constant!(Subpixel::raw(2))
                 ),
-                aggregate!(
-                    Sum,
-                    OrderedPrevSiblings,
-                    flex_item_main_query,
-                    Axis::Horizontal
-                ),
+                imperative!(flex_prefix_main_h),
                 mul!(
-                    aggregate!(Count, OrderedPrevSiblings, always_query),
+                    imperative!(flex_prefix_count),
                     add!(
                         related_val!(Parent, css_prop!(ColumnGap)),
                         div!(
@@ -2148,10 +2178,7 @@ fn build_main_offset_normal_h_row(jc: JustifyMode) -> &'static Formula {
             add!(
                 css_prop!(MarginLeft),
                 mul!(
-                    add!(
-                        aggregate!(Count, OrderedPrevSiblings, always_query),
-                        constant!(Subpixel::raw(1))
-                    ),
+                    add!(imperative!(flex_prefix_count), constant!(Subpixel::raw(1))),
                     div!(
                         max!(justify_free_h_row!(), constant!(Subpixel::ZERO)),
                         max!(
@@ -2166,14 +2193,9 @@ fn build_main_offset_normal_h_row(jc: JustifyMode) -> &'static Formula {
                         )
                     )
                 ),
-                aggregate!(
-                    Sum,
-                    OrderedPrevSiblings,
-                    flex_item_main_query,
-                    Axis::Horizontal
-                ),
+                imperative!(flex_prefix_main_h),
                 mul!(
-                    aggregate!(Count, OrderedPrevSiblings, always_query),
+                    imperative!(flex_prefix_count),
                     related_val!(Parent, css_prop!(ColumnGap))
                 )
             )
@@ -2191,14 +2213,9 @@ fn build_main_offset_normal_v_col(jc: JustifyMode) -> &'static Formula {
         JustifyMode::FlexStart | JustifyMode::Stretch => {
             add!(
                 css_prop!(MarginTop),
-                aggregate!(
-                    Sum,
-                    OrderedPrevSiblings,
-                    flex_item_main_query,
-                    Axis::Vertical
-                ),
+                imperative!(flex_prefix_main_v),
                 mul!(
-                    aggregate!(Count, OrderedPrevSiblings, always_query),
+                    imperative!(flex_prefix_count),
                     related_val!(Parent, css_prop!(RowGap))
                 )
             )
@@ -2207,14 +2224,9 @@ fn build_main_offset_normal_v_col(jc: JustifyMode) -> &'static Formula {
             add!(
                 css_prop!(MarginTop),
                 max!(justify_free_v_col!(), constant!(Subpixel::ZERO)),
-                aggregate!(
-                    Sum,
-                    OrderedPrevSiblings,
-                    flex_item_main_query,
-                    Axis::Vertical
-                ),
+                imperative!(flex_prefix_main_v),
                 mul!(
-                    aggregate!(Count, OrderedPrevSiblings, always_query),
+                    imperative!(flex_prefix_count),
                     related_val!(Parent, css_prop!(RowGap))
                 )
             )
@@ -2226,14 +2238,9 @@ fn build_main_offset_normal_v_col(jc: JustifyMode) -> &'static Formula {
                     max!(justify_free_v_col!(), constant!(Subpixel::ZERO)),
                     constant!(Subpixel::raw(2))
                 ),
-                aggregate!(
-                    Sum,
-                    OrderedPrevSiblings,
-                    flex_item_main_query,
-                    Axis::Vertical
-                ),
+                imperative!(flex_prefix_main_v),
                 mul!(
-                    aggregate!(Count, OrderedPrevSiblings, always_query),
+                    imperative!(flex_prefix_count),
                     related_val!(Parent, css_prop!(RowGap))
                 )
             )
@@ -2241,14 +2248,9 @@ fn build_main_offset_normal_v_col(jc: JustifyMode) -> &'static Formula {
         JustifyMode::SpaceBetween => {
             add!(
                 css_prop!(MarginTop),
-                aggregate!(
-                    Sum,
-                    OrderedPrevSiblings,
-                    flex_item_main_query,
-                    Axis::Vertical
-                ),
+                imperative!(flex_prefix_main_v),
                 mul!(
-                    aggregate!(Count, OrderedPrevSiblings, always_query),
+                    imperative!(flex_prefix_count),
                     add!(
                         related_val!(Parent, css_prop!(RowGap)),
                         div!(
@@ -2281,14 +2283,9 @@ fn build_main_offset_normal_v_col(jc: JustifyMode) -> &'static Formula {
                     ),
                     constant!(Subpixel::raw(2))
                 ),
-                aggregate!(
-                    Sum,
-                    OrderedPrevSiblings,
-                    flex_item_main_query,
-                    Axis::Vertical
-                ),
+                imperative!(flex_prefix_main_v),
                 mul!(
-                    aggregate!(Count, OrderedPrevSiblings, always_query),
+                    imperative!(flex_prefix_count),
                     add!(
                         related_val!(Parent, css_prop!(RowGap)),
                         div!(
@@ -2309,10 +2306,7 @@ fn build_main_offset_normal_v_col(jc: JustifyMode) -> &'static Formula {
             add!(
                 css_prop!(MarginTop),
                 mul!(
-                    add!(
-                        aggregate!(Count, OrderedPrevSiblings, always_query),
-                        constant!(Subpixel::raw(1))
-                    ),
+                    add!(imperative!(flex_prefix_count), constant!(Subpixel::raw(1))),
                     div!(
                         max!(justify_free_v_col!(), constant!(Subpixel::ZERO)),
                         max!(
@@ -2327,14 +2321,9 @@ fn build_main_offset_normal_v_col(jc: JustifyMode) -> &'static Formula {
                         )
                     )
                 ),
-                aggregate!(
-                    Sum,
-                    OrderedPrevSiblings,
-                    flex_item_main_query,
-                    Axis::Vertical
-                ),
+                imperative!(flex_prefix_main_v),
                 mul!(
-                    aggregate!(Count, OrderedPrevSiblings, always_query),
+                    imperative!(flex_prefix_count),
                     related_val!(Parent, css_prop!(RowGap))
                 )
             )
@@ -3043,14 +3032,9 @@ fn build_main_offset_reversed_h_row(jc: JustifyMode) -> &'static Formula {
                     related_val!(Parent, css_prop!(BorderRightWidth))
                 ),
                 related!(Self_, flex_item_main_query, Axis::Horizontal),
-                aggregate!(
-                    Sum,
-                    OrderedPrevSiblings,
-                    flex_item_main_query,
-                    Axis::Horizontal
-                ),
+                imperative!(flex_prefix_main_h),
                 mul!(
-                    aggregate!(Count, OrderedPrevSiblings, always_query),
+                    imperative!(flex_prefix_count),
                     related_val!(Parent, css_prop!(ColumnGap))
                 )
             )
@@ -3065,14 +3049,9 @@ fn build_main_offset_reversed_h_row(jc: JustifyMode) -> &'static Formula {
                     related_val!(Parent, css_prop!(BorderRightWidth))
                 ),
                 related!(Self_, flex_item_main_query, Axis::Horizontal),
-                aggregate!(
-                    Sum,
-                    OrderedPrevSiblings,
-                    flex_item_main_query,
-                    Axis::Horizontal
-                ),
+                imperative!(flex_prefix_main_h),
                 mul!(
-                    aggregate!(Count, OrderedPrevSiblings, always_query),
+                    imperative!(flex_prefix_count),
                     related_val!(Parent, css_prop!(ColumnGap))
                 ),
                 max!(justify_free_h_row!(), constant!(Subpixel::ZERO))
@@ -3088,14 +3067,9 @@ fn build_main_offset_reversed_h_row(jc: JustifyMode) -> &'static Formula {
                     related_val!(Parent, css_prop!(BorderRightWidth))
                 ),
                 related!(Self_, flex_item_main_query, Axis::Horizontal),
-                aggregate!(
-                    Sum,
-                    OrderedPrevSiblings,
-                    flex_item_main_query,
-                    Axis::Horizontal
-                ),
+                imperative!(flex_prefix_main_h),
                 mul!(
-                    aggregate!(Count, OrderedPrevSiblings, always_query),
+                    imperative!(flex_prefix_count),
                     related_val!(Parent, css_prop!(ColumnGap))
                 ),
                 div!(
@@ -3114,14 +3088,9 @@ fn build_main_offset_reversed_h_row(jc: JustifyMode) -> &'static Formula {
                     related_val!(Parent, css_prop!(BorderRightWidth))
                 ),
                 related!(Self_, flex_item_main_query, Axis::Horizontal),
-                aggregate!(
-                    Sum,
-                    OrderedPrevSiblings,
-                    flex_item_main_query,
-                    Axis::Horizontal
-                ),
+                imperative!(flex_prefix_main_h),
                 mul!(
-                    aggregate!(Count, OrderedPrevSiblings, always_query),
+                    imperative!(flex_prefix_count),
                     add!(
                         related_val!(Parent, css_prop!(ColumnGap)),
                         div!(
@@ -3151,14 +3120,9 @@ fn build_main_offset_reversed_h_row(jc: JustifyMode) -> &'static Formula {
                     related_val!(Parent, css_prop!(BorderRightWidth))
                 ),
                 related!(Self_, flex_item_main_query, Axis::Horizontal),
-                aggregate!(
-                    Sum,
-                    OrderedPrevSiblings,
-                    flex_item_main_query,
-                    Axis::Horizontal
-                ),
+                imperative!(flex_prefix_main_h),
                 mul!(
-                    aggregate!(Count, OrderedPrevSiblings, always_query),
+                    imperative!(flex_prefix_count),
                     add!(
                         related_val!(Parent, css_prop!(ColumnGap)),
                         div!(
@@ -3195,21 +3159,13 @@ fn build_main_offset_reversed_h_row(jc: JustifyMode) -> &'static Formula {
                     related_val!(Parent, css_prop!(BorderRightWidth))
                 ),
                 related!(Self_, flex_item_main_query, Axis::Horizontal),
-                aggregate!(
-                    Sum,
-                    OrderedPrevSiblings,
-                    flex_item_main_query,
-                    Axis::Horizontal
-                ),
+                imperative!(flex_prefix_main_h),
                 mul!(
-                    aggregate!(Count, OrderedPrevSiblings, always_query),
+                    imperative!(flex_prefix_count),
                     related_val!(Parent, css_prop!(ColumnGap))
                 ),
                 mul!(
-                    add!(
-                        aggregate!(Count, OrderedPrevSiblings, always_query),
-                        constant!(Subpixel::raw(1))
-                    ),
+                    add!(imperative!(flex_prefix_count), constant!(Subpixel::raw(1))),
                     div!(
                         max!(justify_free_h_row!(), constant!(Subpixel::ZERO)),
                         max!(
@@ -3243,14 +3199,9 @@ fn build_main_offset_reversed_v_col(jc: JustifyMode) -> &'static Formula {
                     related_val!(Parent, css_prop!(BorderBottomWidth))
                 ),
                 related!(Self_, flex_item_main_query, Axis::Vertical),
-                aggregate!(
-                    Sum,
-                    OrderedPrevSiblings,
-                    flex_item_main_query,
-                    Axis::Vertical
-                ),
+                imperative!(flex_prefix_main_v),
                 mul!(
-                    aggregate!(Count, OrderedPrevSiblings, always_query),
+                    imperative!(flex_prefix_count),
                     related_val!(Parent, css_prop!(RowGap))
                 )
             )
@@ -3265,14 +3216,9 @@ fn build_main_offset_reversed_v_col(jc: JustifyMode) -> &'static Formula {
                     related_val!(Parent, css_prop!(BorderBottomWidth))
                 ),
                 related!(Self_, flex_item_main_query, Axis::Vertical),
-                aggregate!(
-                    Sum,
-                    OrderedPrevSiblings,
-                    flex_item_main_query,
-                    Axis::Vertical
-                ),
+                imperative!(flex_prefix_main_v),
                 mul!(
-                    aggregate!(Count, OrderedPrevSiblings, always_query),
+                    imperative!(flex_prefix_count),
                     related_val!(Parent, css_prop!(RowGap))
                 ),
                 max!(justify_free_v_col!(), constant!(Subpixel::ZERO))
@@ -3288,14 +3234,9 @@ fn build_main_offset_reversed_v_col(jc: JustifyMode) -> &'static Formula {
                     related_val!(Parent, css_prop!(BorderBottomWidth))
                 ),
                 related!(Self_, flex_item_main_query, Axis::Vertical),
-                aggregate!(
-                    Sum,
-                    OrderedPrevSiblings,
-                    flex_item_main_query,
-                    Axis::Vertical
-                ),
+                imperative!(flex_prefix_main_v),
                 mul!(
-                    aggregate!(Count, OrderedPrevSiblings, always_query),
+                    imperative!(flex_prefix_count),
                     related_val!(Parent, css_prop!(RowGap))
                 ),
                 div!(
@@ -3314,14 +3255,9 @@ fn build_main_offset_reversed_v_col(jc: JustifyMode) -> &'static Formula {
                     related_val!(Parent, css_prop!(BorderBottomWidth))
                 ),
                 related!(Self_, flex_item_main_query, Axis::Vertical),
-                aggregate!(
-                    Sum,
-                    OrderedPrevSiblings,
-                    flex_item_main_query,
-                    Axis::Vertical
-                ),
+                imperative!(flex_prefix_main_v),
                 mul!(
-                    aggregate!(Count, OrderedPrevSiblings, always_query),
+                    imperative!(flex_prefix_count),
                     add!(
                         related_val!(Parent, css_prop!(RowGap)),
                         div!(
@@ -3351,14 +3287,9 @@ fn build_main_offset_reversed_v_col(jc: JustifyMode) -> &'static Formula {
                     related_val!(Parent, css_prop!(BorderBottomWidth))
                 ),
                 related!(Self_, flex_item_main_query, Axis::Vertical),
-                aggregate!(
-                    Sum,
-                    OrderedPrevSiblings,
-                    flex_item_main_query,
-                    Axis::Vertical
-                ),
+                imperative!(flex_prefix_main_v),
                 mul!(
-                    aggregate!(Count, OrderedPrevSiblings, always_query),
+                    imperative!(flex_prefix_count),
                     add!(
                         related_val!(Parent, css_prop!(RowGap)),
                         div!(
@@ -3395,21 +3326,13 @@ fn build_main_offset_reversed_v_col(jc: JustifyMode) -> &'static Formula {
                     related_val!(Parent, css_prop!(BorderBottomWidth))
                 ),
                 related!(Self_, flex_item_main_query, Axis::Vertical),
-                aggregate!(
-                    Sum,
-                    OrderedPrevSiblings,
-                    flex_item_main_query,
-                    Axis::Vertical
-                ),
+                imperative!(flex_prefix_main_v),
                 mul!(
-                    aggregate!(Count, OrderedPrevSiblings, always_query),
+                    imperative!(flex_prefix_count),
                     related_val!(Parent, css_prop!(RowGap))
                 ),
                 mul!(
-                    add!(
-                        aggregate!(Count, OrderedPrevSiblings, always_query),
-                        constant!(Subpixel::raw(1))
-                    ),
+                    add!(imperative!(flex_prefix_count), constant!(Subpixel::raw(1))),
                     div!(
                         max!(justify_free_v_col!(), constant!(Subpixel::ZERO)),
                         max!(

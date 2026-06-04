@@ -12,9 +12,57 @@
 
 use lightningcss::properties::position::Position;
 use lightningcss::properties::{Property, PropertyId};
-use rewrite_core::{Axis, Formula, SingleRelationship, StylerAccess, Subpixel};
+use rewrite_core::{
+    Axis, Formula, MultiRelationship, NodeId, SingleRelationship, StylerAccess, Subpixel,
+};
 
 use super::DisplayType;
+
+/// Imperative batch: assign every child of a container its prefix-sum offset
+/// along `axis` — `offset(child_i) = Σ size(child_k)` for `k < i`. A single
+/// O(n) left-to-right pass over the container's children replaces the per-item
+/// `aggregate!(Sum, PrevSiblings, size_query)` (which re-summed all preceding
+/// siblings, making a container O(n²)). Each item reads its value from the
+/// shared batch cache in O(1); the batch depends on the container's child set
+/// and on each child's size, so a size change recomputes the batch once and the
+/// equality cutoff stops unaffected offsets from propagating further.
+fn prefix_size_offset(
+    axis: Axis,
+    styler: &dyn StylerAccess,
+    resolve: &mut dyn FnMut(&'static Formula, NodeId, &dyn StylerAccess) -> Option<Subpixel>,
+) -> Option<Vec<(NodeId, Subpixel)>> {
+    let parent = styler.related(SingleRelationship::Parent);
+    let children = parent.related_iter(MultiRelationship::Children);
+    let mut out = Vec::with_capacity(children.len());
+    let mut running = Subpixel::ZERO;
+    for child in &children {
+        out.push((child.node_id(), running));
+        if let Some(formula) = super::size::size_query(child.as_ref(), axis)
+            && let Some(size) = resolve(formula, child.node_id(), child.as_ref())
+        {
+            running += size;
+        }
+    }
+    Some(out)
+}
+
+/// Horizontal prefix-sum offset batch (see [`prefix_size_offset`]).
+pub(crate) fn prefix_size_offset_h(
+    _node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut dyn FnMut(&'static Formula, NodeId, &dyn StylerAccess) -> Option<Subpixel>,
+) -> Option<Vec<(NodeId, Subpixel)>> {
+    prefix_size_offset(Axis::Horizontal, styler, resolve)
+}
+
+/// Vertical prefix-sum offset batch (see [`prefix_size_offset`]).
+pub(crate) fn prefix_size_offset_v(
+    _node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut dyn FnMut(&'static Formula, NodeId, &dyn StylerAccess) -> Option<Subpixel>,
+) -> Option<Vec<(NodeId, Subpixel)>> {
+    prefix_size_offset(Axis::Vertical, styler, resolve)
+}
 
 /// Determine the CSS `position` value for a node.
 fn position_of(styler: &dyn StylerAccess) -> Position {
@@ -57,28 +105,62 @@ pub fn offset_query(styler: &dyn StylerAccess, axis: Axis) -> Option<&'static Fo
 }
 
 /// Normal flow offset (position: static).
-fn static_offset(styler: &dyn StylerAccess, axis: Axis) -> Option<&'static Formula> {
-    let parent = styler.related(SingleRelationship::Parent);
-    if parent.node_id() == styler.node_id()
-        || parent.get_css_property(&PropertyId::Display).is_none()
-    {
-        return Some(constant!(Subpixel::ZERO));
-    }
-
+fn static_offset(_styler: &dyn StylerAccess, axis: Axis) -> Option<&'static Formula> {
+    // Fused: a node's static offset = parent offset + parent leading padding +
+    // parent leading border + local in-flow offset. Computing it as one
+    // `Compute` entry (rather than a 5-node `add!`/`related!` tree) keeps the
+    // per-node entry count low while still recording every input as a dep.
     match axis {
-        Axis::Horizontal => Some(add!(
-            related!(Parent, offset_query, Axis::Horizontal),
-            related_val!(Parent, css_prop!(PaddingLeft)),
-            related_val!(Parent, css_prop!(BorderLeftWidth)),
-            related!(Self_, local_offset_query, Axis::Horizontal),
-        )),
-        Axis::Vertical => Some(add!(
-            related!(Parent, offset_query, Axis::Vertical),
-            related_val!(Parent, css_prop!(PaddingTop)),
-            related_val!(Parent, css_prop!(BorderTopWidth)),
-            related!(Self_, local_offset_query, Axis::Vertical),
-        )),
+        Axis::Horizontal => Some(compute!(fused_static_offset_h)),
+        Axis::Vertical => Some(compute!(fused_static_offset_v)),
     }
+}
+
+/// Resolve helper alias matching `ComputeFn`'s callback.
+type ResolveFn<'a> =
+    dyn FnMut(&'static Formula, NodeId, &dyn StylerAccess) -> Option<Subpixel> + 'a;
+
+/// Shared body for the fused static offset (see [`static_offset`]).
+fn fused_static_offset(
+    axis: Axis,
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
+    let parent = styler.related(SingleRelationship::Parent);
+    if parent.node_id() == node || parent.get_css_property(&PropertyId::Display).is_none() {
+        return Some(Subpixel::ZERO);
+    }
+    let (pad, border) = match axis {
+        Axis::Horizontal => (css_prop!(PaddingLeft), css_prop!(BorderLeftWidth)),
+        Axis::Vertical => (css_prop!(PaddingTop), css_prop!(BorderTopWidth)),
+    };
+    let parent_offset = offset_query(parent.as_ref(), axis)
+        .and_then(|formula| resolve(formula, parent.node_id(), parent.as_ref()))
+        .unwrap_or(Subpixel::ZERO);
+    let parent_pad = resolve(pad, parent.node_id(), parent.as_ref()).unwrap_or(Subpixel::ZERO);
+    let parent_border =
+        resolve(border, parent.node_id(), parent.as_ref()).unwrap_or(Subpixel::ZERO);
+    let local = local_offset_query(styler, axis)
+        .and_then(|formula| resolve(formula, node, styler))
+        .unwrap_or(Subpixel::ZERO);
+    Some(parent_offset + parent_pad + parent_border + local)
+}
+
+fn fused_static_offset_h(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
+    fused_static_offset(Axis::Horizontal, node, styler, resolve)
+}
+
+fn fused_static_offset_v(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
+    fused_static_offset(Axis::Vertical, node, styler, resolve)
 }
 
 /// Relative positioning: normal flow + top/left offset.

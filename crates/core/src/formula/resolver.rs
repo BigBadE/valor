@@ -1,10 +1,14 @@
-//! Formula resolution with memoization.
+//! Formula resolution with **demand-driven** memoization (salsa-style
+//! red-green validation).
 //!
-//! The resolver evaluates formulas to concrete pixel values, caching
-//! results keyed by `(NodeId, formula_ptr)`. No separate dependency
-//! tracking — the formula tree itself encodes dependencies. When a
-//! value may be stale, evict the relevant cache entries and
-//! re-resolve the formula.
+//! The resolver evaluates formulas to concrete pixel values, caching results
+//! keyed by `(NodeId, formula_ptr)`. Each entry records the *forward*
+//! dependencies it read and the revision it last changed / was verified at. An
+//! input change just bumps a global revision; nothing recomputes eagerly. On
+//! the next read, an entry is reused if it was already verified this revision,
+//! or revalidated by checking whether any dependency changed — recomputing only
+//! what actually moved (equality cutoff). There is no dirty queue and no
+//! reverse-dependency graph.
 
 use crate::{
     Aggregation, Formula, FormulaList, LineAggregateParams, LineItemAggregateParams, MeasureAxis,
@@ -15,11 +19,12 @@ use lightningcss::properties::{Property, PropertyId};
 // Fast, non-cryptographic hashing for the hot `(NodeId, usize)`-keyed maps
 // (cache, formulas, dep graph, dirty set). Profiling showed SipHash on these
 // keys dominated layout time; `FxHashMap`/`FxHashSet` cut it dramatically.
-use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use dashmap::DashMap;
+use rustc_hash::{FxBuildHasher, FxHashMap as HashMap};
 use std::ptr::from_ref;
 
-/// Per-node cache: maps formula pointer → resolved value.
-type NodeCache = HashMap<usize, Subpixel>;
+/// A concurrent map specialized to fast integer-ish keys.
+type CMap<K, V> = DashMap<K, V, FxBuildHasher>;
 
 /// A cache entry identity: a node and the formula pointer resolved for it.
 ///
@@ -97,9 +102,6 @@ pub fn css_sentinel(prop_id: &PropertyId<'static>) -> usize {
 
 /// Catch-all sentinel for properties not tracked individually.
 const SENTINEL_BUCKET: usize = 51;
-/// Sentinel anchoring a node's formula-selection reads (which `size_query`/
-/// `offset_query` formula applies, based on display/position/etc.).
-const SELECT_SENTINEL: usize = 52;
 /// Sentinel anchoring a parent's line-breaking assignment (flex-wrap / inline
 /// line layout). Formulas that read the line assignment depend on it; the
 /// child sizes / gap / available width that determine it feed it. Lets line
@@ -127,121 +129,82 @@ const SENTINEL_MAX: usize = CHILDREN_SENTINEL;
 /// pointers are well below 2^48, so this bit never collides with one.
 const BATCH_BIT: usize = 1 << 63;
 
-/// Safety cap on a single propagation: the number of entry recomputations
-/// before we bail out. Change propagation converges on the (acyclic) layout
-/// dependency graph, so this is only a backstop against an unexpected cycle
-/// that fails to reach a fixpoint — it should never be hit in practice.
-const MAX_PROPAGATE_STEPS: u64 = 50_000_000;
+/// A revision counter. The context holds a monotonically increasing "current"
+/// revision; an input bumps it when it changes. Demand-driven validation
+/// (salsa's red-green) compares an entry's `verified_at`/`changed_at` against it
+/// to decide, on read, whether a memoized value can be reused or must recompute.
+type Revision = u64;
 
-/// The interface the resolver needs from its host (the renderer) to drive
-/// change propagation: build a styler for any node, and re-select a node's
-/// active layout formulas. Implemented by the renderer, which owns the styler
-/// and the `size_query`/`offset_query` formula selection.
-pub trait LayoutEnv {
-    /// Build a styler scoped to `node`.
-    fn styler(&self, node: NodeId) -> Box<dyn StylerAccess>;
-
-    /// The active layout formulas for `node` under the current CSS state
-    /// (size/offset/box-model), as selected by the layout query functions.
-    /// Called inside a selection reader so the selection's CSS reads are
-    /// recorded as dependency edges.
-    fn active_formulas(&self, node: NodeId) -> Vec<&'static Formula>;
+/// A memoized cache entry: its value plus the bookkeeping that lets a later
+/// read validate it without any eager push.
+///
+/// * `deps` — the *forward* dependencies: the keys this entry read while
+///   computing. Replaces the old reverse `read_by` graph entirely; we walk
+///   these on read to decide staleness.
+/// * `changed_at` — the revision at which this entry's value last *changed*
+///   (equality cutoff keeps it pinned when a recompute yields the same value).
+/// * `verified_at` — the revision at which we last confirmed this entry is
+///   up to date (value reused as-is). The `verified_at == current` fast path is
+///   what makes unchanged subtrees O(1) to revalidate.
+struct Entry {
+    value: Option<Subpixel>,
+    deps: smallvec::SmallVec<[Key; 8]>,
+    changed_at: Revision,
+    verified_at: Revision,
 }
 
-/// Reader set for one dependency target. Most targets are read by only a
-/// couple of entries, so the common case lives inline in a `SmallVec` — no
-/// heap allocation, and dedup by linear scan beats hashing for a handful of
-/// keys. High-degree targets (a shared CSS/children sentinel) promote to a
-/// `HashSet` so dedup/iteration stay amortized O(1).
-enum Readers {
-    Few(smallvec::SmallVec<[Key; 4]>),
-    Many(HashSet<Key>),
-}
-
-impl Default for Readers {
-    fn default() -> Self {
-        Self::Few(smallvec::SmallVec::new())
-    }
-}
-
-impl Readers {
-    /// Inline-set size at which a target promotes to a hashed set.
-    const PROMOTE_AT: usize = 16;
-
-    fn insert(&mut self, reader: Key) {
-        match self {
-            Self::Few(v) => {
-                if v.contains(&reader) {
-                    return;
-                }
-                if v.len() >= Self::PROMOTE_AT {
-                    let mut set: HashSet<Key> = v.iter().copied().collect();
-                    set.insert(reader);
-                    *self = Self::Many(set);
-                } else {
-                    v.push(reader);
-                }
-            }
-            Self::Many(s) => {
-                s.insert(reader);
-            }
-        }
-    }
-
-    fn for_each(&self, mut f: impl FnMut(Key)) {
-        match self {
-            Self::Few(v) => v.iter().copied().for_each(&mut f),
-            Self::Many(s) => s.iter().copied().for_each(&mut f),
-        }
-    }
-}
-
-/// Dependency graph recorded during resolution. Lives behind a `RefCell` in
-/// the `ResolveContext` and is reached from the styler (which records CSS
-/// reads) via a thread-local pointer installed for the duration of a
-/// resolution. `read_by[K]` is the set of entries that read entry `K`;
-/// `reader_stack` tracks the entry currently being resolved (the "reader").
-#[derive(Default)]
-struct DepGraph {
-    read_by: HashMap<Key, Readers>,
-    reader_stack: Vec<Key>,
-}
-
-impl DepGraph {
-    /// Record that the current reader depends on entry `target`.
-    fn record(&mut self, target: Key) {
-        if let Some(&reader) = self.reader_stack.last()
-            && reader != target
-        {
-            self.read_by.entry(target).or_default().insert(reader);
-        }
-    }
+/// One in-progress force on the current thread: the entry being computed and
+/// the set of entries it has read so far. Becomes the entry's `deps`.
+struct ForceFrame {
+    key: Key,
+    reads: smallvec::SmallVec<[Key; 8]>,
 }
 
 thread_local! {
-    /// Pointer to the currently-resolving context's `DepGraph`. Set at the
-    /// top of a resolution and cleared when it unwinds. Null when no
-    /// resolution is in progress (reads outside resolution are ignored).
-    static ACTIVE_DEPS: std::cell::Cell<*const std::cell::RefCell<DepGraph>> =
-        const { std::cell::Cell::new(std::ptr::null()) };
+    /// Stack of in-progress forces on this thread (the recursion of `resolve`
+    /// calls). The top frame is the "current reader"; CSS and sub-formula reads
+    /// are buffered into it. Per-thread, so parallel forces are independent.
+    static FORCE_STACK: std::cell::RefCell<Vec<ForceFrame>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Record a CSS property read on `node`, attributing it to the resolver's
-/// current reader. Called from the `StylerAccess` implementation on every
-/// `get_property`/`get_css_property`. No-op when not inside a resolution.
+/// Record that the current force reads `target` (buffered, not yet committed).
+/// No-op when no force is in progress on this thread.
+fn record_dep(target: Key) {
+    FORCE_STACK.with(|fs| {
+        if let Some(frame) = fs.borrow_mut().last_mut()
+            && frame.key != target
+        {
+            frame.reads.push(target);
+        }
+    });
+}
+
+/// Push a new force frame for `key` onto this thread's stack.
+fn push_force(key: Key) {
+    FORCE_STACK.with(|fs| {
+        fs.borrow_mut().push(ForceFrame {
+            key,
+            reads: smallvec::SmallVec::new(),
+        });
+    });
+}
+
+/// Pop the top force frame (with its buffered reads) for committing.
+fn pop_force() -> Option<ForceFrame> {
+    FORCE_STACK.with(|fs| fs.borrow_mut().pop())
+}
+
+/// Whether `key` is currently being forced on this thread (cycle guard).
+fn force_in_progress(key: Key) -> bool {
+    FORCE_STACK.with(|fs| fs.borrow().iter().any(|f| f.key == key))
+}
+
+/// Record a CSS property read on `node`, attributing it to the current force.
+/// Called from the `StylerAccess` implementation on every
+/// `get_property`/`get_css_property`. No-op when not inside a force.
 pub fn record_css_read(node: NodeId, prop_id: &PropertyId<'static>) {
-    let ptr = ACTIVE_DEPS.with(std::cell::Cell::get);
-    if ptr.is_null() {
-        return;
-    }
-    // SAFETY: the pointer is installed for the lifetime of an in-progress
-    // resolution on this thread (which holds the layout lock), and cleared
-    // before the `RefCell` is dropped. Borrows here are short and never
-    // overlap the resolver's own short borrows.
-    let cell = unsafe { &*ptr };
-    if let Ok(mut deps) = cell.try_borrow_mut() {
-        deps.record((node, css_sentinel(prop_id)));
-    }
+    record_dep((node, css_sentinel(prop_id)));
 }
 
 /// Trait for the interface the resolver needs from a styler.
@@ -249,7 +212,7 @@ pub fn record_css_read(node: NodeId, prop_id: &PropertyId<'static>) {
 /// This covers both the resolver's needs (property resolution, tree
 /// navigation) and the query functions' needs (CSS property inspection,
 /// intrinsic node detection).
-pub trait StylerAccess {
+pub trait StylerAccess: Send + Sync {
     /// Query a CSS property for the current node, converted to pixels.
     fn get_property(&self, prop_id: &PropertyId<'static>) -> Option<Subpixel>;
 
@@ -261,6 +224,16 @@ pub trait StylerAccess {
 
     /// Get boxed stylers for all nodes in a multi-relationship.
     fn related_iter(&self, rel: MultiRelationship) -> Vec<Box<dyn StylerAccess>>;
+
+    /// Visit each related node's styler without heap-allocating a
+    /// `Vec<Box<dyn StylerAccess>>`. Hot resolver loops (aggregates) use this to
+    /// avoid per-container allocation churn. The default delegates to
+    /// `related_iter`; impls should override to build each styler on the stack.
+    fn for_each_related(&self, rel: MultiRelationship, f: &mut dyn FnMut(&dyn StylerAccess)) {
+        for styler in self.related_iter(rel) {
+            f(styler.as_ref());
+        }
+    }
 
     /// Get the node ID this styler is scoped to.
     fn node_id(&self) -> NodeId;
@@ -278,6 +251,14 @@ pub trait StylerAccess {
     /// Intrinsic nodes don't own their display type — they inherit layout
     /// behavior from their parent.
     fn is_intrinsic(&self) -> bool;
+
+    /// Whether the node has *no* explicitly-set property in `prop_id`'s group,
+    /// so a `CssValueOrDefault(prop_id, default)` read is known to be `default`
+    /// without resolving. Lets the resolver skip materializing default box-model
+    /// entries for "boring" nodes. Default `false` (always resolve).
+    fn css_group_absent(&self, _prop_id: &PropertyId<'static>) -> bool {
+        false
+    }
 
     /// Get the text content of this node, if it is a text node.
     fn text_content(&self) -> Option<String>;
@@ -305,69 +286,157 @@ struct LineAssignment {
     lines: Vec<Vec<usize>>,
 }
 
-/// Context for formula resolution with memoization.
+/// Builds a styler scoped to any node. The resolver uses it to (re)compute an
+/// arbitrary entry during demand-driven validation, when it holds only the
+/// entry's key and not a navigated styler. Supplied by the host (renderer).
+pub type StylerFactory = Box<dyn Fn(NodeId) -> Box<dyn StylerAccess> + Send + Sync>;
+
+/// Context for formula resolution with **demand-driven** memoization
+/// (salsa-style red-green validation).
 ///
-/// Caches resolved values keyed by `(NodeId, formula_ptr)`. The styler
-/// is passed to each `resolve` call, keeping the context free of
-/// lifetime parameters and allowing it to persist across resolution
-/// passes.
+/// Values are keyed by `(NodeId, formula_ptr)`. Each [`Entry`] records its
+/// forward dependencies and the revision it last changed/was verified at.
+/// Inputs (CSS properties, child sets) bump the `current` revision when they
+/// change; nothing recomputes eagerly. On the next read, an entry is reused if
+/// `verified_at == current`, else revalidated by walking its deps — recomputing
+/// only when a dependency actually changed (equality cutoff). There is no dirty
+/// queue and no reverse-dependency graph.
 pub struct ResolveContext {
-    /// Cached resolved values: node → (formula_ptr → pixels).
-    cache: HashMap<NodeId, NodeCache>,
+    /// Memoized entries, grouped per node: `cache[node][formula_ptr] = Entry`.
+    /// Nesting by `NodeId` keeps a node's ~dozens of entries in one inner map
+    /// (locality) and shards the outer map by node rather than by every
+    /// `(node, ptr)` pair. All access goes through the `c_*` accessors, which
+    /// never hold a `DashMap` guard across a nested resolve (re-entrancy-safe).
+    cache: CMap<NodeId, HashMap<usize, Entry>>,
 
     /// Cached line assignments: computed once per (parent, line-breaking params),
-    /// reused by both `LineAggregate` and `LineItemAggregate`.
-    line_cache: HashMap<LineCacheKey, LineAssignment>,
+    /// reused by both `LineAggregate` and `LineItemAggregate`. Memo only — the
+    /// `(parent, LINE_SENTINEL)` entry in `cache` carries its deps/revisions.
+    line_cache: CMap<LineCacheKey, LineAssignment>,
 
-    /// Batch-imperative results, cached once per `(container, imp_ptr)` so a
-    /// flex container's whole flexible-length distribution is one cache entry
-    /// (all items index into it) rather than N fragmented per-item entries.
-    batch_cache: HashMap<Key, HashMap<NodeId, Subpixel>>,
+    /// Batch-imperative results, cached once per `(container, imp_ptr|BATCH_BIT)`
+    /// so a flex container's whole flexible-length distribution is one entry (all
+    /// items index into it). The matching `cache` entry carries deps/revisions.
+    batch_cache: CMap<Key, HashMap<NodeId, Subpixel>>,
 
-    /// The `&'static Formula` last resolved for each cache entry. Lets change
-    /// propagation recompute an arbitrary entry in isolation (it knows *which*
-    /// formula produced the entry, not just its pointer). Populated alongside
-    /// the value cache on every compute.
-    formulas: HashMap<Key, &'static Formula>,
+    /// Revision at which each *input* anchor last changed, keyed by its sentinel
+    /// key `(node, css_sentinel(prop) | CHILDREN_SENTINEL | …)`. Absent = never
+    /// changed (revision 0). Bumped by the host on a property / child-set change.
+    input_changed: CMap<Key, Revision>,
 
-    /// Dependency graph (reverse edges + reader stack), behind a `RefCell` so
-    /// the styler can record CSS reads into it via a thread-local pointer
-    /// during resolution while the resolver mutates other fields.
-    deps: std::cell::RefCell<DepGraph>,
+    /// The current revision. Incremented once per externally-applied change.
+    current: std::sync::atomic::AtomicU64,
 
-    /// Work queue of entries whose value may have changed and whose readers
-    /// therefore need recomputing. Both pull (`resolve` on a cache miss that
-    /// fills a previously-absent entry) and push (`recompute`) feed it; an
-    /// event drains it to a fixpoint via [`Self::flush`]. This is what makes a
-    /// value that first appears during one node's pull propagate to the other
-    /// entries that already read it as absent.
-    dirty: std::collections::VecDeque<Key>,
-    /// Membership set for `dirty`, so an entry is queued at most once at a time.
-    in_dirty: HashSet<Key>,
+    /// Builds a styler for any node, for validation-time recomputation.
+    factory: StylerFactory,
 
     /// Viewport width in pixels.
     pub viewport_width: u32,
     /// Viewport height in pixels.
     pub viewport_height: u32,
+}
 
-    /// Debug: recursion depth counter.
-    depth: u32,
+thread_local! {
+    /// Per-thread recursion-depth guard for `compute_and_cache` (a backstop
+    /// against pathological cycles). Thread-local so parallel forces don't
+    /// clobber each other's depth.
+    static DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 impl ResolveContext {
-    /// Create a new resolve context.
-    pub fn new(viewport_width: u32, viewport_height: u32) -> Self {
+    /// Create a new resolve context. `factory` builds a styler for any node,
+    /// used to recompute entries during demand-driven validation.
+    pub fn new(viewport_width: u32, viewport_height: u32, factory: StylerFactory) -> Self {
         Self {
-            cache: HashMap::default(),
-            line_cache: HashMap::default(),
-            batch_cache: HashMap::default(),
-            formulas: HashMap::default(),
-            deps: std::cell::RefCell::new(DepGraph::default()),
-            dirty: std::collections::VecDeque::new(),
-            in_dirty: HashSet::default(),
+            cache: CMap::default(),
+            line_cache: CMap::default(),
+            batch_cache: CMap::default(),
+            input_changed: CMap::default(),
+            // Start at revision 1 so freshly-computed entries (verified_at = 1)
+            // sit above the default input revision (0); an unchanged input never
+            // looks newer than the entries that read it during the load pass.
+            current: std::sync::atomic::AtomicU64::new(1),
+            factory,
             viewport_width,
             viewport_height,
-            depth: 0,
+        }
+    }
+
+    /// Number of materialized cache entries (for profiling working-set size).
+    pub fn entry_count(&self) -> usize {
+        self.cache.iter().map(|row| row.len()).sum()
+    }
+
+    // --- Cache accessors (per-node nested storage) -------------------------
+    // Each holds the `DashMap` guard for a single statement only, so no guard
+    // is ever live across a nested `resolve` (which would deadlock the shard).
+
+    /// The stored value of `key`, flattening "absent entry" and "entry whose
+    /// value is `None`" to `None`.
+    fn c_value(&self, key: Key) -> Option<Subpixel> {
+        self.cache
+            .get(&key.0)
+            .and_then(|row| row.get(&key.1).and_then(|entry| entry.value))
+    }
+
+    /// A copy of `key`'s entry bookkeeping (value, deps, revisions), if present.
+    fn c_snapshot(
+        &self,
+        key: Key,
+    ) -> Option<(
+        Option<Subpixel>,
+        smallvec::SmallVec<[Key; 8]>,
+        Revision,
+        Revision,
+    )> {
+        self.cache.get(&key.0).and_then(|row| {
+            row.get(&key.1).map(|entry| {
+                (
+                    entry.value,
+                    entry.deps.clone(),
+                    entry.changed_at,
+                    entry.verified_at,
+                )
+            })
+        })
+    }
+
+    /// `key`'s `changed_at`, if the entry exists.
+    fn c_changed_at(&self, key: Key) -> Option<Revision> {
+        self.cache
+            .get(&key.0)
+            .and_then(|row| row.get(&key.1).map(|entry| entry.changed_at))
+    }
+
+    /// Mark `key` verified at `rev` (no-op if absent).
+    fn c_set_verified(&self, key: Key, rev: Revision) {
+        if let Some(mut row) = self.cache.get_mut(&key.0)
+            && let Some(entry) = row.get_mut(&key.1)
+        {
+            entry.verified_at = rev;
+        }
+    }
+
+    /// Insert/replace `key`'s entry.
+    fn c_insert(&self, key: Key, entry: Entry) {
+        self.cache.entry(key.0).or_default().insert(key.1, entry);
+    }
+
+    /// The current revision.
+    fn current(&self) -> Revision {
+        self.current.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Apply an external input change: bump the revision and stamp each changed
+    /// input anchor (a `(node, sentinel)` key) as changed at the new revision.
+    /// Nothing recomputes — the next read of a dependent entry revalidates.
+    pub fn invalidate_inputs(&self, anchors: &[Key]) {
+        let next = self
+            .current
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
+        for &anchor in anchors {
+            self.input_changed.insert(anchor, next);
         }
     }
 
@@ -384,7 +453,7 @@ impl ResolveContext {
                 styler.related(SingleRelationship::Parent).node_id()
             }
         };
-        self.deps.borrow_mut().record((owner, CHILDREN_SENTINEL));
+        record_dep((owner, CHILDREN_SENTINEL));
     }
 
     /// The key for a specific formula resolved on a node.
@@ -405,266 +474,180 @@ impl ResolveContext {
         (node, css_sentinel(prop_id))
     }
 
-    /// Begin a "formula selection" reader for `node`. CSS reads made while
-    /// active (e.g. `size_query` reading the parent's `display` to choose a
-    /// layout mode) are attributed to `(node, SELECT_SENTINEL)`, so a change
-    /// to those properties invalidates the node and forces re-selection.
-    /// Pair with [`Self::end_selection`].
-    pub fn begin_selection(&self, node: NodeId) {
-        let first = {
-            let mut deps = self.deps.borrow_mut();
-            let first = deps.reader_stack.is_empty();
-            deps.reader_stack.push((node, SELECT_SENTINEL));
-            first
-        };
-        if first {
-            ACTIVE_DEPS.with(|p| p.set(std::ptr::from_ref(&self.deps)));
-        }
-    }
+    /// Selection readers are no longer tracked as dependency edges: the host
+    /// re-selects a node's active formulas on every pull (it re-reads display/
+    /// position to choose the formula), so a selection-affecting change is
+    /// naturally picked up. Kept as no-ops for call-site compatibility.
+    pub fn begin_selection(&self, _node: NodeId) {}
 
-    /// End a formula-selection reader started by [`Self::begin_selection`].
-    pub fn end_selection(&self) {
-        let empty = {
-            let mut deps = self.deps.borrow_mut();
-            deps.reader_stack.pop();
-            deps.reader_stack.is_empty()
-        };
-        if empty {
-            ACTIVE_DEPS.with(|p| p.set(std::ptr::null()));
-        }
-    }
+    /// See [`Self::begin_selection`].
+    pub fn end_selection(&self) {}
 
-    /// Propagate a set of changes through the dependency graph, recomputing
-    /// only what actually changes (equality-cutoff change propagation).
-    ///
-    /// `seeds` are the entries whose inputs changed externally — property
-    /// anchors `(node, css_sentinel(prop))` for a CSS change, or
-    /// `(parent, CHILDREN_SENTINEL)` for a child add/remove. Seeds are marked
-    /// dirty and the queue is drained: each dirty entry is recomputed against
-    /// its current (cached) inputs and compared to its old value. **If the
-    /// value is unchanged, propagation stops there** — its dependents cannot
-    /// have changed, so they are never recomputed. Only when a value actually
-    /// changes are its readers enqueued.
-    ///
-    /// Note that values which first *appear* during a pull (a cache miss that
-    /// fills an entry other entries already read as absent) also enqueue their
-    /// readers — see [`Self::compute_and_cache`] — so a value produced as a
-    /// side effect of one node's resolution still reaches every entry that
-    /// depends on it, regardless of visit order. This is the eager analogue of
-    /// the old "clear the whole closure then recompute it all" pass, but it
-    /// recomputes work proportional to what *changed*, not to the closure size.
-    pub fn propagate(&mut self, seeds: &[Key], env: &dyn LayoutEnv) {
-        for &s in seeds {
-            self.mark_dirty(s);
-        }
-        self.flush(env);
-    }
-
-    /// Drain the dirty queue to a fixpoint, processing each entry once per time
-    /// it is queued. Both [`Self::propagate`] (after seeding) and the renderer
-    /// (after a fresh-node pull) drive this; it terminates when no value moves.
-    pub fn flush(&mut self, env: &dyn LayoutEnv) {
-        let mut steps: u64 = 0;
-        while let Some(key) = self.dirty.pop_front() {
-            self.in_dirty.remove(&key);
-            steps += 1;
-            if steps > MAX_PROPAGATE_STEPS {
-                debug_assert!(false, "propagation failed to converge");
-                break;
-            }
-            self.process_entry(key, env);
-        }
-    }
-
-    /// Queue `key` for (re)processing, if not already queued.
-    fn mark_dirty(&mut self, key: Key) {
-        if self.in_dirty.insert(key) {
-            self.dirty.push_back(key);
-        }
-    }
-
-    /// Queue every entry that reads `key` (its dependents).
-    fn mark_readers_dirty(&mut self, key: Key) {
-        let mut readers: smallvec::SmallVec<[Key; 8]> = smallvec::SmallVec::new();
-        if let Some(set) = self.deps.borrow().read_by.get(&key) {
-            set.for_each(|r| readers.push(r));
-        }
-        for r in readers {
-            self.mark_dirty(r);
-        }
-    }
-
-    /// Process one dirty entry: recompute it (if it bears a value) or refresh
-    /// its dependents (if it is an anchor). Recomputation enqueues readers
-    /// internally when the value changes; anchors enqueue readers directly.
-    fn process_entry(&mut self, key: Key, env: &dyn LayoutEnv) {
-        let (node, ptr) = key;
-        if ptr <= SENTINEL_MAX {
-            // A dependency anchor, not a value-bearing entry.
-            match ptr {
-                SELECT_SENTINEL => {
-                    // A property feeding this node's formula *selection*
-                    // changed: re-select its active formulas and recompute them.
-                    self.process_select(node, env);
-                }
-                LINE_SENTINEL => {
-                    // An input to this parent's line breaking changed: drop the
-                    // stale line assignment so dependent items recompute it.
-                    self.line_cache.retain(|lk, _| lk.parent != node);
-                    self.mark_readers_dirty(key);
-                }
-                CHILDREN_SENTINEL => {
-                    // This node's child set changed. Line assignments group this
-                    // node's children, so a cached assignment is now stale —
-                    // drop it (it is keyed by membership, not just by the input
-                    // sizes that `LINE_SENTINEL` tracks). The batch result is
-                    // invalidated separately via its own anchor edge.
-                    self.line_cache.retain(|lk, _| lk.parent != node);
-                    self.mark_readers_dirty(key);
-                }
-                // A CSS property source: the change is given, so propagate
-                // unconditionally to whatever read it.
-                _ => self.mark_readers_dirty(key),
-            }
-        } else if self.batch_cache.remove(&key).is_some() {
-            // A batch-imperative input changed: the cached batch result is now
-            // stale. Dropping it makes the first dependent item re-run the
-            // whole distribution; the per-item cutoff handles the rest.
-            self.mark_readers_dirty(key);
-        } else if let Some(formula) = self.formulas.get(&key).copied() {
-            // A normal formula entry: recompute (cuts off if unchanged).
-            self.recompute(key, formula, env);
-        } else {
-            // An entry we have no formula for (e.g. a read that never cached a
-            // value). Conservatively propagate so dependents refresh.
-            self.mark_readers_dirty(key);
-        }
-    }
-
-    /// Re-select `node`'s active layout formulas (recording the selection's CSS
-    /// reads as fresh edges) and recompute each. Used when a property feeding
-    /// the selection changes.
-    fn process_select(&mut self, node: NodeId, env: &dyn LayoutEnv) {
-        self.begin_selection(node);
-        let formulas = env.active_formulas(node);
-        self.end_selection();
-        for formula in formulas {
-            let key = Self::key_of(formula, node);
-            self.recompute(key, formula, env);
-        }
-    }
-
-    /// Force-recompute a formula entry against its current (cached) inputs,
-    /// comparing to its existing cached value; on a change the new value is
-    /// written and its readers enqueued (handled inside `compute_and_cache`).
-    fn recompute(&mut self, key: Key, formula: &'static Formula, env: &dyn LayoutEnv) {
-        let (node, ptr) = key;
-        let old = self.cache.get(&node).and_then(|nc| nc.get(&ptr)).copied();
-        let styler = env.styler(node);
-        self.compute_and_cache(formula, node, key, styler.as_ref(), old);
-    }
-
-    /// Look up a previously resolved value from the cache.
+    /// Look up a previously resolved value from the cache (no validation).
     /// Returns `None` if the formula was never resolved for this node.
     pub fn get_cached(&self, formula: &'static Formula, node: NodeId) -> Option<Subpixel> {
         let formula_ptr = from_ref::<Formula>(formula) as usize;
-        self.cache
-            .get(&node)
-            .and_then(|nc| nc.get(&formula_ptr))
-            .copied()
+        self.c_value((node, formula_ptr))
     }
 
-    /// Resolve a formula for a node, using cache if available.
+    /// Resolve a formula for a node, validating against the current revision.
+    /// Records the read into the caller's force frame so the caller depends on
+    /// this entry.
     pub fn resolve(
-        &mut self,
+        &self,
         formula: &'static Formula,
         node: NodeId,
         styler: &dyn StylerAccess,
     ) -> Option<Subpixel> {
-        let formula_ptr = from_ref::<Formula>(formula) as usize;
-        let key = (node, formula_ptr);
-
-        // Record the dependency edge (current reader → this entry), so cache
-        // hits still establish dependencies.
-        self.deps.borrow_mut().record(key);
-
-        if let Some(&cached) = self.cache.get(&node).and_then(|nc| nc.get(&formula_ptr)) {
-            return Some(cached);
+        // Leaf CSS reads are resolved *inline*, without materializing a cache
+        // entry. A `CssValueOrDefault`/`CssValue` formula just reads the DB value
+        // (resolving units against the — memoized — font-size/viewport) and
+        // returns it; the styler records the property's input sentinel on the
+        // caller's force frame, so the caller depends directly on the property
+        // (one-hop invalidation) and a property change re-runs exactly the
+        // formulas that read it.
+        //
+        // This is the single largest lever on the per-node working set: every
+        // node reads ~20–30 CSS properties, and memoizing each as its own entry
+        // dominated the cache. A leaf read is cheap to recompute (no fan-out
+        // beyond the unit reads, which stay memoized), so dropping the entry is a
+        // clear win for both the cold layout pull and incremental relayout.
+        match formula {
+            Formula::CssValueOrDefault(prop_id, default) => {
+                // Absent group ⇒ the value is *known* to be the default; skip
+                // even the DB lookup, anchoring the read on the sentinel.
+                if styler.css_group_absent(prop_id) {
+                    record_css_read(node, prop_id);
+                    return Some(*default);
+                }
+                // `get_property` records the read (and any transitive unit deps).
+                return Some(styler.get_property(prop_id).unwrap_or(*default));
+            }
+            Formula::CssValue(prop_id) => {
+                return styler.get_property(prop_id);
+            }
+            _ => {}
         }
 
-        // Cache miss: compute. The previously-cached value is `None`, so if the
-        // computed value is `Some` and this entry already has readers (it was
-        // read while absent), they are enqueued — propagating a value that
-        // first appears during this pull to everything that depends on it.
-        self.compute_and_cache(formula, node, key, styler, None)
+        let key = (node, from_ref::<Formula>(formula) as usize);
+        record_dep(key);
+        self.fetch(key, Some(formula), Some(styler))
     }
 
-    /// Compute `formula` for `key` under a fresh reader context, then reconcile
-    /// the result against `old` (the value callers expect to be replacing):
-    /// if it differs, update the cache (insert/remove) and enqueue this entry's
-    /// readers. Returns the computed value. This single reconciliation point is
-    /// what unifies pull (`resolve`, `old = None`) and push (`recompute`,
-    /// `old =` prior cached value) so every value change propagates exactly
-    /// once and equal values cut off.
-    fn compute_and_cache(
-        &mut self,
-        formula: &'static Formula,
-        node: NodeId,
+    /// Get a key's current value, validating it against the current revision:
+    /// reuse if its `verified_at` is current or all deps are unchanged, else
+    /// recompute. `formula`/`styler` are hints used on the compute path; when
+    /// absent they are reconstructed (formula from the key, styler from the
+    /// factory) so validation can recompute any entry it reaches.
+    fn fetch(
+        &self,
         key: Key,
-        styler: &dyn StylerAccess,
-        old: Option<Subpixel>,
+        formula: Option<&'static Formula>,
+        styler: Option<&dyn StylerAccess>,
     ) -> Option<Subpixel> {
-        self.depth += 1;
-        if self.depth > 200 {
-            self.depth -= 1;
+        let cur = self.current();
+        if let Some((value, deps, changed_at, verified_at)) = self.c_snapshot(key) {
+            if verified_at == cur {
+                return value;
+            }
+
+            // Green check: reuse the cached value unless some dependency has
+            // changed since we last verified this entry.
+            let mut stale = false;
+            for dep in &deps {
+                if self.maybe_changed_at(*dep) > verified_at {
+                    stale = true;
+                    break;
+                }
+            }
+            if !stale {
+                self.c_set_verified(key, cur);
+                return value;
+            }
+            // Red: recompute against fresh inputs, with equality cutoff.
+            return self.compute(key, formula, styler, Some((value, changed_at)));
+        }
+        // Cold: never computed.
+        self.compute(key, formula, styler, None)
+    }
+
+    /// The revision at which `key` last changed, validating it if it is a
+    /// computed entry. Input anchors (CSS props, child sets) read their stamp
+    /// from `input_changed` (absent = revision 0, i.e. never changed).
+    fn maybe_changed_at(&self, key: Key) -> Revision {
+        let (_, ptr) = key;
+        if ptr & BATCH_BIT != 0 {
+            self.validate_batch(key, None);
+            return self.c_changed_at(key).unwrap_or(0);
+        }
+        if ptr == LINE_SENTINEL {
+            self.validate_line(key);
+            return self.c_changed_at(key).unwrap_or(0);
+        }
+        if ptr <= SENTINEL_MAX {
+            // Pure input anchor.
+            return self.input_changed.get(&key).map_or(0, |r| *r);
+        }
+        // Computed value entry: validate it, then report its change revision.
+        self.fetch(key, None, None);
+        self.c_changed_at(key).unwrap_or(0)
+    }
+
+    /// Recompute `key` and store the result, with equality cutoff: if the new
+    /// value equals `old`'s value, the entry's `changed_at` is preserved (so
+    /// dependents that verified after that revision stay green); otherwise it is
+    /// stamped at the current revision.
+    fn compute(
+        &self,
+        key: Key,
+        formula: Option<&'static Formula>,
+        styler: Option<&dyn StylerAccess>,
+        old: Option<(Option<Subpixel>, Revision)>,
+    ) -> Option<Subpixel> {
+        let (node, ptr) = key;
+        let formula = formula.unwrap_or_else(|| unsafe { &*(ptr as *const Formula) });
+
+        let depth = DEPTH.with(|d| {
+            let v = d.get() + 1;
+            d.set(v);
+            v
+        });
+        if depth > 200 {
+            DEPTH.with(|d| d.set(d.get() - 1));
             return None;
         }
 
-        // Push this entry as the reader for nested resolves and styler reads.
-        // At the outermost level, install the thread-local pointer so the
-        // styler can record CSS reads into this context's graph.
-        let outermost = {
-            let mut deps = self.deps.borrow_mut();
-            let first = deps.reader_stack.is_empty();
-            deps.reader_stack.push(key);
-            first
-        };
-        if outermost {
-            ACTIVE_DEPS.with(|p| p.set(std::ptr::from_ref(&self.deps)));
-        }
-
-        let value = self.resolve_inner(formula, node, styler);
-
-        if outermost {
-            ACTIVE_DEPS.with(|p| p.set(std::ptr::null()));
-        }
-        self.deps.borrow_mut().reader_stack.pop();
-        self.depth -= 1;
-
-        // Remember which formula produced this entry so change propagation can
-        // recompute it in isolation later (recorded even for `None`, so a read
-        // that newly becomes `Some` is detected as a change).
-        self.formulas.insert(key, formula);
-
-        if value != old {
-            match value {
-                Some(val) => {
-                    self.cache.entry(node).or_default().insert(key.1, val);
-                }
-                None => {
-                    if let Some(nc) = self.cache.get_mut(&node) {
-                        nc.remove(&key.1);
-                    }
-                }
+        push_force(key);
+        let value = match styler {
+            Some(styler) => self.resolve_inner(formula, node, styler),
+            None => {
+                let built = (self.factory)(node);
+                self.resolve_inner(formula, node, built.as_ref())
             }
-            self.mark_readers_dirty(key);
-        }
+        };
+        let reads = pop_force().map(|f| f.reads).unwrap_or_default();
+        DEPTH.with(|d| d.set(d.get() - 1));
+
+        let cur = self.current();
+        let changed_at = match old {
+            Some((old_value, old_changed)) if old_value == value => old_changed,
+            _ => cur,
+        };
+        self.c_insert(
+            key,
+            Entry {
+                value,
+                deps: reads,
+                changed_at,
+                verified_at: cur,
+            },
+        );
         value
     }
 
     /// Resolve a formula in the context of a different node.
     fn resolve_for_node(
-        &mut self,
+        &self,
         formula: &'static Formula,
         target: &dyn StylerAccess,
     ) -> Option<Subpixel> {
@@ -675,7 +658,7 @@ impl ResolveContext {
     /// Resolve a `Related` formula — navigate to a related node, query it
     /// for a formula, and resolve that formula in the target's context.
     fn resolve_related(
-        &mut self,
+        &self,
         rel: SingleRelationship,
         query_fn: QueryFn,
         styler: &dyn StylerAccess,
@@ -687,7 +670,7 @@ impl ResolveContext {
 
     /// Internal resolve function.
     fn resolve_inner(
-        &mut self,
+        &self,
         formula: &'static Formula,
         node: NodeId,
         styler: &dyn StylerAccess,
@@ -743,6 +726,9 @@ impl ResolveContext {
                 self.resolve_prev_lines_aggregate(params, node, styler)
             }
             Formula::Imperative(func) => self.resolve_imperative(*func, formula, node, styler),
+            Formula::Compute(func) => func(node, styler, &mut |formula, target, styler| {
+                self.resolve(formula, target, styler)
+            }),
         }
     }
 
@@ -762,8 +748,8 @@ impl ResolveContext {
     /// invalidated exactly once when a real input changes, and
     /// `invalidate`/`clear_node` drop `batch_cache` entries for the container.
     fn resolve_imperative(
-        &mut self,
-        func: crate::ImperativeFn,
+        &self,
+        _func: crate::ImperativeFn,
         formula: &'static Formula,
         node: NodeId,
         styler: &dyn StylerAccess,
@@ -775,48 +761,95 @@ impl ResolveContext {
         // itself a flex item with its own `(container, imp_ptr)` value entry.
         let bkey = (container, imp_ptr | BATCH_BIT);
 
-        // The triggering entry depends on the container's batch.
-        self.deps.borrow_mut().record(bkey);
+        // This item's value depends on the container's batch.
+        record_dep(bkey);
+        self.validate_batch(bkey, Some(styler));
+        self.batch_cache
+            .get(&bkey)
+            .and_then(|m| m.get(&node).copied())
+    }
 
-        if let Some(batch) = self.batch_cache.get(&bkey) {
-            return batch.get(&node).copied();
+    /// Validate (recompute if stale) the batch result for `bkey = (container,
+    /// imp_ptr | BATCH_BIT)`. The batch is one logical computation producing a
+    /// value for every item of the container; it is tracked as a single entry
+    /// (deps + revisions in `cache`, the value map in `batch_cache`). On a
+    /// recompute, its `changed_at` advances only if the produced map differs
+    /// (equality cutoff at the batch granularity). `styler_hint`, when given, is
+    /// any item of the container (its parent is the container); otherwise an
+    /// item is found via the factory.
+    fn validate_batch(&self, bkey: Key, styler_hint: Option<&dyn StylerAccess>) {
+        let cur = self.current();
+        if let Some((_, deps, _, verified_at)) = self.c_snapshot(bkey) {
+            if verified_at == cur {
+                return;
+            }
+            let mut stale = false;
+            for dep in &deps {
+                if self.maybe_changed_at(*dep) > verified_at {
+                    stale = true;
+                    break;
+                }
+            }
+            if !stale {
+                self.c_set_verified(bkey, cur);
+                return;
+            }
         }
 
-        // Cycle guard: if this batch is already being computed (its inputs
-        // route back into it — e.g. the container's main size depends on the
-        // items the batch is distributing), don't re-run it. Re-running would
-        // recurse until the depth limit, producing hundreds of redundant
-        // batch evaluations per real one.
-        if self.deps.borrow().reader_stack.contains(&bkey) {
-            return None;
+        // Cycle guard: if this batch is already being computed (its inputs route
+        // back into it — e.g. the container's main size depends on the items the
+        // batch distributes), don't re-enter. Leave the prior map in place.
+        if force_in_progress(bkey) {
+            return;
         }
 
-        // Compute the batch with `bkey` as the reader so all of its input
-        // reads anchor on the single container key. The batch iterates the
-        // container's children, so it depends on the container's child set.
-        self.deps.borrow_mut().reader_stack.push(bkey);
-        self.deps
-            .borrow_mut()
-            .record((container, CHILDREN_SENTINEL));
-        let results = func(node, styler, &mut |f, n, s| self.resolve(f, n, s));
-        self.deps.borrow_mut().reader_stack.pop();
+        let (container, raw) = bkey;
+        let imp_ptr = raw & !BATCH_BIT;
+        // SAFETY: `imp_ptr` is the address of the `&'static Formula` that
+        // produced this batch key; it is `Formula::Imperative`.
+        let formula = unsafe { &*(imp_ptr as *const Formula) };
+        let Formula::Imperative(func) = formula else {
+            return;
+        };
 
-        let results = results?;
-        let batch: HashMap<NodeId, Subpixel> = results.into_iter().collect();
-        let my_value = batch.get(&node).copied();
+        // The batch iterates the container's children, so it depends on the
+        // container's child set. Inputs read while running it anchor on `bkey`.
+        let old_changed = self.c_changed_at(bkey);
+        let old_map = self.batch_cache.get(&bkey).map(|m| m.clone());
 
-        // The batch produced fresh values for *every* item, but only the
-        // triggering `node` is being resolved right now — the other items'
-        // imperative entries still hold their previous per-item values and read
-        // this shared `batch_cache` directly, so a change to their distribution
-        // would go unnoticed. Mark them dirty so they re-read the fresh batch
-        // (cutting off if their value is unchanged).
-        let others: Vec<NodeId> = batch.keys().copied().filter(|&n| n != node).collect();
-        self.batch_cache.insert(bkey, batch);
-        for item in others {
-            self.mark_dirty((item, imp_ptr));
-        }
-        my_value
+        push_force(bkey);
+        record_dep((container, CHILDREN_SENTINEL));
+        let results = match styler_hint {
+            Some(item) => func(item.node_id(), item, &mut |f, n, s| self.resolve(f, n, s)),
+            None => {
+                let container_styler = (self.factory)(container);
+                let items = container_styler.related_iter(MultiRelationship::OrderedChildren);
+                match items.first() {
+                    Some(item) => func(item.node_id(), item.as_ref(), &mut |f, n, s| {
+                        self.resolve(f, n, s)
+                    }),
+                    None => Some(Vec::new()),
+                }
+            }
+        };
+        let reads = pop_force().map(|f| f.reads).unwrap_or_default();
+
+        let new_map: HashMap<NodeId, Subpixel> = results.unwrap_or_default().into_iter().collect();
+        let cur = self.current();
+        let changed_at = match (&old_map, old_changed) {
+            (Some(old), Some(oc)) if *old == new_map => oc,
+            _ => cur,
+        };
+        self.batch_cache.insert(bkey, new_map);
+        self.c_insert(
+            bkey,
+            Entry {
+                value: None,
+                deps: reads,
+                changed_at,
+                verified_at: cur,
+            },
+        );
     }
 
     /// Compute the available inline width from the containing block.
@@ -884,7 +917,7 @@ impl ResolveContext {
     /// - `MaxContent`: measure with no wrapping (single line)
     /// - `Baseline`: return ascent (distance from top to first baseline)
     fn resolve_inline_measure(
-        &mut self,
+        &self,
         formula: &'static Formula,
         axis: MeasureAxis,
         mode: MeasureMode,
@@ -969,7 +1002,7 @@ impl ResolveContext {
 
     /// Resolve an aggregate formula.
     fn resolve_aggregate(
-        &mut self,
+        &self,
         agg: Aggregation,
         list: &'static FormulaList,
         styler: &dyn StylerAccess,
@@ -983,17 +1016,20 @@ impl ResolveContext {
         // aggregates (no need to invalidate the parent's size/offset).
         self.record_children_dep(*rel, styler);
 
-        let targets = styler.related_iter(*rel);
-
-        // Standard aggregation: resolve each formula and aggregate.
-        let mut values = Vec::new();
-        for target in &targets {
-            if let Some(formula) = query_fn(target.as_ref()) {
-                if let Some(val) = self.resolve_for_node(formula, target.as_ref()) {
+        // Force each related node's per-item formula and combine. Visited via
+        // `for_each_related` (stack-built stylers) to avoid allocating a
+        // `Vec<Box<dyn StylerAccess>>` per aggregate.
+        let query_fn = *query_fn;
+        let mut values: smallvec::SmallVec<[Subpixel; 16]> = smallvec::SmallVec::new();
+        styler.for_each_related(*rel, &mut |target| {
+            if let Some(formula) = query_fn(target) {
+                let key = Self::key_of(formula, target.node_id());
+                record_dep(key);
+                if let Some(val) = self.fetch(key, Some(formula), Some(target)) {
                     values.push(val);
                 }
             }
-        }
+        });
 
         Some(aggregate_values(agg, &values))
     }
@@ -1008,7 +1044,7 @@ impl ResolveContext {
     /// their main-axis sizes. When the accumulated size (plus gaps) exceeds
     /// `available_main`, a new line starts.
     fn compute_line_assignments(
-        &mut self,
+        &self,
         parent_node: NodeId,
         parent_styler: &dyn StylerAccess,
         children: &[Box<dyn StylerAccess>],
@@ -1024,21 +1060,20 @@ impl ResolveContext {
         };
 
         // The caller (an item's line/offset formula) depends on this parent's
-        // line assignment. Anchor that on `(parent, LINE_SENTINEL)` so a
-        // change to the inputs (child sizes / gap / width, recorded below)
-        // invalidates the caller and clears this side-cache together.
-        self.deps.borrow_mut().record((parent_node, LINE_SENTINEL));
+        // line assignment, anchored on `(parent, LINE_SENTINEL)`. Validate that
+        // anchor against the current revision first: if a line input changed,
+        // it drops the stale assignment(s) so we recompute below.
+        let anchor = (parent_node, LINE_SENTINEL);
+        record_dep(anchor);
+        self.validate_line(anchor);
 
         if let Some(cached) = self.line_cache.get(&line_key) {
             return cached.lines.clone();
         }
 
         // Compute under the line-assignment reader so every input read (child
-        // main-sizes, available width, gap) anchors on `(parent, LINE_SENTINEL)`.
-        self.deps
-            .borrow_mut()
-            .reader_stack
-            .push((parent_node, LINE_SENTINEL));
+        // main-sizes, available width, gap) is captured as the anchor's deps.
+        push_force(anchor);
 
         let available = self
             .resolve(available_main, parent_node, parent_styler)
@@ -1114,9 +1149,65 @@ impl ResolveContext {
             },
         );
 
-        self.deps.borrow_mut().reader_stack.pop();
+        // Record the line-breaking input reads as the anchor's forward deps so a
+        // later revision can tell whether the assignment may have changed. A
+        // parent may hold several assignments (different params) sharing one
+        // anchor, so merge into (rather than replace) any existing deps.
+        let reads = pop_force().map(|f| f.reads).unwrap_or_default();
+        let cur = self.current();
+        {
+            let mut row = self.cache.entry(anchor.0).or_default();
+            let entry = row.entry(anchor.1).or_insert_with(|| Entry {
+                value: None,
+                deps: smallvec::SmallVec::new(),
+                changed_at: cur,
+                verified_at: cur,
+            });
+            entry.deps.extend(reads);
+            entry.verified_at = cur;
+        }
 
         lines
+    }
+
+    /// Validate the line-assignment anchor `(parent, LINE_SENTINEL)` against the
+    /// current revision. If any line-breaking input changed, drop the parent's
+    /// cached assignments and stamp the anchor as changed (so dependents
+    /// recompute and re-capture inputs); the assignments themselves are rebuilt
+    /// lazily by [`Self::compute_line_assignments`].
+    fn validate_line(&self, anchor: Key) {
+        let cur = self.current();
+        let Some((_, deps, _, verified_at)) = self.c_snapshot(anchor) else {
+            return;
+        };
+        if verified_at == cur {
+            return;
+        }
+
+        let mut stale = false;
+        for dep in &deps {
+            if self.maybe_changed_at(*dep) > verified_at {
+                stale = true;
+                break;
+            }
+        }
+        if !stale {
+            self.c_set_verified(anchor, cur);
+            return;
+        }
+        // Stale: clear the parent's assignments and reset the anchor (deps are
+        // repopulated when an assignment is next computed this revision).
+        let parent = anchor.0;
+        self.line_cache.retain(|key, _| key.parent != parent);
+        self.c_insert(
+            anchor,
+            Entry {
+                value: None,
+                deps: smallvec::SmallVec::new(),
+                changed_at: cur,
+                verified_at: cur,
+            },
+        );
     }
 
     /// Resolve a `LineAggregate` formula.
@@ -1124,7 +1215,7 @@ impl ResolveContext {
     /// Groups children into lines, aggregates values within each line
     /// using `within_line_agg`, then aggregates across lines using `line_agg`.
     fn resolve_line_aggregate(
-        &mut self,
+        &self,
         params: &LineAggregateParams,
         node: NodeId,
         styler: &dyn StylerAccess,
@@ -1183,7 +1274,7 @@ impl ResolveContext {
     /// which line the current item is on, then aggregates only over the
     /// siblings on that same line according to the specified relationship.
     fn resolve_line_item_aggregate(
-        &mut self,
+        &self,
         params: &LineItemAggregateParams,
         node: NodeId,
         styler: &dyn StylerAccess,
@@ -1191,9 +1282,7 @@ impl ResolveContext {
         // Get the parent to compute line assignments.
         let parent = styler.related(SingleRelationship::Parent);
         let parent_node = parent.node_id();
-        self.deps
-            .borrow_mut()
-            .record((parent_node, CHILDREN_SENTINEL));
+        record_dep((parent_node, CHILDREN_SENTINEL));
         let all_children = parent.related_iter(MultiRelationship::Children);
 
         if all_children.is_empty() {
@@ -1278,16 +1367,14 @@ impl ResolveContext {
     /// (e.g., Sum to get total cross offset). Line gaps are added
     /// between previous lines.
     fn resolve_prev_lines_aggregate(
-        &mut self,
+        &self,
         params: &PrevLinesAggregateParams,
         node: NodeId,
         styler: &dyn StylerAccess,
     ) -> Option<Subpixel> {
         let parent = styler.related(SingleRelationship::Parent);
         let parent_node = parent.node_id();
-        self.deps
-            .borrow_mut()
-            .record((parent_node, CHILDREN_SENTINEL));
+        record_dep((parent_node, CHILDREN_SENTINEL));
         let all_children = parent.related_iter(MultiRelationship::Children);
 
         if all_children.is_empty() {

@@ -56,6 +56,10 @@ impl Subscriber for LayoutCollector {
             }
         }
     }
+
+    fn on_finalize(&self) {
+        self.layout.lock().expect("lock poisoned").finalize();
+    }
 }
 
 /// Wrapper to implement Subscriber for Arc<LayoutCollector>.
@@ -68,6 +72,10 @@ impl Subscriber for CollectorSubscriber {
 
     fn on_dom(&self, update: DomBroadcast) {
         self.0.on_dom(update);
+    }
+
+    fn on_finalize(&self) {
+        self.0.on_finalize();
     }
 }
 

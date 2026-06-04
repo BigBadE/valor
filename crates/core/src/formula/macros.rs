@@ -478,3 +478,17 @@ macro_rules! imperative {
         &F
     }};
 }
+
+/// Construct a per-node `Compute` formula from a `ComputeFn` (see
+/// [`crate::ComputeFn`]). Fuses a node's inline computation into one entry.
+///
+/// ```ignore
+/// compute!(fused_block_offset_y)
+/// ```
+#[macro_export]
+macro_rules! compute {
+    ($fn:expr) => {{
+        static F: $crate::Formula = $crate::Formula::Compute($fn);
+        &F
+    }};
+}

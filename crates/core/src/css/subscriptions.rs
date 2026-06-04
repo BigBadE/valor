@@ -22,6 +22,11 @@ pub trait Subscriber: Send + Sync {
 
     /// Called when the DOM structure changes.
     fn on_dom(&self, update: DomBroadcast);
+
+    /// Called once parsing is complete and the cascade is final. Subscribers
+    /// that deferred work for not-yet-confident nodes (e.g. layout) drain it
+    /// here. Default: no-op.
+    fn on_finalize(&self) {}
 }
 
 /// Change notification broadcaster.
@@ -65,6 +70,15 @@ impl Subscriptions {
         if let Ok(subs) = self.subscribers.read() {
             for subscriber in subs.iter() {
                 subscriber.on_dom(update);
+            }
+        }
+    }
+
+    /// Notify all subscribers that parsing is complete (cascade final).
+    pub fn notify_finalize(&self) {
+        if let Ok(subs) = self.subscribers.read() {
+            for subscriber in subs.iter() {
+                subscriber.on_finalize();
             }
         }
     }

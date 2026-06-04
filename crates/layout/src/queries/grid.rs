@@ -10,6 +10,13 @@ pub fn grid_size(axis: Axis) -> &'static Formula {
 }
 
 /// Compute grid item offset formula.
+///
+/// A grid item's offset is the prefix sum of preceding siblings' sizes. Uses
+/// the O(n)-per-container imperative batch instead of a per-item
+/// `aggregate!(Sum, PrevSiblings, ...)` (which is O(n²) per container).
 pub fn grid_offset(axis: Axis) -> &'static Formula {
-    aggregate!(Sum, PrevSiblings, size_query, axis)
+    match axis {
+        Axis::Horizontal => imperative!(super::offset::prefix_size_offset_h),
+        Axis::Vertical => imperative!(super::offset::prefix_size_offset_v),
+    }
 }

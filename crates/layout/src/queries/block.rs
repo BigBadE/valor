@@ -10,7 +10,11 @@
 
 use lightningcss::properties::PropertyId;
 use lightningcss::values::length::LengthPercentageOrAuto;
-use rewrite_core::{Axis, Formula, SingleRelationship, StylerAccess, Subpixel};
+use rewrite_core::{Axis, Formula, NodeId, SingleRelationship, StylerAccess, Subpixel};
+
+/// Resolve callback type matching `ComputeFn`.
+type ResolveFn<'a> =
+    dyn FnMut(&'static Formula, NodeId, &dyn StylerAccess) -> Option<Subpixel> + 'a;
 
 use super::size::{content_size_query, margin_box_size_query, size_query};
 
@@ -39,29 +43,35 @@ fn has_explicit_width(styler: &dyn StylerAccess) -> bool {
 // ============================================================================
 
 /// Compute block size formula for the given axis.
-pub fn block_size(styler: &dyn StylerAccess, axis: Axis) -> &'static Formula {
+pub fn block_size(_styler: &dyn StylerAccess, axis: Axis) -> &'static Formula {
+    // Fused into one `Compute` per axis: the width/height arithmetic runs inline
+    // (only the children line-aggregate and cross-node reads stay memoized),
+    // collapsing the former add!/sub! trees into a handful of entries.
     match axis {
-        Axis::Horizontal => block_width(styler),
-        Axis::Vertical => block_height(styler),
+        Axis::Horizontal => compute!(fused_block_width),
+        Axis::Vertical => compute!(fused_block_height),
     }
 }
 
-fn block_width(styler: &dyn StylerAccess) -> &'static Formula {
-    // Block-in-inline: size relative to the nearest block container,
-    // not the inline parent (CSS 2.2 §9.2.1.1).
-    if super::is_block_in_inline(styler) {
-        return sub!(
-            related!(BlockContainer, content_size_query, Axis::Horizontal),
-            css_prop!(MarginLeft),
-            css_prop!(MarginRight),
-        );
-    }
-
-    sub!(
-        related!(Parent, content_size_query, Axis::Horizontal),
-        css_prop!(MarginLeft),
-        css_prop!(MarginRight),
-    )
+/// Block border-box width = containing block's content width − used margins.
+fn fused_block_width(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
+    // Block-in-inline sizes against the nearest block container (CSS 2.2
+    // §9.2.1.1); otherwise the parent.
+    let target = if super::is_block_in_inline(styler) {
+        styler.related(SingleRelationship::BlockContainer)
+    } else {
+        styler.related(SingleRelationship::Parent)
+    };
+    let avail = content_size_query(target.as_ref(), Axis::Horizontal)
+        .and_then(|formula| resolve(formula, target.node_id(), target.as_ref()))
+        .unwrap_or(Subpixel::ZERO);
+    let ml = resolve(css_prop!(MarginLeft), node, styler).unwrap_or(Subpixel::ZERO);
+    let mr = resolve(css_prop!(MarginRight), node, styler).unwrap_or(Subpixel::ZERO);
+    Some(avail - ml - mr)
 }
 
 /// Per-child main-axis size query for inline line-breaking.
@@ -113,50 +123,39 @@ fn block_child_height_query(styler: &dyn StylerAccess) -> Option<&'static Formul
 ///
 /// The collapsed margin formula handles positive/negative margins per CSS spec:
 ///   collapsed(a, b) = max(max(a, b), 0) + min(min(a, b), 0)
-fn collapsed_margin_box_height(styler: &dyn StylerAccess) -> Option<&'static Formula> {
+fn collapsed_margin_box_height(_styler: &dyn StylerAccess) -> Option<&'static Formula> {
+    // Fused into a single `Compute`: the former declarative tree was ~8 `BinOp`
+    // entries plus 2 `Related` entries (the prev-sibling margin reads) *per block
+    // child* — by far the largest `BinOp` source in block layout. The collapse
+    // arithmetic now runs inline; the only remaining reads are the (memoized)
+    // self vertical size and the (now entry-free) leaf CSS margin reads on this
+    // node and the previous sibling. Same value as the former formula.
+    Some(compute!(fused_collapsed_margin_box_height))
+}
+
+/// Height contribution of a block child with sibling margin collapse — the
+/// fused body of [`collapsed_margin_box_height`].
+fn fused_collapsed_margin_box_height(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
+    let size = size_query(styler, Axis::Vertical).and_then(|f| resolve(f, node, styler))?;
+    let mb = resolve(css_prop!(MarginBottom), node, styler).unwrap_or(Subpixel::ZERO);
+    let mt = resolve(css_prop!(MarginTop), node, styler).unwrap_or(Subpixel::ZERO);
+
     let prev = styler.related(SingleRelationship::PrevSibling);
-    if prev.node_id() == styler.node_id() {
-        // First child: full margin-box.
-        return margin_box_size_query(styler, Axis::Vertical);
+    if prev.node_id() == node {
+        // First child: full margin-box = size + mt + mb.
+        return Some(size + mt + mb);
     }
 
-    // Non-first child: replace mt with (collapsed_margin - prev.mb).
-    // The sum includes prev.mb already, so our contribution is:
-    //   height + mb + collapsed(prev.mb, this.mt) - prev.mb
-    //
-    // Equivalently: height + mb + extra, where:
-    //   extra = max(max(prev.mb, mt), 0) + min(min(prev.mb, mt), 0) - prev.mb
-    //
-    // When both positive: extra = max(prev.mb, mt) - prev.mb = max(0, mt - prev.mb)
-    // When both negative: extra = min(prev.mb, mt) - prev.mb = min(0, mt - prev.mb)
-    // When mixed: extra = prev.mb + mt - prev.mb = mt (or similar)
-    //
-    // Simplified: contribution = height + mb + max(0, mt - prev.mb) for positive case.
-    // For full spec compliance with negative margins, use the full formula.
-    Some(add!(
-        related!(Self_, size_query, Axis::Vertical),
-        css_prop!(MarginBottom),
-        // collapsed(prev.mb, mt) - prev.mb
-        sub!(
-            add!(
-                max!(
-                    max!(
-                        related_val!(PrevSibling, css_prop!(MarginBottom)),
-                        css_prop!(MarginTop),
-                    ),
-                    constant!(Subpixel::ZERO),
-                ),
-                min!(
-                    min!(
-                        related_val!(PrevSibling, css_prop!(MarginBottom)),
-                        css_prop!(MarginTop),
-                    ),
-                    constant!(Subpixel::ZERO),
-                ),
-            ),
-            related_val!(PrevSibling, css_prop!(MarginBottom)),
-        ),
-    ))
+    // Non-first child: contribution = size + mb + (collapsed(prev.mb, mt) − prev.mb),
+    // where collapsed(a, b) = max(max(a, b), 0) + min(min(a, b), 0).
+    let prev_mb =
+        resolve(css_prop!(MarginBottom), prev.node_id(), prev.as_ref()).unwrap_or(Subpixel::ZERO);
+    let collapsed = prev_mb.max(mt).max(Subpixel::ZERO) + prev_mb.min(mt).min(Subpixel::ZERO);
+    Some(size + mb + (collapsed - prev_mb))
 }
 
 /// Available content width formula for the container (used for inline line-breaking).
@@ -205,60 +204,41 @@ macro_rules! children_height_formula {
     };
 }
 
-fn block_height(styler: &dyn StylerAccess) -> &'static Formula {
-    let collapse_top = has_collapsing_first_child(styler);
-    let collapse_bottom = has_collapsing_last_child(styler);
-
-    match (collapse_top, collapse_bottom) {
-        (true, true) => add!(
-            sub!(
-                children_height_formula!(),
-                aggregate!(Max, Children, first_child_margin_top_query, Axis::Vertical),
-                aggregate!(
-                    Max,
-                    Children,
-                    last_child_margin_bottom_query,
-                    Axis::Vertical
-                ),
-            ),
-            css_prop!(PaddingTop),
-            css_prop!(PaddingBottom),
-            css_prop!(BorderTopWidth),
-            css_prop!(BorderBottomWidth),
-        ),
-        (true, false) => add!(
-            sub!(
-                children_height_formula!(),
-                aggregate!(Max, Children, first_child_margin_top_query, Axis::Vertical),
-            ),
-            css_prop!(PaddingTop),
-            css_prop!(PaddingBottom),
-            css_prop!(BorderTopWidth),
-            css_prop!(BorderBottomWidth),
-        ),
-        (false, true) => add!(
-            sub!(
-                children_height_formula!(),
-                aggregate!(
-                    Max,
-                    Children,
-                    last_child_margin_bottom_query,
-                    Axis::Vertical
-                ),
-            ),
-            css_prop!(PaddingTop),
-            css_prop!(PaddingBottom),
-            css_prop!(BorderTopWidth),
-            css_prop!(BorderBottomWidth),
-        ),
-        (false, false) => add!(
-            children_height_formula!(),
-            css_prop!(PaddingTop),
-            css_prop!(PaddingBottom),
-            css_prop!(BorderTopWidth),
-            css_prop!(BorderBottomWidth),
-        ),
+/// Block border-box height = children line-aggregate height − collapsed
+/// first/last child margins (where they collapse through this box) + vertical
+/// padding and border.
+fn fused_block_height(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
+    let mut height = resolve(children_height_formula!(), node, styler).unwrap_or(Subpixel::ZERO);
+    if has_collapsing_first_child(styler) {
+        height -= resolve(
+            aggregate!(Max, Children, first_child_margin_top_query, Axis::Vertical),
+            node,
+            styler,
+        )
+        .unwrap_or(Subpixel::ZERO);
     }
+    if has_collapsing_last_child(styler) {
+        height -= resolve(
+            aggregate!(
+                Max,
+                Children,
+                last_child_margin_bottom_query,
+                Axis::Vertical
+            ),
+            node,
+            styler,
+        )
+        .unwrap_or(Subpixel::ZERO);
+    }
+    let pt = resolve(css_prop!(PaddingTop), node, styler).unwrap_or(Subpixel::ZERO);
+    let pb = resolve(css_prop!(PaddingBottom), node, styler).unwrap_or(Subpixel::ZERO);
+    let bt = resolve(css_prop!(BorderTopWidth), node, styler).unwrap_or(Subpixel::ZERO);
+    let bb = resolve(css_prop!(BorderBottomWidth), node, styler).unwrap_or(Subpixel::ZERO);
+    Some(height + pt + pb + bt + bb)
 }
 
 // ============================================================================
@@ -266,10 +246,14 @@ fn block_height(styler: &dyn StylerAccess) -> &'static Formula {
 // ============================================================================
 
 /// Compute block offset formula.
-pub fn block_offset(styler: &dyn StylerAccess, axis: Axis) -> &'static Formula {
+pub fn block_offset(_styler: &dyn StylerAccess, axis: Axis) -> &'static Formula {
+    // Fused into a single `Compute` per axis: the margin-collapse arithmetic
+    // (add/sub/max/min) runs inline rather than as a tree of `BinOp` entries;
+    // only the genuinely cross-node / aggregate reads remain memoized entries.
+    // Same values as the former declarative formulas, far fewer cache entries.
     match axis {
-        Axis::Horizontal => block_offset_x(styler),
-        Axis::Vertical => block_offset_y(styler),
+        Axis::Horizontal => compute!(fused_block_offset_x),
+        Axis::Vertical => compute!(fused_block_offset_y),
     }
 }
 
@@ -427,37 +411,92 @@ fn first_child_margin_top_query(
 }
 
 /// Block horizontal offset with auto margin support.
-fn block_offset_x(styler: &dyn StylerAccess) -> &'static Formula {
+fn fused_block_offset_x(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
     let ml_auto = is_margin_auto(styler, &PropertyId::MarginLeft);
     let mr_auto = is_margin_auto(styler, &PropertyId::MarginRight);
-    let has_width = has_explicit_width(styler);
 
-    if has_width {
+    if has_explicit_width(styler) && (ml_auto || mr_auto) {
+        let parent = styler.related(SingleRelationship::Parent);
+        let avail = content_size_query(parent.as_ref(), Axis::Horizontal)
+            .and_then(|formula| resolve(formula, parent.node_id(), parent.as_ref()))
+            .unwrap_or(Subpixel::ZERO);
+        let width = resolve(css_val!(Width), node, styler).unwrap_or(Subpixel::ZERO);
         match (ml_auto, mr_auto) {
-            (true, true) => {
-                return div!(
-                    sub!(
-                        related!(Parent, content_size_query, Axis::Horizontal),
-                        css_val!(Width),
-                    ),
-                    constant!(Subpixel::raw(2)),
-                );
-            }
+            (true, true) => return Some((avail - width) / Subpixel::raw(2)),
             (true, false) => {
-                return sub!(
-                    related!(Parent, content_size_query, Axis::Horizontal),
-                    css_val!(Width),
-                    css_prop!(MarginRight),
-                );
+                let mr = resolve(css_prop!(MarginRight), node, styler).unwrap_or(Subpixel::ZERO);
+                return Some(avail - width - mr);
             }
-            (false, true) => {
-                return css_prop!(MarginLeft);
-            }
-            (false, false) => {}
+            // Only margin-left auto with explicit width is *not* special-cased
+            // for x-offset in the original (right-auto consumed the slack); left
+            // offset stays at the resolved margin-left below.
+            _ => {}
         }
     }
 
-    css_prop!(MarginLeft)
+    resolve(css_prop!(MarginLeft), node, styler).or(Some(Subpixel::ZERO))
+}
+
+fn fused_block_offset_y(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
+    // Prefix sum of previous siblings' margin boxes (kept as one aggregate
+    // entry; its linearization is tracked separately).
+    let prefix = resolve(
+        aggregate!(Sum, PrevSiblings, margin_box_size_query, Axis::Vertical),
+        node,
+        styler,
+    )
+    .unwrap_or(Subpixel::ZERO);
+
+    let prev = styler.related(SingleRelationship::PrevSibling);
+    if prev.node_id() == node {
+        // No previous element sibling.
+        let parent = styler.related(SingleRelationship::Parent);
+        if prevents_top_margin_collapse(parent.as_ref()) {
+            let effective_mt = effective_margin_top_query(styler, Axis::Vertical)
+                .and_then(|formula| resolve(formula, node, styler))
+                .unwrap_or(Subpixel::ZERO);
+            return Some(effective_mt + prefix);
+        }
+        return Some(prefix);
+    }
+
+    // Has a previous sibling: collapse adjacent margins.
+    // collapsed(a, b) = max(max(a, b), 0) + min(min(a, b), 0)
+    let prev_mb =
+        resolve(css_prop!(MarginBottom), prev.node_id(), prev.as_ref()).unwrap_or(Subpixel::ZERO);
+    let self_mt = effective_margin_top_query(styler, Axis::Vertical)
+        .and_then(|formula| resolve(formula, node, styler))
+        .unwrap_or(Subpixel::ZERO);
+    let collapsed =
+        prev_mb.max(self_mt).max(Subpixel::ZERO) + prev_mb.min(self_mt).min(Subpixel::ZERO);
+
+    let parent = styler.related(SingleRelationship::Parent);
+    if prevents_top_margin_collapse(parent.as_ref()) {
+        Some(prefix - prev_mb + collapsed)
+    } else {
+        // Parent collapses with its first child: subtract the absorbed
+        // first-child margin-top so subsequent siblings don't double-count it.
+        let fc_max = resolve(
+            aggregate!(
+                Max,
+                PrevSiblings,
+                first_child_margin_top_query,
+                Axis::Vertical
+            ),
+            node,
+            styler,
+        )
+        .unwrap_or(Subpixel::ZERO);
+        Some(prefix - prev_mb - fc_max + collapsed)
+    }
 }
 
 /// Block vertical offset with sibling margin collapsing.

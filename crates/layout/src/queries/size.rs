@@ -3,9 +3,13 @@
 //! Dispatches to block/flex/grid modules based on the element's display mode.
 
 use lightningcss::properties::PropertyId;
-use rewrite_core::{Axis, Formula, SingleRelationship, StylerAccess};
+use rewrite_core::{Axis, Formula, NodeId, SingleRelationship, StylerAccess, Subpixel};
 
 use super::DisplayType;
+
+/// Resolve callback type matching `ComputeFn` (see [`compute!`]).
+type ResolveFn<'a> =
+    dyn FnMut(&'static Formula, NodeId, &dyn StylerAccess) -> Option<Subpixel> + 'a;
 
 /// Query function that returns a size formula based on the display property.
 /// Returns `None` if the display property isn't available yet.
@@ -90,23 +94,42 @@ pub fn size_query(styler: &dyn StylerAccess, axis: Axis) -> Option<&'static Form
 }
 
 /// Content-area size = border-box size minus padding and border.
+///
+/// Fused into one `Compute` per axis: the subtraction runs inline, so a content
+/// size is a single cache entry instead of a 4-deep `sub!` `BinOp` chain (plus,
+/// with leaf CSS reads no longer memoized, the padding/border reads cost no
+/// entries at all). Same value as the former declarative formula.
 pub fn content_size_query(_styler: &dyn StylerAccess, axis: Axis) -> Option<&'static Formula> {
-    match axis {
-        Axis::Horizontal => Some(sub!(
-            related!(Self_, size_query, Axis::Horizontal),
-            css_prop!(PaddingLeft),
-            css_prop!(PaddingRight),
-            css_prop!(BorderLeftWidth),
-            css_prop!(BorderRightWidth),
-        )),
-        Axis::Vertical => Some(sub!(
-            related!(Self_, size_query, Axis::Vertical),
-            css_prop!(PaddingTop),
-            css_prop!(PaddingBottom),
-            css_prop!(BorderTopWidth),
-            css_prop!(BorderBottomWidth),
-        )),
-    }
+    Some(match axis {
+        Axis::Horizontal => compute!(fused_content_width),
+        Axis::Vertical => compute!(fused_content_height),
+    })
+}
+
+fn fused_content_width(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
+    let size = size_query(styler, Axis::Horizontal).and_then(|f| resolve(f, node, styler))?;
+    let pl = resolve(css_prop!(PaddingLeft), node, styler).unwrap_or(Subpixel::ZERO);
+    let pr = resolve(css_prop!(PaddingRight), node, styler).unwrap_or(Subpixel::ZERO);
+    let bl = resolve(css_prop!(BorderLeftWidth), node, styler).unwrap_or(Subpixel::ZERO);
+    let br = resolve(css_prop!(BorderRightWidth), node, styler).unwrap_or(Subpixel::ZERO);
+    Some(size - pl - pr - bl - br)
+}
+
+fn fused_content_height(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
+    let size = size_query(styler, Axis::Vertical).and_then(|f| resolve(f, node, styler))?;
+    let pt = resolve(css_prop!(PaddingTop), node, styler).unwrap_or(Subpixel::ZERO);
+    let pb = resolve(css_prop!(PaddingBottom), node, styler).unwrap_or(Subpixel::ZERO);
+    let bt = resolve(css_prop!(BorderTopWidth), node, styler).unwrap_or(Subpixel::ZERO);
+    let bb = resolve(css_prop!(BorderBottomWidth), node, styler).unwrap_or(Subpixel::ZERO);
+    Some(size - pt - pb - bt - bb)
 }
 
 /// Resolve keyword size values (`min-content`, `max-content`) to intrinsic
@@ -174,17 +197,33 @@ fn keyword_size_formula(
 }
 
 /// Margin-box size = border-box size + margins.
+///
+/// Fused into one `Compute` per axis (same rationale as [`content_size_query`]).
 pub fn margin_box_size_query(_styler: &dyn StylerAccess, axis: Axis) -> Option<&'static Formula> {
-    match axis {
-        Axis::Horizontal => Some(add!(
-            related!(Self_, size_query, Axis::Horizontal),
-            css_prop!(MarginLeft),
-            css_prop!(MarginRight),
-        )),
-        Axis::Vertical => Some(add!(
-            related!(Self_, size_query, Axis::Vertical),
-            css_prop!(MarginTop),
-            css_prop!(MarginBottom),
-        )),
-    }
+    Some(match axis {
+        Axis::Horizontal => compute!(fused_margin_box_width),
+        Axis::Vertical => compute!(fused_margin_box_height),
+    })
+}
+
+fn fused_margin_box_width(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
+    let size = size_query(styler, Axis::Horizontal).and_then(|f| resolve(f, node, styler))?;
+    let ml = resolve(css_prop!(MarginLeft), node, styler).unwrap_or(Subpixel::ZERO);
+    let mr = resolve(css_prop!(MarginRight), node, styler).unwrap_or(Subpixel::ZERO);
+    Some(size + ml + mr)
+}
+
+fn fused_margin_box_height(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
+    let size = size_query(styler, Axis::Vertical).and_then(|f| resolve(f, node, styler))?;
+    let mt = resolve(css_prop!(MarginTop), node, styler).unwrap_or(Subpixel::ZERO);
+    let mb = resolve(css_prop!(MarginBottom), node, styler).unwrap_or(Subpixel::ZERO);
+    Some(size + mt + mb)
 }

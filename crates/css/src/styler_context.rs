@@ -256,6 +256,73 @@ impl StylerAccess for NodeStylerContext {
         }
     }
 
+    fn css_group_absent(&self, prop_id: &PropertyId<'static>) -> bool {
+        !self.db.group_present(self.node, prop_id)
+    }
+
+    fn for_each_related(&self, rel: MultiRelationship, f: &mut dyn FnMut(&dyn StylerAccess)) {
+        let tree = self.styler.tree();
+        let visit = |id: NodeId, f: &mut dyn FnMut(&dyn StylerAccess)| {
+            // Each child styler is built on the stack (no Box / Vec), shaving the
+            // per-container allocation churn from aggregate resolution.
+            let ctx =
+                NodeStylerContext::new(self.styler.clone(), self.db.clone(), id, self.vw, self.vh);
+            f(&ctx);
+        };
+
+        match rel {
+            MultiRelationship::OrderedChildren | MultiRelationship::OrderedPrevSiblings => {
+                let get_order = |node: NodeId| -> i32 {
+                    match self
+                        .db
+                        .get_property(node, PropertyId::Order(VendorPrefix::None))
+                    {
+                        Some(Property::Order(val, _)) => val,
+                        _ => 0,
+                    }
+                };
+                let base = if matches!(rel, MultiRelationship::OrderedChildren) {
+                    self.node
+                } else {
+                    tree.parent(self.node).unwrap_or(self.node)
+                };
+                let mut ids: Vec<NodeId> = tree.children(base).collect();
+                ids.reverse(); // reverse DOM order → DOM order
+                ids.sort_by_key(|id| get_order(*id));
+                if matches!(rel, MultiRelationship::OrderedPrevSiblings) {
+                    let pos = ids.iter().position(|id| *id == self.node).unwrap_or(0);
+                    ids.truncate(pos);
+                }
+                for id in ids {
+                    visit(id, f);
+                }
+            }
+            MultiRelationship::Children => {
+                for id in tree.children(self.node) {
+                    visit(id, f);
+                }
+            }
+            MultiRelationship::PrevSiblings => {
+                for id in tree.prev_siblings(self.node) {
+                    visit(id, f);
+                }
+            }
+            MultiRelationship::NextSiblings => {
+                for id in tree.next_siblings(self.node) {
+                    visit(id, f);
+                }
+            }
+            MultiRelationship::Siblings => {
+                for id in tree
+                    .prev_siblings(self.node)
+                    .chain(tree.next_siblings(self.node))
+                {
+                    visit(id, f);
+                }
+            }
+        }
+    }
+
     fn viewport_width(&self) -> u32 {
         self.vw
     }
