@@ -13,15 +13,15 @@
 use crate::{
     Aggregation, Formula, FormulaList, LineAggregateParams, LineItemAggregateParams, MeasureAxis,
     MeasureMode, MultiRelationship, NodeId, Operation, PrevLinesAggregateParams, QueryFn,
-    SingleRelationship, Subpixel, TextMeasurement,
+    SingleRelationship, Subpixel, TextMeasurement, apply_operation,
 };
 use lightningcss::properties::{Property, PropertyId};
 // Fast, non-cryptographic hashing for the hot `(NodeId, usize)`-keyed maps
 // (cache, formulas, dep graph, dirty set). Profiling showed SipHash on these
 // keys dominated layout time; `FxHashMap`/`FxHashSet` cut it dramatically.
 use dashmap::DashMap;
-use rustc_hash::{FxBuildHasher, FxHashMap as HashMap, FxHashSet};
 use parking_lot::RwLock;
+use rustc_hash::{FxBuildHasher, FxHashMap as HashMap, FxHashSet};
 use std::collections::VecDeque;
 use std::ptr::from_ref;
 use std::sync::Arc;
@@ -441,6 +441,12 @@ pub struct ResolveContext {
     /// The current revision. Incremented once per externally-applied change.
     current: std::sync::atomic::AtomicU64,
 
+    /// Memoized constant fold, keyed by formula pointer: `Some(v)` if the formula
+    /// folds to a compile-time constant, `Some(None)` if it provably does not.
+    /// Lets [`Self::resolve`] return a constant inline (no cache entry, no dep
+    /// edge) after walking the formula tree at most once per distinct formula.
+    const_cache: CMap<usize, Option<Subpixel>>,
+
     /// Builds a styler for any node, for validation-time recomputation.
     factory: StylerFactory,
 
@@ -468,6 +474,7 @@ impl ResolveContext {
             input_changed: CMap::default(),
             reverse_deps: CMap::default(),
             damage: CMap::default(),
+            const_cache: CMap::default(),
             track_deps: std::sync::atomic::AtomicBool::new(false),
             // Start at revision 1 so freshly-computed entries (verified_at = 1)
             // sit above the default input revision (0); an unchanged input never
@@ -575,7 +582,10 @@ impl ResolveContext {
 
     /// `key`'s `changed_at`, if the entry exists.
     fn c_changed_at(&self, key: Key) -> Option<Revision> {
-        self.slot(key.0)?.read().get(&key.1).map(|entry| entry.changed_at)
+        self.slot(key.0)?
+            .read()
+            .get(&key.1)
+            .map(|entry| entry.changed_at)
     }
 
     /// Mark `key` verified at `rev` (no-op if absent).
@@ -1053,12 +1063,61 @@ impl ResolveContext {
             Formula::CssValue(prop_id) => {
                 return styler.get_property(prop_id);
             }
+            // Const-fold: a wholly input-free formula (a bare constant, or
+            // arithmetic over constants) has no dependencies and never changes —
+            // return its value inline, no cache entry, no dep edge. The `BinOp`
+            // walk is memoized per formula pointer so it runs at most once.
+            Formula::Constant(value) => return Some(*value),
+            Formula::BinOp(..) => {
+                let ptr = from_ref::<Formula>(formula) as usize;
+                if let Some(folded) = self.const_for_ptr(ptr, formula) {
+                    return Some(folded);
+                }
+            }
             _ => {}
         }
 
         let key = (node, from_ref::<Formula>(formula) as usize);
         record_dep(key);
         self.fetch(key, Some(formula), Some(styler))
+    }
+
+    /// Resolve a `BinOp` operand, fusing same-node arithmetic into the caller's
+    /// cache entry (see the `BinOp` arm of [`Self::resolve_inner`]).
+    ///
+    /// Arithmetic and viewport operands are evaluated *inline* via
+    /// `resolve_inner` — no per-operand cache entry — so a deep arithmetic chain
+    /// collapses into one entry on the enclosing formula. Their leaf reads still
+    /// record input sentinels on the ambient force frame, so the enclosing entry
+    /// depends on exactly the same inputs and invalidates identically. Every
+    /// other operand routes through `resolve`: leaf CSS reads are already inlined
+    /// there (with absent-group handling), and cross-node / opaque operands
+    /// (`Related`, `Aggregate`, `Line*`, `InlineMeasure`, `Imperative`,
+    /// `Compute`) keep their own entry so an input change crosses the boundary.
+    fn resolve_operand(
+        &self,
+        formula: &'static Formula,
+        node: NodeId,
+        styler: &dyn StylerAccess,
+    ) -> Option<Subpixel> {
+        match formula {
+            Formula::BinOp(..) | Formula::ViewportWidth | Formula::ViewportHeight => {
+                self.resolve_inner(formula, node, styler)
+            }
+            _ => self.resolve(formula, node, styler),
+        }
+    }
+
+    /// Memoized constant fold for a formula pointer: `None` if the formula is not
+    /// a compile-time constant, `Some(value)` if it folds. Cached so the
+    /// structural walk in [`Formula::const_value`] runs once per distinct formula.
+    fn const_for_ptr(&self, ptr: usize, formula: &'static Formula) -> Option<Subpixel> {
+        if let Some(cached) = self.const_cache.get(&ptr) {
+            return *cached;
+        }
+        let folded = formula.const_value();
+        self.const_cache.insert(ptr, folded);
+        folded
     }
 
     /// Get a key's current value, validating it against the current revision:
@@ -1275,34 +1334,15 @@ impl ResolveContext {
                 Some(Subpixel::from_px(self.viewport_height as i32))
             }
             Formula::BinOp(oper, lhs, rhs) => {
-                let lhs_val = self.resolve(lhs, node, styler)?;
-                let rhs_val = self.resolve(rhs, node, styler)?;
-                Some(match oper {
-                    Operation::Add => lhs_val + rhs_val,
-                    Operation::Sub => lhs_val - rhs_val,
-                    Operation::Mul => lhs_val * rhs_val,
-                    Operation::Div => {
-                        if rhs_val == Subpixel::ZERO {
-                            Subpixel::ZERO
-                        } else {
-                            lhs_val / rhs_val
-                        }
-                    }
-                    Operation::Max => {
-                        if lhs_val > rhs_val {
-                            lhs_val
-                        } else {
-                            rhs_val
-                        }
-                    }
-                    Operation::Min => {
-                        if lhs_val < rhs_val {
-                            lhs_val
-                        } else {
-                            rhs_val
-                        }
-                    }
-                })
+                // Fuse same-node arithmetic into THIS entry: inlineable operands
+                // (constants, own-CSS reads, viewport, nested arithmetic) are
+                // evaluated via `resolve_operand` without each getting its own
+                // cache entry — their leaf reads still record input deps on the
+                // ambient force frame, so this entry depends on exactly the same
+                // inputs. Cross-node operands keep their own entry (propagation).
+                let lhs_val = self.resolve_operand(lhs, node, styler)?;
+                let rhs_val = self.resolve_operand(rhs, node, styler)?;
+                Some(apply_operation(*oper, lhs_val, rhs_val))
             }
             Formula::CssValue(prop_id) => styler.get_property(prop_id),
             Formula::CssValueOrDefault(prop_id, default) => {
@@ -1749,12 +1789,12 @@ impl ResolveContext {
             lines.push(Vec::new());
         }
 
-        self.line_cache
-            .entry(parent_node)
-            .or_default()
-            .insert(sub_key, LineAssignment {
+        self.line_cache.entry(parent_node).or_default().insert(
+            sub_key,
+            LineAssignment {
                 lines: lines.clone(),
-            });
+            },
+        );
 
         // Record the line-breaking input reads as the anchor's forward deps so a
         // later revision can tell whether the assignment may have changed. A
@@ -1777,12 +1817,15 @@ impl ResolveContext {
                     entry.verified_at = cur;
                 }
                 None => {
-                    row.insert(anchor.1, Entry {
-                        value: None,
-                        deps: Arc::from(reads.as_slice()),
-                        changed_at: cur,
-                        verified_at: cur,
-                    });
+                    row.insert(
+                        anchor.1,
+                        Entry {
+                            value: None,
+                            deps: Arc::from(reads.as_slice()),
+                            changed_at: cur,
+                            verified_at: cur,
+                        },
+                    );
                 }
             }
         }

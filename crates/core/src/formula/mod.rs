@@ -93,6 +93,42 @@ pub enum Operation {
     Min,
 }
 
+/// Apply a binary [`Operation`] to two resolved values.
+///
+/// The single source of truth for `BinOp` arithmetic semantics, shared by the
+/// resolver's runtime evaluation and the compile-time constant folder
+/// ([`Formula::const_value`]) so the two can never diverge. `Div` by zero yields
+/// zero (matching CSS division-by-zero fallbacks elsewhere in layout).
+#[inline]
+pub fn apply_operation(oper: Operation, lhs: Subpixel, rhs: Subpixel) -> Subpixel {
+    match oper {
+        Operation::Add => lhs + rhs,
+        Operation::Sub => lhs - rhs,
+        Operation::Mul => lhs * rhs,
+        Operation::Div => {
+            if rhs == Subpixel::ZERO {
+                Subpixel::ZERO
+            } else {
+                lhs / rhs
+            }
+        }
+        Operation::Max => {
+            if lhs > rhs {
+                lhs
+            } else {
+                rhs
+            }
+        }
+        Operation::Min => {
+            if lhs < rhs {
+                lhs
+            } else {
+                rhs
+            }
+        }
+    }
+}
+
 // ============================================================================
 // Query function type
 // ============================================================================
@@ -366,6 +402,23 @@ impl DependencyFlags {
 }
 
 impl Formula {
+    /// Fold this formula to a compile-time constant, if it is one.
+    ///
+    /// Returns `Some(value)` iff the entire tree is input-free — a `Constant`,
+    /// or a `BinOp` over operands that themselves fold. Any node that reads a
+    /// CSS property, the viewport, a related node, or runs opaque code yields
+    /// `None`. A folded formula has no dependencies and never changes, so the
+    /// resolver returns its value inline without materializing a cache entry.
+    pub fn const_value(&self) -> Option<Subpixel> {
+        match self {
+            Self::Constant(value) => Some(*value),
+            Self::BinOp(oper, lhs, rhs) => {
+                Some(apply_operation(*oper, lhs.const_value()?, rhs.const_value()?))
+            }
+            _ => None,
+        }
+    }
+
     /// Collect all CSS property IDs that this formula reads.
     ///
     /// Walks the formula tree and collects all `CssValue` and `CssValueOrDefault`
