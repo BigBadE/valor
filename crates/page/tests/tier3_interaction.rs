@@ -9,7 +9,7 @@ mod chromium_compare;
 
 use chromium_compare::common;
 use futures::stream;
-use rewrite_core::{DomBroadcast, NodeId, Subscriber, Subpixel};
+use rewrite_core::{DomBroadcast, NodeId, Subpixel, Subscriber};
 use rewrite_renderer::{ComputedBox, LayoutState};
 use std::sync::{Arc, Mutex};
 
@@ -37,10 +37,16 @@ impl Subscriber for LayoutCollector {
     fn on_dom(&self, update: DomBroadcast) {
         match update {
             DomBroadcast::CreateNode { node, parent } => {
-                self.layout.lock().expect("lock").on_node_created(node, parent);
+                self.layout
+                    .lock()
+                    .expect("lock")
+                    .on_node_created(node, parent);
             }
             DomBroadcast::RemoveNode { node, parent } => {
-                self.layout.lock().expect("lock").on_node_removed(node, parent);
+                self.layout
+                    .lock()
+                    .expect("lock")
+                    .on_node_removed(node, parent);
             }
             DomBroadcast::MoveNode {
                 node,
@@ -129,17 +135,29 @@ fn hover_state_reflows() {
     let b = find_by_id(&page.tree, "b");
 
     // Baseline: not hovered.
-    assert_eq!(pull(&collector, a).height, Some(px(20)), "baseline #a height");
+    assert_eq!(
+        pull(&collector, a).height,
+        Some(px(20)),
+        "baseline #a height"
+    );
     assert_eq!(pull(&collector, b).y, Some(px(20)), "baseline #b.y");
 
     // Hover #a → :hover rule wins, #a grows to 100, #b pushed to y=100.
     page.styler.set_hover(a, true);
-    assert_eq!(pull(&collector, a).height, Some(px(100)), "hovered #a height");
+    assert_eq!(
+        pull(&collector, a).height,
+        Some(px(100)),
+        "hovered #a height"
+    );
     assert_eq!(pull(&collector, b).y, Some(px(100)), "hovered #b.y");
 
     // Un-hover → revert to baseline.
     page.styler.set_hover(a, false);
-    assert_eq!(pull(&collector, a).height, Some(px(20)), "unhovered #a height");
+    assert_eq!(
+        pull(&collector, a).height,
+        Some(px(20)),
+        "unhovered #a height"
+    );
     assert_eq!(pull(&collector, b).y, Some(px(20)), "unhovered #b.y");
 }
 

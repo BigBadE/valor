@@ -263,5 +263,9 @@ fn at_import_pulls_rules() {
 
     let seventy = rewrite_core::Subpixel::from_px(70);
     assert_eq!(a.height, Some(seventy), "@import rule set #a height to 70");
-    assert_eq!(b.y, Some(seventy), "#b pushed to y=70 by imported #a height");
+    assert_eq!(
+        b.y,
+        Some(seventy),
+        "#b pushed to y=70 by imported #a height"
+    );
 }

@@ -283,7 +283,12 @@ fn has_bfc_overflow(styler: &dyn StylerAccess) -> bool {
 fn establishes_formatting_context(styler: &dyn StylerAccess) -> bool {
     matches!(
         super::DisplayType::of_element(styler),
-        Some(super::DisplayType::Flex(_, _) | super::DisplayType::Grid)
+        Some(
+            super::DisplayType::Flex(_, _)
+                | super::DisplayType::Grid
+                | super::DisplayType::Table
+                | super::DisplayType::TableCell
+        )
     )
 }
 

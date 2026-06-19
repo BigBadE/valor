@@ -64,8 +64,16 @@ pub fn size_query(styler: &dyn StylerAccess, axis: Axis) -> Option<&'static Form
         }
     }
 
+    // Table-internal boxes (cells, rows, row groups) ignore their own explicit
+    // `width`/`height` for the resolved box size — the table algorithm derives a
+    // cell's size from its column/row, which may exceed the cell's own request.
+    let is_table_internal = matches!(
+        display_type,
+        Some(DisplayType::TableCell | DisplayType::TableRow | DisplayType::TableRowGroup)
+    );
+
     // Check for explicit size (CSS width/height).
-    if !is_inline {
+    if !is_inline && !is_table_internal {
         let explicit_prop = match axis {
             Axis::Horizontal => PropertyId::Width,
             Axis::Vertical => PropertyId::Height,

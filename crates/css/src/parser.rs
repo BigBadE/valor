@@ -7,7 +7,9 @@
 use lasso::ThreadedRodeo;
 use lightningcss::declaration::DeclarationBlock;
 use lightningcss::properties::Property;
+use lightningcss::properties::custom::CustomPropertyName;
 use lightningcss::rules::CssRule;
+use lightningcss::rules::supports::SupportsCondition;
 use lightningcss::selector::SelectorList;
 use lightningcss::stylesheet::{ParserOptions, StyleSheet};
 use lightningcss::traits::IntoOwned;
@@ -51,6 +53,15 @@ fn expand_shorthands(props: Vec<Property<'_>>) -> Vec<Property<'static>> {
     let mut result = Vec::with_capacity(props.len());
     for prop in props {
         let owned = prop.into_owned();
+
+        // A value containing `var()` (or otherwise unparsed) can't be split into
+        // longhands until the variables are substituted, so keep it whole; the
+        // styler resolves and expands it after the cascade.
+        if matches!(owned, Property::Unparsed(_)) {
+            result.push(owned);
+            continue;
+        }
+
         let prop_id = owned.property_id();
 
         if let Some(longhands) = prop_id.longhands() {
@@ -145,26 +156,36 @@ pub struct CssParser<F> {
     /// Called with the raw url of each `@import` rule encountered, in source
     /// order. Defaults to a no-op; set via [`CssParser::with_imports`].
     import_callback: Arc<dyn Fn(String) + Send + Sync>,
+    /// Viewport size (CSS px) used to evaluate `@media` queries at parse time.
+    viewport: (u32, u32),
     #[allow(dead_code)]
     interner: Arc<ThreadedRodeo>,
 }
 
 impl<F: Fn(ParsedRule) + Send + Sync + 'static> CssParser<F> {
     /// Create a new CSS parser with the given rule callback (imports ignored).
-    pub fn new(callback: F, interner: Arc<ThreadedRodeo>) -> Self {
-        Self::with_imports(callback, |_url| {}, interner)
+    ///
+    /// `viewport` is the `(width, height)` in CSS pixels used to evaluate
+    /// `@media` queries.
+    pub fn new(callback: F, interner: Arc<ThreadedRodeo>, viewport: (u32, u32)) -> Self {
+        Self::with_imports(callback, |_url| {}, interner, viewport)
     }
 
     /// Create a CSS parser that also reports `@import` urls to `import_callback`.
+    ///
+    /// `viewport` is the `(width, height)` in CSS pixels used to evaluate
+    /// `@media` queries.
     pub fn with_imports(
         callback: F,
         import_callback: impl Fn(String) + Send + Sync + 'static,
         interner: Arc<ThreadedRodeo>,
+        viewport: (u32, u32),
     ) -> Self {
         Self {
             buffer: String::new(),
             callback: Arc::new(callback),
             import_callback: Arc::new(import_callback),
+            viewport,
             interner,
         }
     }
@@ -177,10 +198,16 @@ impl<F: Fn(ParsedRule) + Send + Sync + 'static> CssParser<F> {
         let mut buffer = std::mem::take(&mut self.buffer);
         let callback = self.callback.clone();
         let import_callback = self.import_callback.clone();
+        let viewport = self.viewport;
 
         self.buffer = rayon_dispatch(move || {
-            let consumed =
-                parse_and_emit(&buffer, callback.as_ref(), import_callback.as_ref(), true);
+            let consumed = parse_and_emit(
+                &buffer,
+                callback.as_ref(),
+                import_callback.as_ref(),
+                viewport,
+                true,
+            );
             buffer.drain(..consumed);
             buffer
         })
@@ -196,9 +223,16 @@ impl<F: Fn(ParsedRule) + Send + Sync + 'static> CssParser<F> {
         let buffer = self.buffer;
         let callback = self.callback.clone();
         let import_callback = self.import_callback.clone();
+        let viewport = self.viewport;
 
         rayon_dispatch(move || {
-            parse_and_emit(&buffer, callback.as_ref(), import_callback.as_ref(), false);
+            parse_and_emit(
+                &buffer,
+                callback.as_ref(),
+                import_callback.as_ref(),
+                viewport,
+                false,
+            );
         })
         .await;
     }
@@ -220,10 +254,16 @@ pub fn parse_selector_list(selector: &str) -> Option<SelectorList<'static>> {
 }
 
 /// Parse CSS text and invoke callback for each rule. Returns bytes consumed.
+///
+/// `@media` blocks are evaluated against `viewport` (CSS px) and, when matching,
+/// contribute their nested rules in source order; `@supports` blocks are
+/// evaluated against the set of declarations lightningcss can parse. Both may
+/// nest, and are flattened here so the cascade only ever sees plain style rules.
 fn parse_and_emit<F: Fn(ParsedRule)>(
     css_text: &str,
     callback: &F,
     import_callback: &dyn Fn(String),
+    viewport: (u32, u32),
     error_recovery: bool,
 ) -> usize {
     let options = ParserOptions {
@@ -236,23 +276,15 @@ fn parse_and_emit<F: Fn(ParsedRule)>(
     };
 
     let mut rules = Vec::new();
-    let mut last_loc = None;
-
-    for rule in stylesheet.rules.0 {
-        match rule {
-            CssRule::Style(style_rule) => {
-                last_loc = Some(style_rule.loc);
-                rules.push(ParsedRule::Stylesheet {
-                    selectors: style_rule.selectors.into_owned(),
-                    properties: style_rule.declarations.into(),
-                });
-            }
-            CssRule::Import(import_rule) => {
-                import_callback(import_rule.url.as_ref().to_owned());
-            }
-            _ => {}
-        }
-    }
+    let mut last_line_col = None;
+    collect_rules(
+        stylesheet.rules.0,
+        callback,
+        import_callback,
+        viewport,
+        &mut rules,
+        &mut last_line_col,
+    );
 
     // Invoke callbacks
     for rule in rules {
@@ -260,9 +292,98 @@ fn parse_and_emit<F: Fn(ParsedRule)>(
     }
 
     // Calculate bytes consumed
-    last_loc
-        .map(|loc| line_col_to_byte(css_text, loc.line, loc.column))
+    last_line_col
+        .map(|(line, column)| line_col_to_byte(css_text, line, column))
         .unwrap_or(0)
+}
+
+/// Recursively flatten a rule list into [`ParsedRule`]s, descending into
+/// matching `@media`/`@supports` blocks. `last_line_col` tracks the source
+/// position of the last top-level construct for the streaming byte cursor.
+fn collect_rules<F: Fn(ParsedRule)>(
+    rule_list: Vec<CssRule<'_>>,
+    callback: &F,
+    import_callback: &dyn Fn(String),
+    viewport: (u32, u32),
+    out: &mut Vec<ParsedRule>,
+    last_line_col: &mut Option<(u32, u32)>,
+) {
+    for rule in rule_list {
+        match rule {
+            CssRule::Style(style_rule) => {
+                *last_line_col = Some((style_rule.loc.line, style_rule.loc.column));
+                out.push(ParsedRule::Stylesheet {
+                    selectors: style_rule.selectors.into_owned(),
+                    properties: style_rule.declarations.into(),
+                });
+            }
+            CssRule::Import(import_rule) => {
+                import_callback(import_rule.url.as_ref().to_owned());
+            }
+            CssRule::Media(media_rule) => {
+                *last_line_col = Some((media_rule.loc.line, media_rule.loc.column));
+                if crate::media::media_list_matches(&media_rule.query, viewport.0, viewport.1) {
+                    collect_rules(
+                        media_rule.rules.0,
+                        callback,
+                        import_callback,
+                        viewport,
+                        out,
+                        last_line_col,
+                    );
+                }
+            }
+            CssRule::Supports(supports_rule) => {
+                *last_line_col = Some((supports_rule.loc.line, supports_rule.loc.column));
+                if supports_matches(&supports_rule.condition) {
+                    collect_rules(
+                        supports_rule.rules.0,
+                        callback,
+                        import_callback,
+                        viewport,
+                        out,
+                        last_line_col,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Evaluate an `@supports` condition: a declaration is supported when
+/// lightningcss can parse its value for the property (custom properties always
+/// support; unknown properties never do); `and`/`or`/`not` combine as usual,
+/// and bare `selector(...)` queries are assumed supported.
+fn supports_matches(condition: &SupportsCondition<'_>) -> bool {
+    match condition {
+        SupportsCondition::Not(inner) => !supports_matches(inner),
+        SupportsCondition::And(conditions) => conditions.iter().all(supports_matches),
+        SupportsCondition::Or(conditions) => conditions.iter().any(supports_matches),
+        SupportsCondition::Declaration { property_id, value } => {
+            declaration_supported(property_id, value.as_ref())
+        }
+        SupportsCondition::Selector(_) => true,
+        SupportsCondition::Unknown(_) => false,
+    }
+}
+
+/// Whether a `property: value` declaration is supported.
+fn declaration_supported(property_id: &PropertyId<'_>, value: &str) -> bool {
+    match property_id {
+        // `--custom` properties are always supported; unknown property names
+        // (parsed as a non-dashed "custom" id) are not.
+        PropertyId::Custom(CustomPropertyName::Custom(_)) => true,
+        PropertyId::Custom(CustomPropertyName::Unknown(_)) => false,
+        // A known property is supported only if its value parses *validly*.
+        // lightningcss is lenient — an unrecognized value parses to
+        // `Property::Unparsed` (Ok) rather than erroring — so an `Unparsed`
+        // result means "not supported", matching `CSS.supports()`.
+        known => matches!(
+            Property::parse_string(known.clone(), value, ParserOptions::default()),
+            Ok(parsed) if !matches!(parsed, Property::Unparsed(_))
+        ),
+    }
 }
 
 fn line_col_to_byte(s: &str, line: u32, col: u32) -> usize {

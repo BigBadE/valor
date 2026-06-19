@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <style>
+        #a { height: 10px; }
+        #b { height: 5px; }
+        /* At the 800px test viewport: this matches (min-width 600) ... */
+        @media (min-width: 600px) { #a { height: 100px; } }
+        /* ... this does not (max-width 400) ... */
+        @media (max-width: 400px) { #a { height: 300px; } }
+        /* ... and this range matches (700 <= 800 <= 900). */
+        @media screen and (min-width: 700px) and (max-width: 900px) { #b { height: 50px; } }
+    </style>
+</head>
+<body style="margin: 0;">
+    <div id="a"></div>
+    <div id="b"></div>
+    <div id="c">media</div>
+</body>
+</html>

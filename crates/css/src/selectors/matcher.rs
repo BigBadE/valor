@@ -387,9 +387,7 @@ fn matches_pseudo_class(tree: &DomTree, node_id: NodeId, pc: &PseudoClass<'_>) -
         // the node or any descendant is focused.)
         PseudoClass::Hover => tree.has_dynamic_state(node_id, HOVER),
         PseudoClass::Active => tree.has_dynamic_state(node_id, ACTIVE),
-        PseudoClass::Focus | PseudoClass::FocusVisible => {
-            tree.has_dynamic_state(node_id, FOCUS)
-        }
+        PseudoClass::Focus | PseudoClass::FocusVisible => tree.has_dynamic_state(node_id, FOCUS),
         PseudoClass::FocusWithin => focus_within(tree, node_id),
         PseudoClass::Enabled => !is_disabled(tree, node_id),
         PseudoClass::Disabled => is_disabled(tree, node_id),

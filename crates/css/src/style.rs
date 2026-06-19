@@ -4,9 +4,11 @@ use crate::ParsedRule;
 use crate::selectors::{BucketKey, selector_list_keys};
 use dashmap::DashMap;
 use lightningcss::declaration::DeclarationBlock;
+use lightningcss::properties::custom::TokenList;
 use lightningcss::properties::{Property, PropertyId};
 use lightningcss::rules::CssRule;
 use lightningcss::stylesheet::{ParserOptions, StyleSheet};
+use lightningcss::traits::IntoOwned;
 use rewrite_core::{Database, NodeId, Specificity, Subscriptions};
 use rewrite_html::{ACTIVE, DomTree, FOCUS, HOVER, NodeData};
 use rustc_hash::FxBuildHasher;
@@ -665,6 +667,10 @@ impl Styler {
                 self.subscriptions.notify_property_removed(node, &pid);
             }
         }
+
+        // Re-resolve any `var()` values for this node (a class/state/inline
+        // change may have altered the winning value or a custom property).
+        self.resolve_variables_for(node);
     }
 
     /// Flush all low-confidence rules: resolve the cascade for each property
@@ -757,6 +763,10 @@ impl Styler {
             self.subscriptions.notify_property(node_id, winner);
         }
 
+        // Substitute `var()` now that the full cascade (incl. custom properties)
+        // is known, overwriting any unparsed placeholders with concrete values.
+        self.resolve_variables();
+
         // All stylesheets parsed: the cascade is now final, so every node's
         // layout may be forced.
         self.parse_done
@@ -805,6 +815,140 @@ impl Styler {
             .into_values()
             .filter_map(|(_, prop, low)| low.then_some(prop))
             .collect()
+    }
+
+    /// Resolve `var()` references across the whole tree, after the main cascade.
+    ///
+    /// Custom properties aren't stored in the database (they have no layout
+    /// group), so any winning declaration whose value still contains `var()`
+    /// arrives here as an [`Property::Unparsed`]. For each such node we build its
+    /// cascaded custom-property map (own declarations plus inherited ones, via a
+    /// DOM-ancestor walk), substitute, and store the concrete result — expanding
+    /// shorthands as needed. Embarrassingly parallel: each node reads only the
+    /// immutable rule tables and writes its own concurrency-safe DB rows.
+    pub fn resolve_variables(&self) {
+        use rayon::prelude::*;
+        let count = self.matched_rules.count();
+        (0..count)
+            .into_par_iter()
+            .for_each(|i| self.resolve_variables_for(NodeId(i as u32)));
+    }
+
+    /// Resolve `var()` in a single node's winning declarations (see
+    /// [`Self::resolve_variables`]). A no-op for nodes with no `var()` values.
+    fn resolve_variables_for(&self, node: NodeId) {
+        if !matches!(
+            self.tree.nodes.get(node.0 as usize),
+            Some(NodeData::Element { .. })
+        ) {
+            return;
+        }
+
+        // Distinct property ids that have an unparsed (`var()`-bearing)
+        // declaration among this node's matched rules.
+        let node_rules = &self.matched_rules[node.0 as usize];
+        let mut unparsed_ids: Vec<PropertyId<'static>> = Vec::new();
+        for (_, &rule_idx) in node_rules.iter() {
+            let props = self.rules[rule_idx].properties();
+            for prop in props.normal.iter().chain(props.important.iter()) {
+                if matches!(prop, Property::Unparsed(_)) {
+                    let prop_id = prop.property_id();
+                    if !unparsed_ids.contains(&prop_id) {
+                        unparsed_ids.push(prop_id);
+                    }
+                }
+            }
+        }
+        if unparsed_ids.is_empty() {
+            return;
+        }
+
+        // The node's resolved custom properties (own + inherited). Borrowed into
+        // the `&str -> TokenList` shape `substitute_variables` expects.
+        let custom = self.custom_property_map(node);
+        let vars: HashMap<&str, TokenList<'static>> = custom
+            .iter()
+            .map(|(name, tokens)| (name.as_str(), tokens.clone()))
+            .collect();
+
+        for prop_id in unparsed_ids {
+            // Only resolve when the unparsed value actually wins the cascade for
+            // this property (a concrete higher-specificity value would win
+            // instead, and is already stored).
+            let Some(Property::Unparsed(unparsed)) = self.cascade_winner(node, &prop_id) else {
+                continue;
+            };
+            let Ok(resolved) = unparsed.clone().substitute_variables(&vars) else {
+                continue;
+            };
+            // Substitution that resolved nothing (undefined var, no fallback)
+            // stays unparsed — leave it unset so reads fall back to inherit/initial.
+            if matches!(resolved, Property::Unparsed(_)) {
+                continue;
+            }
+            self.store_resolved(node, resolved);
+        }
+    }
+
+    /// Store a resolved property, expanding a shorthand into its longhands (the
+    /// database is keyed by longhand), and notify any change.
+    fn store_resolved(&self, node: NodeId, property: Property<'static>) {
+        if let Some(longhands) = property.property_id().longhands() {
+            for longhand_id in &longhands {
+                if let Some(longhand) = property.longhand(longhand_id) {
+                    self.notify_if_changed(node, &longhand.into_owned());
+                }
+            }
+        } else {
+            self.notify_if_changed(node, &property);
+        }
+    }
+
+    /// Build a node's cascaded custom-property map: each `--name` mapped to its
+    /// winning token list, resolved up the DOM (custom properties inherit, so the
+    /// nearest ancestor that sets a name wins). Keys include the leading `--`.
+    fn custom_property_map(&self, node: NodeId) -> HashMap<String, TokenList<'static>> {
+        let mut map: HashMap<String, TokenList<'static>> = HashMap::new();
+        let mut current = Some(node);
+        while let Some(ancestor) = current {
+            // Winning value of each custom property declared on this ancestor,
+            // by effective specificity (later rule wins on a tie).
+            let mut best: HashMap<String, (Specificity, &TokenList<'static>)> = HashMap::new();
+            if let Some(rules) = self.matched_rules.get(ancestor.0 as usize) {
+                for (_, &rule_idx) in rules.iter() {
+                    let rule = &self.rules[rule_idx];
+                    let spec = rule.specificity();
+                    let props = rule.properties();
+                    let scored = props.normal.iter().map(|prop| (prop, spec)).chain(
+                        props
+                            .important
+                            .iter()
+                            .map(|prop| (prop, spec.with_important(true))),
+                    );
+                    for (prop, eff) in scored {
+                        let Property::Custom(custom) = prop else {
+                            continue;
+                        };
+                        let name = custom.name.as_ref();
+                        if !name.starts_with("--") {
+                            continue; // skip unknown (non-dashed) names
+                        }
+                        match best.get(name) {
+                            Some((existing, _)) if eff < *existing => {}
+                            _ => {
+                                best.insert(name.to_owned(), (eff, &custom.value));
+                            }
+                        }
+                    }
+                }
+            }
+            // Nearer ancestors are visited first, so only insert names not yet seen.
+            for (name, (_, tokens)) in best {
+                map.entry(name).or_insert_with(|| tokens.clone());
+            }
+            current = self.db.dom_parent(ancestor);
+        }
+        map
     }
 }
 

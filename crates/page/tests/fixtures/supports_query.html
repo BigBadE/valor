@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <style>
+        #a { height: 10px; }
+        #b { height: 5px; }
+        /* display:flex is supported -> applies. */
+        @supports (display: flex) { #a { height: 100px; } }
+        /* "totally-bogus" is not a valid display value, so the feature is
+           unsupported and `not` makes the block apply. */
+        @supports not (display: totally-bogus) { #b { height: 50px; } }
+    </style>
+</head>
+<body style="margin: 0;">
+    <div id="a"></div>
+    <div id="b"></div>
+    <div id="c">supports</div>
+</body>
+</html>

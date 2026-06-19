@@ -20,8 +20,8 @@ mod macros;
 mod resolver;
 
 pub use resolver::{
-    ResolveContext, StylerAccess, StylerFactory, css_sentinel, record_css_read,
-    record_viewport_height_read, record_viewport_width_read,
+    ResolveContext, StylerAccess, StylerFactory, css_sentinel, record_children_read,
+    record_css_read, record_viewport_height_read, record_viewport_width_read,
 };
 
 use lightningcss::properties::PropertyId;
@@ -412,9 +412,11 @@ impl Formula {
     pub fn const_value(&self) -> Option<Subpixel> {
         match self {
             Self::Constant(value) => Some(*value),
-            Self::BinOp(oper, lhs, rhs) => {
-                Some(apply_operation(*oper, lhs.const_value()?, rhs.const_value()?))
-            }
+            Self::BinOp(oper, lhs, rhs) => Some(apply_operation(
+                *oper,
+                lhs.const_value()?,
+                rhs.const_value()?,
+            )),
             _ => None,
         }
     }

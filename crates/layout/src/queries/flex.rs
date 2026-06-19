@@ -109,8 +109,10 @@ static JUSTIFY_CHILDREN_SUM_V_LIST: rewrite_core::FormulaList =
 
 /// Count of non-excluded ordered children (resolved on the parent).
 /// Matches `aggregate!(Count, OrderedChildren, always_query)`.
-static JUSTIFY_CHILDREN_COUNT: Formula =
-    Formula::Aggregate(rewrite_core::Aggregation::Count, &JUSTIFY_CHILDREN_COUNT_LIST);
+static JUSTIFY_CHILDREN_COUNT: Formula = Formula::Aggregate(
+    rewrite_core::Aggregation::Count,
+    &JUSTIFY_CHILDREN_COUNT_LIST,
+);
 static JUSTIFY_CHILDREN_COUNT_LIST: rewrite_core::FormulaList =
     rewrite_core::FormulaList::Related(MultiRelationship::OrderedChildren, always_query as QueryFn);
 

@@ -9,11 +9,18 @@ use rewrite_renderer::Renderer;
 use std::sync::Arc;
 use tokio::runtime::Runtime;
 
+/// Default viewport (CSS px) used for `@media` evaluation when none is set. This
+/// matches the dimensions the fixture/benchmark harnesses lay out against, so
+/// the cascade and layout agree out of the box.
+const DEFAULT_VIEWPORT: (u32, u32) = (800, 600);
+
 /// Shared browser infrastructure (reused across navigations).
 pub struct Browser {
     interner: Arc<ThreadedRodeo>,
     runtime: Runtime,
     subscriptions: Arc<Subscriptions>,
+    /// Viewport size (CSS px) handed to each page for `@media` evaluation.
+    viewport: (u32, u32),
 }
 
 impl Default for Browser {
@@ -22,6 +29,7 @@ impl Default for Browser {
             interner: Arc::default(),
             runtime: Runtime::new().expect("failed to create tokio runtime"),
             subscriptions: Arc::new(Subscriptions::new()),
+            viewport: DEFAULT_VIEWPORT,
         }
     }
 }
@@ -33,12 +41,29 @@ impl Browser {
             interner: Arc::default(),
             runtime: Runtime::new().expect("failed to create tokio runtime"),
             subscriptions,
+            viewport: DEFAULT_VIEWPORT,
         }
+    }
+
+    /// Set the viewport (CSS px) used to evaluate `@media` queries during the
+    /// cascade. Should match the layout viewport (the real window size, or the
+    /// harness's fixed size) so media-conditioned rules and layout agree.
+    pub fn set_viewport(&mut self, width: u32, height: u32) {
+        self.viewport = (width, height);
     }
 
     /// Get the subscriptions for this browser.
     pub fn subscriptions(&self) -> &Arc<Subscriptions> {
         &self.subscriptions
+    }
+
+    /// Access the shared tokio runtime. Exposed so a caller that wants to fetch a
+    /// resource itself (e.g. to time the document download separately) can do so
+    /// on the *same* runtime the page uses for subresource fetches — fetching on
+    /// a different (or short-lived) runtime strands the pooled HTTP connection on
+    /// an unpolled reactor, which then hangs the next same-host request.
+    pub fn runtime(&self) -> &Runtime {
+        &self.runtime
     }
 
     /// Create a new page with its renderer.
@@ -51,7 +76,14 @@ impl Browser {
             db.clone(),
             self.subscriptions.clone(),
         ));
-        let page = Page::new(&self.runtime, tree, db, styler, self.subscriptions.clone());
+        let page = Page::new(
+            &self.runtime,
+            tree,
+            db,
+            styler,
+            self.subscriptions.clone(),
+            self.viewport,
+        );
 
         let renderer = Arc::new(Renderer::new(page.styler.clone(), page.db.clone()));
 
@@ -72,7 +104,14 @@ impl Browser {
             db.clone(),
             self.subscriptions.clone(),
         ));
-        Page::new(&self.runtime, tree, db, styler, self.subscriptions.clone())
+        Page::new(
+            &self.runtime,
+            tree,
+            db,
+            styler,
+            self.subscriptions.clone(),
+            self.viewport,
+        )
     }
 }
 

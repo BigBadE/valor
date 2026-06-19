@@ -25,7 +25,7 @@ h4 { font-weight: 700; font-size: 1em; margin-top: 1.33em; margin-bottom: 1.33em
 h5 { font-weight: 700; font-size: 0.83em; margin-top: 1.67em; margin-bottom: 1.67em; } \
 h6 { font-weight: 700; font-size: 0.67em; margin-top: 2.33em; margin-bottom: 2.33em; } \
 p { margin-top: 1em; margin-bottom: 1em; } \
-table { display: table; } \
+table { display: table; border-spacing: 2px; } \
 thead { display: table-header-group; } \
 tbody { display: table-row-group; } \
 tfoot { display: table-footer-group; } \

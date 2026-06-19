@@ -15,6 +15,7 @@ pub mod grid;
 pub mod offset;
 pub mod property;
 pub mod size;
+pub mod table;
 
 pub use offset::offset_query;
 pub use property::property_query;
@@ -28,6 +29,14 @@ pub enum DisplayType {
     /// `is_inline` is true for `inline-flex`, false for `flex` (block-level).
     Flex(FlexDirection, bool),
     Grid,
+    /// The `table` box (`display: table` / `inline-table`).
+    Table,
+    /// A `table-row-group` / `table-header-group` / `table-footer-group`.
+    TableRowGroup,
+    /// A `table-row`.
+    TableRow,
+    /// A `table-cell`.
+    TableCell,
 }
 
 impl DisplayType {
@@ -49,6 +58,18 @@ impl DisplayType {
         match prop {
             lightningcss::properties::Property::Display(display) => match display {
                 Display::Keyword(DisplayKeyword::None) => None,
+                Display::Keyword(DisplayKeyword::TableCell) => Some(Self::TableCell),
+                Display::Keyword(DisplayKeyword::TableRow) => Some(Self::TableRow),
+                Display::Keyword(
+                    DisplayKeyword::TableRowGroup
+                    | DisplayKeyword::TableHeaderGroup
+                    | DisplayKeyword::TableFooterGroup,
+                ) => Some(Self::TableRowGroup),
+                // Column boxes generate no box of their own (their sizing is not
+                // yet modeled); treat them as non-rendered for layout.
+                Display::Keyword(
+                    DisplayKeyword::TableColumn | DisplayKeyword::TableColumnGroup,
+                ) => None,
                 Display::Pair(pair) => match pair.inside {
                     DisplayInside::Flex(_) => {
                         let dir = match styler
@@ -61,6 +82,7 @@ impl DisplayType {
                         Some(Self::Flex(dir, is_inline))
                     }
                     DisplayInside::Grid => Some(Self::Grid),
+                    DisplayInside::Table => Some(Self::Table),
                     DisplayInside::Flow if matches!(pair.outside, DisplayOutside::Inline) => {
                         Some(Self::Inline)
                     }
@@ -87,6 +109,9 @@ impl DisplayType {
                 }
             }
             Self::Grid => Some(grid::grid_size(axis)),
+            Self::Table | Self::TableRowGroup | Self::TableRow | Self::TableCell => {
+                Some(table::table_size(self, axis))
+            }
         }
     }
 
@@ -97,6 +122,12 @@ impl DisplayType {
             Self::Inline => Some(inline_offset(axis)),
             Self::Flex(dir, _is_inline) => Some(flex::flex_offset(*dir, axis)),
             Self::Grid => Some(grid::grid_offset(axis)),
+            // Table / row-group / row position their internal children.
+            Self::Table | Self::TableRowGroup | Self::TableRow => {
+                Some(table::table_offset(self, axis))
+            }
+            // A cell is a block container for its content, vertically centered.
+            Self::TableCell => Some(table::cell_content_offset(styler, axis)),
         }
     }
 }

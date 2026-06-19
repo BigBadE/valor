@@ -278,6 +278,17 @@ pub fn record_css_read(node: NodeId, prop_id: &PropertyId<'static>) {
     record_dep((node, css_sentinel(prop_id)));
 }
 
+/// Record a dependency on `node`'s child set.
+///
+/// Adding or removing a child of `node` then invalidates the current
+/// computation. Aggregates record this automatically; query functions that
+/// navigate children directly (e.g. table layout reading rows/cells two levels
+/// down) must call it so a structural mutation re-runs them. No-op outside a
+/// force.
+pub fn record_children_read(node: NodeId) {
+    record_dep((node, CHILDREN_SENTINEL));
+}
+
 /// Record that the current force depends on the viewport WIDTH. Called from the
 /// styler when a value falls back to the viewport through a path that isn't the
 /// `Formula::ViewportWidth` variant (e.g. a `%` resolved against an auto-width
@@ -348,6 +359,14 @@ pub trait StylerAccess: Send + Sync {
 
     /// Get the text content of this node, if it is a text node.
     fn text_content(&self) -> Option<String>;
+
+    /// Read a raw HTML attribute on this node (e.g. `colspan`, `rowspan`), if
+    /// present. Table layout uses this for span attributes, which are HTML
+    /// attributes rather than CSS properties. The default returns `None`, for
+    /// stylers not backed by a DOM node (e.g. test mocks).
+    fn get_attribute(&self, _name: &str) -> Option<Box<str>> {
+        None
+    }
 
     /// Measure text with the node's font properties.
     ///

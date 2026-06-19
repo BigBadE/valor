@@ -193,8 +193,7 @@ fn class_toggle_reflows_sibling() {
     // an inline height since nothing competes for it.
     let css = ".base { height: 20px } .tall { height: 100px }";
     let body = r#"<div id="a" class="base"></div><div id="b" style="height:20px"></div>"#;
-    let html_plain =
-        format!("<html><head><style>{css}</style></head><body>{body}</body></html>");
+    let html_plain = format!("<html><head><style>{css}</style></head><body>{body}</body></html>");
     // Baked-in baselines: #a with and without class="tall".
     let body_tall = r#"<div id="a" class="base tall"></div><div id="b" style="height:20px"></div>"#;
     let html_tall =
@@ -217,7 +216,11 @@ fn class_toggle_reflows_sibling() {
     eprintln!("TEST1 initial: a={a0:?} b={b0:?}");
     assert_eq!(a0.height, b0.y, "block flow: #b.y == #a.height (initial)");
     let baseline_off = pull_all(&coll_off, &all_nodes(&page_off));
-    assert_boxes_eq("TEST1 initial == baked-off", &pull_all(&coll, &nodes), &baseline_off);
+    assert_boxes_eq(
+        "TEST1 initial == baked-off",
+        &pull_all(&coll, &nodes),
+        &baseline_off,
+    );
 
     // Toggle `tall` ON (keep `base`).
     page.tree.set_class(a, "base tall");
@@ -239,7 +242,11 @@ fn class_toggle_reflows_sibling() {
         ".tall raises height from 20 to 100 (delta 80)"
     );
     let baseline_on = pull_all(&coll_on, &all_nodes(&page_on));
-    assert_boxes_eq("TEST1 toggled-on == baked-on", &pull_all(&coll, &nodes), &baseline_on);
+    assert_boxes_eq(
+        "TEST1 toggled-on == baked-on",
+        &pull_all(&coll, &nodes),
+        &baseline_on,
+    );
 
     // Toggle `tall` OFF again (keep `base`).
     page.tree.set_class(a, "base");
@@ -250,7 +257,11 @@ fn class_toggle_reflows_sibling() {
     eprintln!("TEST1 after off: a={a2:?} b={b2:?}");
     assert_eq!(a2.height, a0.height, "#a height reverts to 20");
     assert_eq!(b2.y, b0.y, "#b.y reverts to original");
-    assert_boxes_eq("TEST1 toggled-off == baked-off", &pull_all(&coll, &nodes), &baseline_off);
+    assert_boxes_eq(
+        "TEST1 toggled-off == baked-off",
+        &pull_all(&coll, &nodes),
+        &baseline_off,
+    );
 }
 
 // ===========================================================================
@@ -267,8 +278,7 @@ fn class_toggle_reflows_sibling() {
 fn class_removal_reverts_property() {
     let css = ".wide { width: 200px }";
     let body = r#"<div id="box"></div>"#;
-    let html_plain =
-        format!("<html><head><style>{css}</style></head><body>{body}</body></html>");
+    let html_plain = format!("<html><head><style>{css}</style></head><body>{body}</body></html>");
     let body_wide = r#"<div id="box" class="wide"></div>"#;
     let html_wide =
         format!("<html><head><style>{css}</style></head><body>{body_wide}</body></html>");
@@ -287,7 +297,11 @@ fn class_removal_reverts_property() {
     let auto0 = pull_one(&coll, boxid);
     eprintln!("TEST2 initial (auto): box={auto0:?}");
     let baseline_off = pull_all(&coll_off, &all_nodes(&page_off));
-    assert_boxes_eq("TEST2 initial == baked-off", &pull_all(&coll, &nodes), &baseline_off);
+    assert_boxes_eq(
+        "TEST2 initial == baked-off",
+        &pull_all(&coll, &nodes),
+        &baseline_off,
+    );
 
     // Toggle class="wide" ON -> width 200.
     page.tree.set_class(boxid, "wide");
@@ -301,7 +315,11 @@ fn class_removal_reverts_property() {
         ".wide sets width to 200px"
     );
     let baseline_on = pull_all(&coll_on, &all_nodes(&page_on));
-    assert_boxes_eq("TEST2 toggled-on == baked-on", &pull_all(&coll, &nodes), &baseline_on);
+    assert_boxes_eq(
+        "TEST2 toggled-on == baked-on",
+        &pull_all(&coll, &nodes),
+        &baseline_on,
+    );
 
     // Toggle class OFF -> width reverts to original auto value (REMOVAL path).
     page.tree.set_class(boxid, "");
@@ -313,7 +331,11 @@ fn class_removal_reverts_property() {
         reverted.width, auto0.width,
         "width reverts to the original auto value after class removal"
     );
-    assert_boxes_eq("TEST2 toggled-off == baked-off", &pull_all(&coll, &nodes), &baseline_off);
+    assert_boxes_eq(
+        "TEST2 toggled-off == baked-off",
+        &pull_all(&coll, &nodes),
+        &baseline_off,
+    );
 }
 
 // ===========================================================================
@@ -334,11 +356,9 @@ fn descendant_combinator() {
     // descendant rule (the engine's correct cascade).
     let css = ".child { height: 10px } .on .child { height: 50px }";
     let body = r#"<div id="p"><div id="c" class="child"></div></div>"#;
-    let html_plain =
-        format!("<html><head><style>{css}</style></head><body>{body}</body></html>");
+    let html_plain = format!("<html><head><style>{css}</style></head><body>{body}</body></html>");
     let body_on = r#"<div id="p" class="on"><div id="c" class="child"></div></div>"#;
-    let html_on =
-        format!("<html><head><style>{css}</style></head><body>{body_on}</body></html>");
+    let html_on = format!("<html><head><style>{css}</style></head><body>{body_on}</body></html>");
 
     let browser = Browser::default();
     let browser_base_off = Browser::default();
@@ -360,7 +380,11 @@ fn descendant_combinator() {
         "#c starts at inline height 10"
     );
     let baseline_off = pull_all(&coll_off, &all_nodes(&page_off));
-    assert_boxes_eq("TEST3 initial == baked-off", &pull_all(&coll, &nodes), &baseline_off);
+    assert_boxes_eq(
+        "TEST3 initial == baked-off",
+        &pull_all(&coll, &nodes),
+        &baseline_off,
+    );
 
     // Add class `on` to #p -> descendant selector now matches #c.
     page.tree.set_class(p, "on");
@@ -374,7 +398,11 @@ fn descendant_combinator() {
         ".on .child raises #c height to 50"
     );
     let baseline_on = pull_all(&coll_on, &all_nodes(&page_on));
-    assert_boxes_eq("TEST3 toggled-on == baked-on", &pull_all(&coll, &nodes), &baseline_on);
+    assert_boxes_eq(
+        "TEST3 toggled-on == baked-on",
+        &pull_all(&coll, &nodes),
+        &baseline_on,
+    );
 
     // Remove class `on` -> descendant rule stops matching, #c reverts to 10.
     page.tree.set_class(p, "");
@@ -383,5 +411,9 @@ fn descendant_combinator() {
     let c2 = pull_one(&coll, c);
     eprintln!("TEST3 after off: c={c2:?}");
     assert_eq!(c2.height, c0.height, "#c.height reverts to 10");
-    assert_boxes_eq("TEST3 toggled-off == baked-off", &pull_all(&coll, &nodes), &baseline_off);
+    assert_boxes_eq(
+        "TEST3 toggled-off == baked-off",
+        &pull_all(&coll, &nodes),
+        &baseline_off,
+    );
 }

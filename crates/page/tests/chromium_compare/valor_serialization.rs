@@ -461,6 +461,14 @@ fn format_display(display: &lightningcss::properties::display::Display) -> Strin
     match display {
         Display::Keyword(kw) => match kw {
             DisplayKeyword::None => "none".to_string(),
+            DisplayKeyword::TableRowGroup => "table-row-group".to_string(),
+            DisplayKeyword::TableHeaderGroup => "table-header-group".to_string(),
+            DisplayKeyword::TableFooterGroup => "table-footer-group".to_string(),
+            DisplayKeyword::TableRow => "table-row".to_string(),
+            DisplayKeyword::TableCell => "table-cell".to_string(),
+            DisplayKeyword::TableColumn => "table-column".to_string(),
+            DisplayKeyword::TableColumnGroup => "table-column-group".to_string(),
+            DisplayKeyword::TableCaption => "table-caption".to_string(),
             _ => "block".to_string(),
         },
         Display::Pair(pair) => match (&pair.outside, &pair.inside) {

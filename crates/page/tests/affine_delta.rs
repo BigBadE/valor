@@ -224,9 +224,7 @@ fn affine_delta_matches_fresh_load() {
 
         for &wk in &targets {
             // Apply the affine-delta resize, then full-pull page A.
-            let damage = {
-                coll_a.layout.lock().expect("lock").resize_delta(wk, vh)
-            };
+            let damage = { coll_a.layout.lock().expect("lock").resize_delta(wk, vh) };
             if !damage.is_empty() {
                 any_delta_fired = true;
             }

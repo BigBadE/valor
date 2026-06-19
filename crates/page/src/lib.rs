@@ -39,6 +39,9 @@ pub struct Page<'br> {
     pub tree: Arc<DomTree>,
     pub styler: Arc<Styler>,
     pub subscriptions: Arc<Subscriptions>,
+    /// Viewport size (CSS px) used to evaluate `@media` queries during the
+    /// cascade. Should match the layout viewport for consistent results.
+    viewport: (u32, u32),
     runtime: &'br Runtime,
 }
 
@@ -49,6 +52,7 @@ impl<'br> Page<'br> {
         db: Arc<Database>,
         styler: Arc<Styler>,
         subscriptions: Arc<Subscriptions>,
+        viewport: (u32, u32),
     ) -> Self {
         // The Styler writes resolved properties directly into the database
         // (and only broadcasts to layout subscribers when a value actually
@@ -58,6 +62,7 @@ impl<'br> Page<'br> {
             tree,
             styler,
             subscriptions,
+            viewport,
             runtime,
         }
     }
@@ -75,9 +80,20 @@ impl<'br> Page<'br> {
     pub fn load_url(&self, url: &str) -> anyhow::Result<()> {
         let base = net::parse_base_url(url)?;
         let html = self.runtime.block_on(net::fetch_text(&base))?;
+        self.load_document(html, base);
+        Ok(())
+    }
+
+    /// Load an already-fetched HTML document, resolving external resources
+    /// (`<link rel="stylesheet">`, `@import`) against `base`.
+    ///
+    /// This is the seam for callers that fetched the document themselves — e.g. a
+    /// benchmark that wants to measure network time separately from parse + style
+    /// + layout — while still getting full external-CSS resolution (which
+    /// [`load_html`](Self::load_html) skips because it has no base URL).
+    pub fn load_document(&self, html: String, base: Url) {
         let html_stream = stream::once(async move { html });
         self.run_load(html_stream, Some(base));
-        Ok(())
     }
 
     /// Core load pipeline: parse HTML, gather author CSS (inline `<style>` and,
@@ -93,6 +109,7 @@ impl<'br> Page<'br> {
         let css_interner = self.tree.interner.clone();
         let styler = self.styler.clone();
         let subs = self.subscriptions.clone();
+        let viewport = self.viewport;
 
         self.runtime.block_on(async move {
             let local = LocalSet::new();
@@ -108,6 +125,7 @@ impl<'br> Page<'br> {
                     let mut ua_parser = CssParser::new(
                         move |rule: ParsedRule| ua_styler.add_rule(rule),
                         ua_interner,
+                        viewport,
                     );
                     ua_parser.push_chunk(ua_stylesheet::UA_CSS).await;
                     ua_parser.finish().await;
@@ -116,8 +134,7 @@ impl<'br> Page<'br> {
 
                     // Collect author CSS sources (inline + external) in the
                     // order they are encountered, preserving cascade order.
-                    let css_sources: Arc<Mutex<Vec<CssSource>>> =
-                        Arc::new(Mutex::new(Vec::new()));
+                    let css_sources: Arc<Mutex<Vec<CssSource>>> = Arc::new(Mutex::new(Vec::new()));
 
                     let css_sources_cb = css_sources.clone();
                     let base_cb = base.clone();
@@ -202,7 +219,8 @@ impl<'br> Page<'br> {
                         // a second fetch+cascade pass.
                         let imports: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
                         for text in texts {
-                            feed_stylesheet(&self.styler, &css_interner, &imports, &text).await;
+                            feed_stylesheet(&self.styler, &css_interner, &imports, &text, viewport)
+                                .await;
                         }
 
                         // Resolve @import urls against the document base, fetch
@@ -222,8 +240,14 @@ impl<'br> Page<'br> {
                         let import_texts = resolve_css_sources(resolved).await;
                         let no_more_imports = Arc::new(Mutex::new(Vec::new()));
                         for text in import_texts {
-                            feed_stylesheet(&self.styler, &css_interner, &no_more_imports, &text)
-                                .await;
+                            feed_stylesheet(
+                                &self.styler,
+                                &css_interner,
+                                &no_more_imports,
+                                &text,
+                                viewport,
+                            )
+                            .await;
                         }
                     }
 
@@ -249,11 +273,15 @@ impl<'br> Page<'br> {
         let interner = self.tree.interner.clone();
         let styler = self.styler.clone();
         let styler_flush = self.styler.clone();
+        let viewport = self.viewport;
 
         // Tokio handles the async stream, rayon handles the parsing
         self.runtime.spawn(async move {
-            let mut parser =
-                CssParser::new(move |rule: ParsedRule| styler.add_rule(rule), interner);
+            let mut parser = CssParser::new(
+                move |rule: ParsedRule| styler.add_rule(rule),
+                interner,
+                viewport,
+            );
 
             let mut stream = Box::pin(css_stream);
             while let Some(chunk) = stream.next().await {
@@ -293,6 +321,7 @@ async fn feed_stylesheet(
     interner: &Arc<ThreadedRodeo>,
     imports: &Arc<Mutex<Vec<String>>>,
     text: &str,
+    viewport: (u32, u32),
 ) {
     let styler = styler.clone();
     let imports = imports.clone();
@@ -300,6 +329,7 @@ async fn feed_stylesheet(
         move |rule: ParsedRule| styler.add_rule(rule),
         move |url| imports.lock().unwrap().push(url),
         interner.clone(),
+        viewport,
     );
     parser.push_chunk(text).await;
     parser.finish().await;

@@ -158,7 +158,8 @@ pub fn classify(prop_id: &PropertyId<'static>) -> Option<PropertyGroup> {
         | PropertyId::ColumnGap
         | PropertyId::Overflow
         | PropertyId::OverflowX
-        | PropertyId::OverflowY => Some(PropertyGroup::Layout),
+        | PropertyId::OverflowY
+        | PropertyId::BorderSpacing => Some(PropertyGroup::Layout),
 
         // ── Position (non-inherited) ─────────────────────────────
         PropertyId::Position

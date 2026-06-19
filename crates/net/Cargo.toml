@@ -4,7 +4,16 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = [
+    "rustls-tls",
+    "gzip",
+    "brotli",
+    "deflate",
+    "zstd",
+    "cookies",
+    "charset",
+] }
+encoding_rs = "0.8"
 url = "2"
 anyhow = "1.0"
 tokio = { version = "1", features = ["fs"] }

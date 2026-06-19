@@ -96,12 +96,7 @@ fn is_chrome_running() -> bool {
 /// everyday Chrome doesn't open a remote-debugging port, so it is never matched.
 async fn kill_existing_chrome() {
     if let Ok(output) = Command::new("lsof")
-        .args([
-            "-nP",
-            &format!("-iTCP:{CHROME_PORT}"),
-            "-sTCP:LISTEN",
-            "-t",
-        ])
+        .args(["-nP", &format!("-iTCP:{CHROME_PORT}"), "-sTCP:LISTEN", "-t"])
         .output()
     {
         for pid in String::from_utf8_lossy(&output.stdout).split_whitespace() {

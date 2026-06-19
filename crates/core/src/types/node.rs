@@ -66,6 +66,20 @@ impl Subpixel {
     pub fn abs(self) -> Self {
         Self(self.0.abs())
     }
+
+    /// The raw fixed-point representation (pixels × 64). Used by track
+    /// distribution math that must preserve sums exactly.
+    #[must_use]
+    pub const fn to_raw(self) -> i64 {
+        self.0
+    }
+
+    /// Construct from a raw fixed-point value (pixels × 64). Inverse of
+    /// [`Self::to_raw`].
+    #[must_use]
+    pub const fn from_raw(value: i64) -> Self {
+        Self(value)
+    }
 }
 
 impl Add for Subpixel {

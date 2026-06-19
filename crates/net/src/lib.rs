@@ -1,14 +1,60 @@
 //! Resource fetching for page and stylesheet loading.
 //!
 //! Supports `http`/`https` (via `reqwest`), `file` (local filesystem), and
-//! `data:` URLs. Resources are fetched whole and decoded as UTF-8 (lossily),
-//! which keeps the streaming HTML/CSS parsers fed without worrying about
-//! multibyte chunk boundaries. This is the Tier 1 networking foundation:
-//! enough to point the engine at a real URL and pull in its external
-//! stylesheets.
+//! `data:` URLs. Resources are fetched whole and decoded to text using a
+//! best-effort charset detection (HTTP `Content-Type` charset → in-band
+//! `<meta charset>` / `@charset` sniff → UTF-8), which keeps the streaming
+//! HTML/CSS parsers fed without worrying about multibyte chunk boundaries.
+//!
+//! HTTP requests go through a single shared [`reqwest::Client`] that mimics a
+//! real browser closely enough to get past the most common first-byte blockers
+//! on live sites: it advertises a desktop Chrome `User-Agent`, negotiates
+//! `gzip`/`brotli`/`deflate`/`zstd` response compression (reqwest decompresses
+//! transparently), keeps a cookie jar, and follows redirects. This is the
+//! Tier 1 networking foundation: enough to point the engine at a real URL and
+//! pull in its external stylesheets.
 
-use anyhow::{Context as _, anyhow};
+mod charset;
+
+use anyhow::{Context as _, Result, anyhow};
+use reqwest::Client;
+use reqwest::header::{ACCEPT, CONTENT_TYPE};
+use std::sync::OnceLock;
+use std::time::Duration;
+use tokio::fs::read as read_file;
 use url::Url;
+
+/// Desktop Chrome `User-Agent`.
+///
+/// Many sites serve a degraded page (or a bot wall) to unknown agents;
+/// presenting a mainstream browser string gets the real HTML. Kept reasonably
+/// current — the exact build rarely matters.
+const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) \
+AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+
+/// `Accept` header value sent for document/resource requests, matching what a
+/// browser advertises for a top-level navigation.
+const ACCEPT_VALUE: &str =
+    "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8";
+
+/// Shared HTTP client, built once on first use.
+///
+/// Carries a real-browser `User-Agent`, transparent response decompression, a
+/// cookie jar (some sites redirect-loop without one), redirect following, and a
+/// request timeout so a hung server can't stall a benchmark run forever.
+fn client() -> &'static Client {
+    static CLIENT: OnceLock<Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        Client::builder()
+            .user_agent(USER_AGENT)
+            .cookie_store(true)
+            .timeout(Duration::from_secs(30))
+            .build()
+            // A builder failure means a broken TLS backend; fall back to the
+            // default client, which is the most sensible thing still possible.
+            .unwrap_or_else(|_| Client::new())
+    })
+}
 
 /// Parse a string into an absolute [`Url`].
 ///
@@ -18,7 +64,7 @@ use url::Url;
 /// # Errors
 /// Returns an error if the input is neither a valid absolute URL nor an
 /// absolute filesystem path.
-pub fn parse_base_url(input: &str) -> anyhow::Result<Url> {
+pub fn parse_base_url(input: &str) -> Result<Url> {
     if let Ok(url) = Url::parse(input) {
         return Ok(url);
     }
@@ -30,7 +76,7 @@ pub fn parse_base_url(input: &str) -> anyhow::Result<Url> {
 ///
 /// # Errors
 /// Returns an error if `href` cannot be resolved against `base`.
-pub fn resolve(base: &Url, href: &str) -> anyhow::Result<Url> {
+pub fn resolve(base: &Url, href: &str) -> Result<Url> {
     base.join(href)
         .with_context(|| format!("failed to resolve {href} against {base}"))
 }
@@ -41,40 +87,55 @@ pub fn resolve(base: &Url, href: &str) -> anyhow::Result<Url> {
 ///
 /// # Errors
 /// Returns an error if the URL is invalid or the fetch fails.
-pub async fn fetch_str(url: &str) -> anyhow::Result<String> {
+pub async fn fetch_str(url: &str) -> Result<String> {
     let parsed = parse_base_url(url)?;
     fetch_text(&parsed).await
 }
 
-/// Fetch a resource and decode it as UTF-8 (lossily).
+/// Fetch a resource and decode it to text.
+///
+/// Decoding uses, in priority order: the charset from the HTTP `Content-Type`
+/// header, an in-band declaration (`<meta charset>` for HTML, `@charset` for
+/// CSS), then UTF-8. Bytes that don't map cleanly in the chosen encoding are
+/// replaced rather than erroring, so a slightly malformed document still loads.
 ///
 /// # Errors
 /// Returns an error for unsupported schemes, network failures, non-success HTTP
 /// status codes, or unreadable files.
-pub async fn fetch_text(url: &Url) -> anyhow::Result<String> {
+pub async fn fetch_text(url: &Url) -> Result<String> {
     match url.scheme() {
         "http" | "https" => {
-            let response = reqwest::get(url.clone())
+            let response = client()
+                .get(url.clone())
+                .header(ACCEPT, ACCEPT_VALUE)
+                .send()
                 .await
                 .with_context(|| format!("failed to fetch {url}"))?;
             let status = response.status();
             if !status.is_success() {
                 return Err(anyhow!("fetch of {url} returned status {status}"));
             }
+            // The charset declared in the response headers (if any) wins over an
+            // in-band declaration, per the HTML encoding sniffing algorithm.
+            let header_charset = response
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(charset::from_content_type);
             let bytes = response
                 .bytes()
                 .await
                 .with_context(|| format!("failed to read body of {url}"))?;
-            Ok(String::from_utf8_lossy(&bytes).into_owned())
+            Ok(charset::decode(&bytes, header_charset))
         }
         "file" => {
             let path = url
                 .to_file_path()
                 .map_err(|()| anyhow!("invalid file path in url: {url}"))?;
-            let bytes = tokio::fs::read(&path)
+            let bytes = read_file(&path)
                 .await
                 .with_context(|| format!("failed to read {}", path.display()))?;
-            Ok(String::from_utf8_lossy(&bytes).into_owned())
+            Ok(charset::decode(&bytes, None))
         }
         "data" => decode_data_url(url),
         scheme => Err(anyhow!("unsupported url scheme: {scheme}")),
@@ -85,7 +146,11 @@ pub async fn fetch_text(url: &Url) -> anyhow::Result<String> {
 ///
 /// Handles `data:[<mediatype>][;base64],<data>`. Non-base64 payloads are
 /// percent-decoded; base64 payloads are decoded from standard base64.
-fn decode_data_url(url: &Url) -> anyhow::Result<String> {
+///
+/// # Errors
+/// Returns an error if the URL has no comma separator or carries malformed
+/// base64.
+fn decode_data_url(url: &Url) -> Result<String> {
     let full = url.as_str();
     let comma = full
         .find(',')
@@ -93,13 +158,20 @@ fn decode_data_url(url: &Url) -> anyhow::Result<String> {
     let meta = &full["data:".len()..comma];
     let payload = &full[comma + 1..];
 
-    if meta.rsplit(';').any(|part| part.eq_ignore_ascii_case("base64")) {
-        let decoded = base64_decode(payload)
-            .ok_or_else(|| anyhow!("malformed base64 in data url"))?;
-        Ok(String::from_utf8_lossy(&decoded).into_owned())
+    // The mediatype may carry an explicit charset (e.g.
+    // `data:text/html;charset=iso-8859-1,...`); honor it when decoding.
+    let declared = charset::from_content_type(meta);
+
+    if meta
+        .rsplit(';')
+        .any(|part| part.eq_ignore_ascii_case("base64"))
+    {
+        let decoded =
+            base64_decode(payload).ok_or_else(|| anyhow!("malformed base64 in data url"))?;
+        Ok(charset::decode(&decoded, declared))
     } else {
         let decoded = percent_decode(payload);
-        Ok(String::from_utf8_lossy(&decoded).into_owned())
+        Ok(charset::decode(&decoded, declared))
     }
 }
 
@@ -109,14 +181,13 @@ fn percent_decode(input: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut idx = 0;
     while idx < bytes.len() {
-        if bytes[idx] == b'%' && idx + 2 < bytes.len() {
-            if let (Some(high), Some(low)) =
-                (hex_val(bytes[idx + 1]), hex_val(bytes[idx + 2]))
-            {
-                out.push((high << 4) | low);
-                idx += 3;
-                continue;
-            }
+        if bytes[idx] == b'%'
+            && idx + 2 < bytes.len()
+            && let (Some(high), Some(low)) = (hex_val(bytes[idx + 1]), hex_val(bytes[idx + 2]))
+        {
+            out.push((high << 4) | low);
+            idx += 3;
+            continue;
         }
         out.push(bytes[idx]);
         idx += 1;

@@ -350,6 +350,10 @@ impl StylerAccess for NodeStylerContext {
         self.styler.tree().text_content(self.node).is_some()
     }
 
+    fn get_attribute(&self, name: &str) -> Option<Box<str>> {
+        self.styler.tree().node_attribute(self.node, name)
+    }
+
     fn text_content(&self) -> Option<String> {
         let text = self.styler.tree().text_content(self.node)?;
         if text.trim().is_empty() {

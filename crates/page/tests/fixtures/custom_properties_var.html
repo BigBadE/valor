@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <style>
+        :root { --h: 100px; --w: 200px; }
+        /* basic substitution + a second property from a variable */
+        #a { height: var(--h); width: var(--w); }
+        /* undefined variable falls back to the provided default */
+        #b { height: var(--missing, 60px); }
+        /* a locally-defined custom property overrides the inherited one */
+        #c { --h: 30px; height: var(--h); }
+        /* inherits --h from :root */
+        #d { height: var(--h); }
+    </style>
+</head>
+<body style="margin: 0;">
+    <div id="a"></div>
+    <div id="b"></div>
+    <div id="c"></div>
+    <div id="d"></div>
+</body>
+</html>

@@ -499,10 +499,7 @@ fn bench_vs_chrome() {
         let (push_local_ms, dmg_local) = v
             .push_local
             .map_or((f64::NAN, f64::NAN), |(d, n)| (d.as_secs_f64() * 1000.0, n));
-        let (delta_ms, dmg_delta) = (
-            v.resize_delta.0.as_secs_f64() * 1000.0,
-            v.resize_delta.1,
-        );
+        let (delta_ms, dmg_delta) = (v.resize_delta.0.as_secs_f64() * 1000.0, v.resize_delta.1);
         println!(
             "{:<14} {:>7} | {:>8.1}ms {:>9.2}ms {:>8.2}ms {:>9.1} | {:>9.2}ms {:>8.0} {:>10.3}ms {:>9.0} | {:>8.2}ms {:>9.0} | {:>8.1}ms {:>10.2}ms",
             label,
@@ -528,22 +525,12 @@ fn bench_vs_chrome() {
 
     println!("\nNotes:");
     println!("  * V load     = Valor parse + style + layout (full, from scratch; parallel");
-    println!(
-        "                 finalize). Untaxed: push tracking lazily builds its reverse index"
-    );
+    println!("                 finalize). Untaxed: push tracking lazily builds its reverse index");
     println!("                 on first push, so the cold load pays nothing for it.");
-    println!(
-        "  * V relay∥   = same global relayout, re-pulled in parallel (rayon). A GLOBAL"
-    );
-    println!(
-        "                 change has a serial dependency spine (every node reads shared"
-    );
-    println!(
-        "                 ancestors), so naive per-node parallelism adds redundant recompute"
-    );
-    println!(
-        "                 + per-node-lock contention and loses to serial. Kept for genuinely"
-    );
+    println!("  * V relay∥   = same global relayout, re-pulled in parallel (rayon). A GLOBAL");
+    println!("                 change has a serial dependency spine (every node reads shared");
+    println!("                 ancestors), so naive per-node parallelism adds redundant recompute");
+    println!("                 + per-node-lock contention and loses to serial. Kept for genuinely");
     println!("                 independent node sets; per-formatting-context scheduling is the");
     println!("                 real lever for parallel layout.");
     println!(

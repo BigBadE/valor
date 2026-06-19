@@ -1,5 +1,6 @@
 //! CSS parsing.
 
+mod media;
 mod parser;
 mod selectors;
 mod style;
