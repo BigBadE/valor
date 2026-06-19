@@ -85,13 +85,13 @@ impl NodeStylerContext {
 impl StylerAccess for NodeStylerContext {
     fn get_property(&self, prop_id: &PropertyId<'static>) -> Option<Subpixel> {
         rewrite_core::record_css_read(self.node, prop_id);
-        let prop = self.db.get_property(self.node, prop_id.clone())?;
+        let prop = self.db.get_property(self.node, prop_id)?;
         property_to_subpixel(&prop, self)
     }
 
     fn get_css_property(&self, prop_id: &PropertyId<'static>) -> Option<Property<'static>> {
         rewrite_core::record_css_read(self.node, prop_id);
-        self.db.get_property(self.node, prop_id.clone())
+        self.db.get_property(self.node, prop_id)
     }
 
     fn node_id(&self) -> NodeId {
@@ -143,7 +143,7 @@ impl StylerAccess for NodeStylerContext {
                 let tree = self.styler.tree();
                 let mut current = self.node;
                 while let Some(parent_id) = tree.parent(current) {
-                    let display = self.db.get_property(parent_id, PropertyId::Display);
+                    let display = self.db.get_property(parent_id, &PropertyId::Display);
                     let is_inline = matches!(
                         display,
                         Some(Property::Display(Display::Pair(pair)))
@@ -180,7 +180,7 @@ impl StylerAccess for NodeStylerContext {
         let get_order = |node: NodeId| -> i32 {
             match self
                 .db
-                .get_property(node, PropertyId::Order(VendorPrefix::None))
+                .get_property(node, &PropertyId::Order(VendorPrefix::None))
             {
                 Some(Property::Order(val, _)) => val,
                 _ => 0,
@@ -275,7 +275,7 @@ impl StylerAccess for NodeStylerContext {
                 let get_order = |node: NodeId| -> i32 {
                     match self
                         .db
-                        .get_property(node, PropertyId::Order(VendorPrefix::None))
+                        .get_property(node, &PropertyId::Order(VendorPrefix::None))
                     {
                         Some(Property::Order(val, _)) => val,
                         _ => 0,
@@ -372,10 +372,10 @@ impl StylerAccess for NodeStylerContext {
         rewrite_core::record_css_read(self.node, &PropertyId::FontWeight);
         rewrite_core::record_css_read(self.node, &PropertyId::FontStyle);
         rewrite_core::record_css_read(self.node, &PropertyId::FontSize);
-        let font_family = self.db.get_property(self.node, PropertyId::FontFamily);
-        let font_weight = self.db.get_property(self.node, PropertyId::FontWeight);
-        let font_style = self.db.get_property(self.node, PropertyId::FontStyle);
-        let font_size_prop = self.db.get_property(self.node, PropertyId::FontSize);
+        let font_family = self.db.get_property(self.node, &PropertyId::FontFamily);
+        let font_weight = self.db.get_property(self.node, &PropertyId::FontWeight);
+        let font_style = self.db.get_property(self.node, &PropertyId::FontStyle);
+        let font_size_prop = self.db.get_property(self.node, &PropertyId::FontSize);
 
         let font_size = font_size_prop
             .as_ref()

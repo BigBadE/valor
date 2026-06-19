@@ -31,7 +31,7 @@ impl<'db> ScopedDb<'db> {
     ///
     /// Inherited properties (Text group) automatically walk DOM ancestors.
     /// Non-inherited properties return only values explicitly set on this node.
-    pub fn get_property(&self, prop_id: PropertyId<'static>) -> Option<Property<'static>> {
+    pub fn get_property(&self, prop_id: &PropertyId<'static>) -> Option<Property<'static>> {
         self.database.get_property(self.node, prop_id)
     }
 }

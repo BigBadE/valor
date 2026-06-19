@@ -94,6 +94,20 @@ impl ParsedRule {
         }
     }
 
+    /// Whether any selector in this rule has a combinator (descendant, child,
+    /// or sibling) — i.e. its match depends on nodes other than the subject.
+    /// Rules without one are fully decided by the subject node alone, so a node
+    /// never needs re-matching against them once it has been styled.
+    pub fn has_combinator(&self) -> bool {
+        match self {
+            Self::Stylesheet { selectors, .. } => selectors.0.iter().any(|sel| {
+                sel.iter_raw_match_order()
+                    .any(|c| matches!(c, lightningcss::selector::Component::Combinator(_)))
+            }),
+            Self::Inline { .. } => false,
+        }
+    }
+
     /// Get the properties for this rule.
     pub fn properties(&self) -> &Properties {
         match self {

@@ -56,6 +56,11 @@ pub struct Styler {
     /// Set once all stylesheets are parsed and the cascade is final. From then
     /// on every value is confident, so layout for all remaining nodes is forced.
     parse_done: std::sync::atomic::AtomicBool,
+    /// Whether any rule seen so far has a combinator selector. A node only needs
+    /// re-matching after it gains its parent (`restyle_node`) if some rule's
+    /// match depends on ancestors/siblings; when every rule is subject-only, the
+    /// `style_node` pass already decided everything and `restyle_node` is a no-op.
+    has_combinator_rules: std::sync::atomic::AtomicBool,
     tree: Arc<DomTree>,
     db: Arc<Database>,
     subscriptions: Arc<Subscriptions>,
@@ -74,6 +79,7 @@ impl Styler {
             confident_display: dashmap::DashSet::with_hasher(FxBuildHasher),
             inline_rules: dashmap::DashSet::with_hasher(FxBuildHasher),
             parse_done: std::sync::atomic::AtomicBool::new(false),
+            has_combinator_rules: std::sync::atomic::AtomicBool::new(false),
             tree,
             db,
             subscriptions,
@@ -113,10 +119,13 @@ impl Styler {
     }
 
     /// Record a node in the node index (for rule→node candidate lookup).
-    fn index_node(&self, node: NodeId) {
+    /// Record a node in the node index under each of its bucket keys (reused
+    /// from the `style_node` hot path so they're built once for indexing +
+    /// candidate lookup rather than recomputed with fresh string allocs).
+    fn index_node_with_keys(&self, node: NodeId, keys: &[BucketKey]) {
         self.all_nodes.push(node);
-        for key in self.node_bucket_keys(node) {
-            self.node_index.entry(key).or_default().push(node);
+        for key in keys {
+            self.node_index.entry(key.clone()).or_default().push(node);
         }
     }
 
@@ -137,9 +146,15 @@ impl Styler {
     /// Candidate rule indices for a node: rules keyed by the node's tag/class/id
     /// plus the universal bucket, in ascending (source) order, deduplicated.
     fn candidate_rules(&self, node: NodeId) -> Vec<usize> {
+        let keys = self.node_bucket_keys(node);
+        self.candidate_rules_from_keys(&keys)
+    }
+
+    /// As [`Self::candidate_rules`], but reusing already-computed bucket keys.
+    fn candidate_rules_from_keys(&self, keys: &[BucketKey]) -> Vec<usize> {
         let mut out: Vec<usize> = Vec::new();
-        for key in self.node_bucket_keys(node) {
-            if let Some(bucket) = self.rule_index.get(&key) {
+        for key in keys {
+            if let Some(bucket) = self.rule_index.get(key) {
                 out.extend(bucket.iter().copied());
             }
         }
@@ -195,6 +210,13 @@ impl Styler {
         };
         self.rules.push(rule);
 
+        // Track whether any combinator rule exists, so `restyle_node` can skip
+        // the post-parent re-match when no rule depends on ancestors/siblings.
+        if self.rules[rule_idx].has_combinator() {
+            self.has_combinator_rules
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+
         let Some(keys) = keys else {
             // Inline rules target a specific node and are applied directly in
             // `style_node`; they are never added through this path.
@@ -237,10 +259,13 @@ impl Styler {
         while self.matched_rules.count() <= node_id.0 as usize {
             self.matched_rules.push(boxcar::Vec::new());
         }
-        self.index_node(node_id);
+        // Build the node's bucket keys once and reuse them for both indexing and
+        // candidate lookup (each previously rebuilt them + their string allocs).
+        let keys = self.node_bucket_keys(node_id);
+        self.index_node_with_keys(node_id, &keys);
 
         // Apply candidate stylesheet rules in source order.
-        for idx in self.candidate_rules(node_id) {
+        for idx in self.candidate_rules_from_keys(&keys) {
             if self.rules[idx].matches(node_id, &self.tree) {
                 self.apply_rule(node_id, idx);
             }
@@ -259,6 +284,16 @@ impl Styler {
     /// Called during AppendChild — ancestor-dependent selectors (e.g. `div > p`)
     /// can now match because the node has a parent.
     pub fn restyle_node(&self, node_id: NodeId) {
+        // Subject-only stylesheets (no descendant/child/sibling combinators)
+        // are fully resolved by `style_node`; gaining a parent can't newly match
+        // anything, so skip the whole second pass (and its candidate rebuild).
+        if !self
+            .has_combinator_rules
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+
         let node_rules = &self.matched_rules[node_id.0 as usize];
 
         for idx in self.candidate_rules(node_id) {

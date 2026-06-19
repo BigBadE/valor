@@ -100,27 +100,23 @@ impl Database {
     ///
     /// Applies computed-value dependencies: `border-*-width` returns
     /// `None` when the corresponding `border-*-style` is absent or `none`.
-    #[allow(
-        clippy::needless_pass_by_value,
-        reason = "matches lightningcss property_id() API"
-    )]
     pub fn get_property(
         &self,
         node: NodeId,
-        prop_id: PropertyId<'static>,
+        prop_id: &PropertyId<'static>,
     ) -> Option<Property<'static>> {
         // CSS spec: border-width computes to 0 when border-style is none.
         // The border-width value therefore depends on the border-style; record
         // that read so a border-style change invalidates the width read (the
         // gating happens here, bypassing the styler's `get_property`).
-        if is_border_width_prop(&prop_id) {
-            crate::record_css_read(node, &border_style_for_width(&prop_id));
-            if !self.has_border_style(node, &prop_id) {
+        if is_border_width_prop(prop_id) {
+            crate::record_css_read(node, &border_style_for_width(prop_id));
+            if !self.has_border_style(node, prop_id) {
                 return None;
             }
         }
 
-        let group = classify(&prop_id)?;
+        let group = classify(prop_id)?;
         let tree = self.tree_for_group(group);
 
         if group.is_inherited() {
@@ -129,10 +125,10 @@ impl Database {
                 current: dom_tree.parent(node),
                 tree: dom_tree,
             };
-            tree.get_inherited_via_dom(node, &prop_id, ancestors)
-                .or_else(|| css_initial_value(&prop_id))
+            tree.get_inherited_via_dom(node, prop_id, ancestors)
+                .or_else(|| css_initial_value(prop_id))
         } else {
-            tree.get_local(node, &prop_id)
+            tree.get_local(node, prop_id)
         }
     }
 

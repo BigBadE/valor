@@ -361,7 +361,7 @@ fn resolve_px(node_id: NodeId, prop_id: &PropertyId<'static>, ctx: &SerCtx<'_>) 
 
 /// Query a CSS property and format it as a string.
 fn query_css_string(node_id: NodeId, prop_id: &PropertyId<'static>, ctx: &SerCtx<'_>) -> String {
-    let Some(prop) = ctx.db.get_property(node_id, prop_id.clone()) else {
+    let Some(prop) = ctx.db.get_property(node_id, prop_id) else {
         return String::new();
     };
     format_property(&prop)
@@ -369,7 +369,7 @@ fn query_css_string(node_id: NodeId, prop_id: &PropertyId<'static>, ctx: &SerCtx
 
 /// Query a CSS property as a numeric value (for flexGrow/flexShrink).
 fn query_css_number(node_id: NodeId, prop_id: &PropertyId<'static>, ctx: &SerCtx<'_>) -> f64 {
-    let Some(prop) = ctx.db.get_property(node_id, prop_id.clone()) else {
+    let Some(prop) = ctx.db.get_property(node_id, prop_id) else {
         // Default: flexGrow=0, flexShrink=1
         return match prop_id {
             PropertyId::FlexShrink(_) => 1.0,
