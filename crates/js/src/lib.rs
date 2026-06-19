@@ -1,1 +1,118 @@
+//! JavaScript engine (V8) for the Valor browser engine.
+//!
+//! Tier 2 foundation: embed V8, run scripts, and (incrementally) expose DOM
+//! bindings wired to the engine's mutation seam so script-driven DOM/style
+//! changes flow into incremental restyle + relayout.
 
+use anyhow::{Result, anyhow};
+use rewrite_css::Styler;
+use rewrite_html::DomTree;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::Once;
+use v8::{Context, ContextScope, CreateParams, Global, Isolate, Local, OwnedIsolate, Script};
+
+mod dom;
+
+pub use dom::DomBindings;
+
+/// Initialize the V8 platform exactly once per process.
+fn init_platform() {
+    static START: Once = Once::new();
+    START.call_once(|| {
+        let platform = v8::new_default_platform(0, false).make_shared();
+        v8::V8::initialize_platform(platform);
+        v8::V8::initialize();
+    });
+}
+
+/// A V8-backed JavaScript engine bound to a single isolate + context.
+pub struct JsEngine {
+    /// Owned isolate, pinned so `Global<Context>`'s raw pointer stays valid.
+    isolate: Pin<Box<OwnedIsolate>>,
+    /// The persistent global context scripts run in.
+    context: Global<Context>,
+    /// DOM bindings backing store. Held so the raw pointer handed to V8's native
+    /// callbacks stays valid for the engine's lifetime (the heap allocation does
+    /// not move when the `Box` is stored here).
+    bindings: Option<Box<DomBindings>>,
+}
+
+impl JsEngine {
+    /// Create a new engine: V8 platform + isolate + a fresh global context.
+    ///
+    /// # Errors
+    /// Returns an error if context creation fails.
+    pub fn new() -> Result<Self> {
+        init_platform();
+
+        let mut isolate = Box::pin(Isolate::new(CreateParams::default()));
+        let context = {
+            // SAFETY: the isolate is pinned in a Box and never moved; taking a
+            // mutable reference through the pin is sound for scope creation.
+            let isolate_mut = unsafe { isolate.as_mut().get_unchecked_mut() };
+            v8::scope!(let scope, isolate_mut);
+            let ctx: Local<Context> = Context::new(scope, Default::default());
+            Global::new(scope, ctx)
+        };
+
+        Ok(Self {
+            isolate,
+            context,
+            bindings: None,
+        })
+    }
+
+    /// Attach a page's DOM to this engine: install the native `__valor_*`
+    /// functions and the `document`/`Element` JS prelude. After this, scripts can
+    /// query and mutate the DOM, and mutations flow into incremental relayout.
+    ///
+    /// # Errors
+    /// Returns an error if the DOM prelude fails to execute.
+    pub fn attach_dom(&mut self, tree: Arc<DomTree>, styler: Arc<Styler>) -> Result<()> {
+        let bindings = Box::new(DomBindings::new(tree, styler));
+        let bindings_ptr: *const DomBindings = &*bindings;
+        // Keep the box alive for the engine's lifetime before exposing its
+        // pointer to V8 callbacks.
+        self.bindings = Some(bindings);
+
+        // SAFETY: the isolate is pinned and re-entered only for the install.
+        let isolate_mut = unsafe { self.isolate.as_mut().get_unchecked_mut() };
+        unsafe { isolate_mut.enter() };
+        dom::install(isolate_mut, &self.context, bindings_ptr);
+        // SAFETY: balances the matching `enter` above.
+        unsafe { isolate_mut.exit() };
+
+        self.eval(dom::DOM_PRELUDE).map(drop)
+    }
+
+    /// Compile and run `source`, returning the result coerced to a string.
+    ///
+    /// # Errors
+    /// Returns an error if compilation or execution fails.
+    pub fn eval(&mut self, source: &str) -> Result<String> {
+        // SAFETY: the isolate is pinned and re-entered for the duration of the
+        // scopes below, then exited before returning.
+        let isolate_mut = unsafe { self.isolate.as_mut().get_unchecked_mut() };
+        unsafe { isolate_mut.enter() };
+        let result = Self::eval_impl(isolate_mut, &self.context, source);
+        // SAFETY: balances the matching `enter` above.
+        unsafe { isolate_mut.exit() };
+        result
+    }
+
+    fn eval_impl(
+        isolate_mut: &mut Isolate,
+        context: &Global<Context>,
+        source: &str,
+    ) -> Result<String> {
+        v8::scope!(let scope, isolate_mut);
+        let local_context: Local<Context> = Local::new(scope, context);
+        let scope = &mut ContextScope::new(scope, local_context);
+
+        let code = v8::String::new(scope, source).ok_or_else(|| anyhow!("alloc v8 string"))?;
+        let script = Script::compile(scope, code, None).ok_or_else(|| anyhow!("compile failed"))?;
+        let value = script.run(scope).ok_or_else(|| anyhow!("execution failed"))?;
+        Ok(value.to_rust_string_lossy(scope))
+    }
+}

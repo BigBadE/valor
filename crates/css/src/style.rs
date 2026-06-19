@@ -53,6 +53,12 @@ pub struct Styler {
     /// path, so incremental restyle must retain them explicitly rather than drop
     /// them when re-deriving a node's matched set.
     inline_rules: dashmap::DashSet<usize, FxBuildHasher>,
+    /// The *current* inline-style rule index for each node. A node can accrue
+    /// several inline rules over its lifetime (each `element.style` mutation from
+    /// script pushes a fresh one with the full serialized declaration); only the
+    /// latest is live. Restyle keeps this one and drops superseded inline rules,
+    /// so setting and clearing inline properties both diff correctly.
+    current_inline_rule: DashMap<NodeId, usize, FxBuildHasher>,
     /// Set once all stylesheets are parsed and the cascade is final. From then
     /// on every value is confident, so layout for all remaining nodes is forced.
     parse_done: std::sync::atomic::AtomicBool,
@@ -78,6 +84,7 @@ impl Styler {
             all_nodes: boxcar::Vec::new(),
             confident_display: dashmap::DashSet::with_hasher(FxBuildHasher),
             inline_rules: dashmap::DashSet::with_hasher(FxBuildHasher),
+            current_inline_rule: DashMap::with_hasher(FxBuildHasher),
             parse_done: std::sync::atomic::AtomicBool::new(false),
             has_combinator_rules: std::sync::atomic::AtomicBool::new(false),
             tree,
@@ -276,6 +283,7 @@ impl Styler {
             let rule_idx = self.rules.count();
             self.rules.push(rule);
             self.inline_rules.insert(rule_idx);
+            self.current_inline_rule.insert(node_id, rule_idx);
             self.apply_rule(node_id, rule_idx);
         }
     }
@@ -504,6 +512,40 @@ impl Styler {
         }
     }
 
+    /// Replace a node's inline `style` declaration with `css_text` and re-cascade.
+    ///
+    /// This is the `element.style.* = …` seam for scripting: it parses the full
+    /// serialized declaration, registers it as the node's current inline rule
+    /// (at inline specificity), and runs the standard single-node restyle diff so
+    /// newly-set properties notify and cleared ones are removed. Passing an empty
+    /// string clears all inline styles.
+    pub fn set_inline_style(&self, node: NodeId, css_text: &str) {
+        let options = ParserOptions {
+            error_recovery: true,
+            ..Default::default()
+        };
+        let Ok(decls) = DeclarationBlock::parse_string(css_text, options) else {
+            return;
+        };
+        let rule = ParsedRule::Inline {
+            node_id: node,
+            properties: decls.into(),
+        };
+        let rule_idx = self.rules.count();
+        self.rules.push(rule);
+        self.inline_rules.insert(rule_idx);
+        self.current_inline_rule.insert(node, rule_idx);
+
+        // Ensure the node has a matched-rules slot, then attach the new inline
+        // rule so the restyle diff considers it.
+        while self.matched_rules.count() <= node.0 as usize {
+            self.matched_rules.push(boxcar::Vec::new());
+        }
+        self.matched_rules[node.0 as usize].push(rule_idx);
+
+        self.restyle_one(node);
+    }
+
     /// Re-style a single node: re-match, re-cascade, diff against the DB.
     fn restyle_one(&self, node: NodeId) {
         if !matches!(
@@ -522,9 +564,16 @@ impl Styler {
             .into_iter()
             .filter(|&idx| self.rules[idx].matches(node, &self.tree))
             .collect();
+        let current_inline = self.current_inline_rule.get(&node).map(|cur| *cur);
         for (_, &idx) in self.matched_rules[node.0 as usize].iter() {
-            let keep =
-                self.inline_rules.contains(&idx) || self.rules[idx].matches(node, &self.tree);
+            // Keep an inline rule only if it is this node's *current* one
+            // (superseded inline rules from earlier `element.style` writes are
+            // dropped); keep a stylesheet rule if it still matches.
+            let keep = if self.inline_rules.contains(&idx) {
+                current_inline == Some(idx)
+            } else {
+                self.rules[idx].matches(node, &self.tree)
+            };
             if keep && !matched.contains(&idx) {
                 matched.push(idx);
             }

@@ -12,12 +12,12 @@ members = [
     "crates/layout",
     "crates/layout/crates/util",
     "crates/text",
+    "crates/js",
 ]
 
 exclude = [
     "deps/*",
     "old/*",
-    "crates/js",
 ]
 
 [workspace.package]
