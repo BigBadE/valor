@@ -9,8 +9,11 @@ rewrite_html = { path = "../html" }
 rewrite_css = { path = "../css" }
 rewrite_renderer = { path = "../renderer" }
 lasso = { version = "0.7", features = ["multi-threaded"] }
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "fs"] }
 futures = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+url = "2"
+anyhow = "1.0"
 
 [dev-dependencies]
 rewrite_core = { path = "../core" }
