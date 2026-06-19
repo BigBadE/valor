@@ -17,7 +17,19 @@ use crate::{NodeId, Specificity};
 use boxcar::Vec as BoxcarVec;
 use dashmap::DashMap;
 use lightningcss::properties::{Property, PropertyId};
+use parking_lot::RwLock;
 use rustc_hash::FxBuildHasher;
+
+/// A node's properties within one group, as a linear-scanned `Vec` rather than
+/// a per-node hash map.
+///
+/// A node carries only a handful of properties per group, so a contiguous scan
+/// (no `PropertyId` hashing, no sharded-lock probe, no rehash on insert) is
+/// cheaper than a `DashMap` — the same trade that won on the formula cache's
+/// `NodeMap`. Guarded by one `RwLock`; writes are always to distinct nodes per
+/// thread during the cascade and reads are sequenced after, so it is
+/// effectively uncontended.
+type NodeProps = RwLock<Vec<(PropertyId<'static>, SparseEntry)>>;
 
 /// Index into a `SparseTree`'s internal storage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -40,10 +52,10 @@ pub struct SparseEntry {
 /// `set_property` may be called from many threads simultaneously and for
 /// nodes in any order.
 pub struct SparseTree {
-    /// Per-node property storage, indexed by `LocalId`. Uses `FxBuildHasher`
-    /// — `PropertyId` keys are hashed on every cascade/read and SipHash was a
-    /// measured hot spot.
-    props: BoxcarVec<DashMap<PropertyId<'static>, SparseEntry, FxBuildHasher>>,
+    /// Per-node property storage, indexed by `LocalId`. Each slot is a small
+    /// linear-scanned `Vec` ([`NodeProps`]) rather than a hash map — a node has
+    /// only a handful of properties per group, so scanning beats hashing.
+    props: BoxcarVec<NodeProps>,
 
     /// `NodeId` to `LocalId` mapping (only for nodes present in this tree).
     /// `FxBuildHasher` for the same reason — `NodeId` lookups dominate reads.
@@ -84,7 +96,7 @@ impl SparseTree {
         *self
             .dom_to_local
             .entry(node)
-            .or_insert_with(|| LocalId(self.props.push(DashMap::with_hasher(FxBuildHasher)) as u32))
+            .or_insert_with(|| LocalId(self.props.push(RwLock::new(Vec::new())) as u32))
     }
 
     /// Set a property on a DOM node, inserting the node into the tree
@@ -101,34 +113,30 @@ impl SparseTree {
     ) -> bool {
         let prop_id = property.property_id();
         let local = self.ensure_node(node);
-        let node_props = &self.props[local.0 as usize];
+        let mut node_props = self.props[local.0 as usize].write();
 
-        // Cascade: skip if existing entry has higher specificity.
-        if let Some(existing) = node_props.get(&prop_id) {
-            if specificity < existing.specificity {
+        // Cascade: skip if an existing entry has higher specificity; otherwise
+        // overwrite in place. Linear scan — a node holds only a few properties
+        // per group.
+        if let Some(slot) = node_props.iter_mut().find(|(id, _)| *id == prop_id) {
+            if specificity < slot.1.specificity {
                 return false;
             }
-            if existing.property == property {
-                // Same value, just update specificity if needed.
-                drop(existing);
-                node_props.insert(
-                    prop_id,
-                    SparseEntry {
-                        property,
-                        specificity,
-                    },
-                );
-                return false;
-            }
+            let changed = slot.1.property != property;
+            slot.1 = SparseEntry {
+                property,
+                specificity,
+            };
+            return changed;
         }
 
-        node_props.insert(
+        node_props.push((
             prop_id,
             SparseEntry {
                 property,
                 specificity,
             },
-        );
+        ));
         true
     }
 
@@ -175,64 +183,11 @@ impl SparseTree {
         None
     }
 
-    /// Borrow a property at a local id and pass it to `f` without cloning it —
-    /// the per-node map's read guard is held only for the duration of `f`.
-    /// Returns `None` (without calling `f`) when the property is absent.
-    pub fn with_at_local<R>(
-        &self,
-        local: LocalId,
-        prop_id: &PropertyId<'static>,
-        f: impl FnOnce(&Property<'static>) -> R,
-    ) -> Option<R> {
-        self.props[local.0 as usize]
-            .get(prop_id)
-            .map(|entry| f(&entry.property))
-    }
-
-    /// Borrow-based [`Self::get_local`]: pass the property to `f` instead of
-    /// cloning it out. Returns `None` if the node is absent or lacks the
-    /// property.
-    pub fn with_local<R>(
-        &self,
-        node: NodeId,
-        prop_id: &PropertyId<'static>,
-        f: impl FnOnce(&Property<'static>) -> R,
-    ) -> Option<R> {
-        let local = self.local_id(node)?;
-        self.with_at_local(local, prop_id, f)
-    }
-
-    /// Resolve the [`LocalId`] that an inherited read of `prop_id` would land
-    /// on: the node itself, else its nearest in-tree DOM ancestor carrying the
-    /// property. Returns `None` if no node in the chain has it (caller falls
-    /// back to the CSS initial value). Pairs with [`Self::with_at_local`] so the
-    /// inherited read borrows rather than clones.
-    pub fn inherited_local(
-        &self,
-        node: NodeId,
-        prop_id: &PropertyId<'static>,
-        dom_ancestors: impl Iterator<Item = NodeId>,
-    ) -> Option<LocalId> {
-        if let Some(local) = self.local_id(node)
-            && self.props[local.0 as usize].contains_key(prop_id)
-        {
-            return Some(local);
-        }
-        for ancestor in dom_ancestors {
-            if let Some(local) = self.local_id(ancestor)
-                && self.props[local.0 as usize].contains_key(prop_id)
-            {
-                return Some(local);
-            }
-        }
-        None
-    }
-
     /// Remove all properties for a DOM node and drop it from the tree.
     /// (The `LocalId` slot is abandoned — slots are never reused.)
     pub fn remove_node(&self, node: NodeId) {
         if let Some((_, local)) = self.dom_to_local.remove(&node) {
-            self.props[local.0 as usize].clear();
+            self.props[local.0 as usize].write().clear();
         }
     }
 
@@ -248,7 +203,12 @@ impl SparseTree {
         let Some(local) = self.local_id(node) else {
             return false;
         };
-        self.props[local.0 as usize].remove(prop_id).is_some()
+        let mut props = self.props[local.0 as usize].write();
+        props
+            .iter()
+            .position(|(id, _)| id == prop_id)
+            .map(|pos| props.swap_remove(pos))
+            .is_some()
     }
 
     /// Enumerate the `PropertyId`s currently set on a DOM node.
@@ -261,20 +221,26 @@ impl SparseTree {
             return Vec::new();
         };
         self.props[local.0 as usize]
+            .read()
             .iter()
-            .map(|entry| entry.key().clone())
+            .map(|(id, _)| id.clone())
             .collect()
     }
 
-    /// Get a property at a specific local ID.
+    /// Get a property at a specific local ID. Clones the value out under a short
+    /// read lock and releases it before returning, so callers may freely recurse
+    /// into other reads (e.g. unit resolution reading font-size) without risking
+    /// a recursive lock on this node's slot.
     fn get_at_local(
         &self,
         local: LocalId,
         prop_id: &PropertyId<'static>,
     ) -> Option<Property<'static>> {
         self.props[local.0 as usize]
-            .get(prop_id)
-            .map(|entry| entry.property.clone())
+            .read()
+            .iter()
+            .find(|(id, _)| id == prop_id)
+            .map(|(_, entry)| entry.property.clone())
     }
 }
 
