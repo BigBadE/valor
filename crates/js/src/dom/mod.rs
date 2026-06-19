@@ -27,7 +27,7 @@ use rewrite_css::{Styler, matches_selector_list, parse_selector_list};
 use rewrite_html::{DomTree, DomUpdate, HtmlParser, NodeData};
 use std::collections::HashMap;
 use std::sync::Arc;
-use timers::Timers;
+use timers::{DueTimer, Timers};
 use v8::{Function, Global};
 
 /// Host state shared with every native DOM callback (via an `External` pointer).
@@ -39,6 +39,8 @@ pub struct DomBindings {
     /// `RefCell` because native callbacks hold only `&DomBindings` (the engine is
     /// single-threaded, so there is no cross-thread access to guard).
     timers: RefCell<Timers>,
+    /// The currently focused element (`document.activeElement`), if any.
+    focused: RefCell<Option<NodeId>>,
 }
 
 impl DomBindings {
@@ -49,6 +51,7 @@ impl DomBindings {
             styler,
             subscriptions,
             timers: RefCell::new(Timers::default()),
+            focused: RefCell::new(None),
         }
     }
 
@@ -364,18 +367,107 @@ impl DomBindings {
 
     // --- Timers --------------------------------------------------------------
 
-    /// Schedule a `setTimeout` callback; returns its timer id.
+    /// Schedule a one-shot `setTimeout` callback; returns its timer id.
     fn set_timeout(&self, callback: Global<Function>, delay_ms: f64) -> u32 {
-        self.timers.borrow_mut().add(delay_ms, callback)
+        self.timers.borrow_mut().add(delay_ms, None, callback)
     }
 
-    /// Cancel a pending timer.
+    /// Schedule a repeating `setInterval` callback; returns its timer id.
+    fn set_interval(&self, callback: Global<Function>, delay_ms: f64) -> u32 {
+        self.timers.borrow_mut().add(delay_ms, Some(delay_ms), callback)
+    }
+
+    /// Cancel a pending timer (`clearTimeout` / `clearInterval`).
     fn clear_timeout(&self, id: u32) {
         self.timers.borrow_mut().clear(id);
     }
 
-    /// Remove and return the next-due timer callback (driven by the event loop).
-    pub(crate) fn take_next_timer(&self) -> Option<Global<Function>> {
+    /// Remove and return the next-due timer (driven by the event loop).
+    pub(crate) fn take_next_timer(&self) -> Option<DueTimer> {
         self.timers.borrow_mut().take_next()
+    }
+
+    /// Re-arm a repeating timer after it fires (keeps its id stable).
+    pub(crate) fn rearm_timer(&self, id: u32, interval_ms: f64, callback: Global<Function>) {
+        self.timers.borrow_mut().rearm(id, interval_ms, callback);
+    }
+
+    // --- Focus ---------------------------------------------------------------
+
+    /// Focus an element (`element.focus()`): set `:focus` exclusively and update
+    /// `document.activeElement`.
+    fn focus(&self, handle: i32) {
+        if let Some(node) = self.node(handle) {
+            self.focus_node(node);
+        }
+    }
+
+    /// Remove focus from an element if it currently has it (`element.blur()`).
+    fn blur(&self, handle: i32) {
+        let Some(node) = self.node(handle) else {
+            return;
+        };
+        if self.focused.borrow().as_ref() == Some(&node) {
+            self.focused.replace(None);
+            self.styler.set_focus(node, false);
+        }
+    }
+
+    /// The focused element's handle, or -1 (`document.activeElement`).
+    fn active_element(&self) -> i32 {
+        self.focused.borrow().map_or(-1, |node| node.0 as i32)
+    }
+
+    /// Move focus to the next/previous focusable element in tab order, wrapping
+    /// around. Returns the newly-focused handle, or -1 if nothing is focusable.
+    ///
+    /// Tab order here is simply document order of focusable elements; positive
+    /// `tabindex` priority ordering is not yet modeled.
+    fn focus_next(&self, forward: bool) -> i32 {
+        let focusables: Vec<NodeId> = (0..self.tree.nodes.count() as u32)
+            .map(NodeId)
+            .filter(|&node| self.is_focusable(node))
+            .collect();
+        if focusables.is_empty() {
+            return -1;
+        }
+        let len = focusables.len();
+        let current = *self.focused.borrow();
+        let position = current.and_then(|node| focusables.iter().position(|&other| other == node));
+        let next = match position {
+            Some(index) if forward => (index + 1) % len,
+            Some(index) => (index + len - 1) % len,
+            None if forward => 0,
+            None => len - 1,
+        };
+        let target = focusables[next];
+        self.focus_node(target);
+        target.0 as i32
+    }
+
+    /// Set `:focus` on `node`, clearing it from the previously-focused element.
+    fn focus_node(&self, node: NodeId) {
+        let previous = self.focused.replace(Some(node));
+        if let Some(previous) = previous
+            && previous != node
+        {
+            self.styler.set_focus(previous, false);
+        }
+        self.styler.set_focus(node, true);
+    }
+
+    /// Whether `node` participates in keyboard tab order: a connected element that
+    /// is either naturally focusable or has a non-negative `tabindex`.
+    fn is_focusable(&self, node: NodeId) -> bool {
+        if !self.is_connected(node) {
+            return false;
+        }
+        if let Some(tabindex) = self.tree.node_attribute(node, "tabindex") {
+            return tabindex.trim().parse::<i32>().is_ok_and(|value| value >= 0);
+        }
+        matches!(self.tree.get_node(node),
+            Some(NodeData::Element { tag, .. })
+                if matches!(self.tree.interner.resolve(tag),
+                    "a" | "button" | "input" | "select" | "textarea"))
     }
 }

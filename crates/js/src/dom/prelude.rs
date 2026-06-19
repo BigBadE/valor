@@ -58,6 +58,8 @@ pub(crate) const DOM_PRELUDE: &str = r#"
   Element.prototype.getAttribute = function (n) { var v = __valor_getAttr(this.__id, n); return v === '' ? null : v; };
   Element.prototype.setAttribute = function (n, v) { __valor_setAttr(this.__id, n, String(v)); };
   Element.prototype.appendChild = function (child) { __valor_appendChild(this.__id, child.__id); return child; };
+  Element.prototype.focus = function () { __valor_focus(this.__id); };
+  Element.prototype.blur = function () { __valor_blur(this.__id); };
 
   function wrap(id) { return id < 0 ? null : new Element(id); }
 
@@ -106,7 +108,9 @@ pub(crate) const DOM_PRELUDE: &str = r#"
 
   // --- Timers + microtasks (driven by JsEngine::run_event_loop) --------------
   globalThis.setTimeout = function (fn, delay) { return __valor_setTimeout(fn, delay || 0); };
+  globalThis.setInterval = function (fn, delay) { return __valor_setInterval(fn, delay || 0); };
   globalThis.clearTimeout = function (id) { __valor_clearTimeout(id | 0); };
+  globalThis.clearInterval = function (id) { __valor_clearTimeout(id | 0); };
   globalThis.queueMicrotask = function (fn) { Promise.resolve().then(fn); };
 
   globalThis.document = {
@@ -121,6 +125,12 @@ pub(crate) const DOM_PRELUDE: &str = r#"
   Object.defineProperty(globalThis.document, 'body', {
     get: function () { return wrap(__valor_querySelector('body')); }
   });
+  Object.defineProperty(globalThis.document, 'activeElement', {
+    get: function () { return wrap(__valor_activeElement()); }
+  });
+  // Non-standard helper to advance keyboard focus (real Tab-key wiring belongs
+  // to the input layer): returns the newly-focused element.
+  globalThis.__valor_focusNextElement = function (forward) { return wrap(__valor_focusNext(forward !== false)); };
   globalThis.Element = Element;
 })();
 "#;

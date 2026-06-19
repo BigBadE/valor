@@ -127,6 +127,60 @@ fn text_content_get_set() {
     assert_eq!(result, "hello world");
 }
 
+/// setInterval repeats until its callback calls clearInterval.
+#[test]
+fn set_interval_repeats_until_cleared() {
+    let (_browser, mut engine) = engine_for("<html><body></body></html>");
+    engine
+        .eval(
+            "globalThis.n = 0;\
+             globalThis.id = setInterval(function () { n += 1; if (n >= 3) clearInterval(id); }, 10);",
+        )
+        .expect("schedule");
+    engine.run_event_loop().expect("loop");
+    assert_eq!(engine.eval("String(n)").expect("read"), "3", "fired 3x then stopped");
+}
+
+/// element.focus()/blur(), document.activeElement, and tab-order navigation.
+#[test]
+fn focus_and_tab_order() {
+    // Focusable: button#a, input#b, a#d. Not focusable: div#c.
+    let html = "<html><body>\
+        <button id=\"a\"></button><input id=\"b\"><div id=\"c\"></div><a id=\"d\" href=\"#\"></a>\
+        </body></html>";
+    let (_browser, mut engine) = engine_for(html);
+
+    assert_eq!(
+        engine.eval("document.activeElement ? 'some' : 'null'").expect("x"),
+        "null",
+        "nothing focused initially"
+    );
+
+    engine.eval("document.getElementById('b').focus();").expect("focus");
+    assert_eq!(
+        engine.eval("document.activeElement.getAttribute('id')").expect("x"),
+        "b"
+    );
+
+    // Tab forward from #b skips the non-focusable div and lands on <a>#d.
+    assert_eq!(
+        engine.eval("__valor_focusNextElement(true).getAttribute('id')").expect("tab"),
+        "d"
+    );
+    // Tab forward again wraps to the first focusable (#a).
+    assert_eq!(
+        engine.eval("__valor_focusNextElement(true).getAttribute('id')").expect("tab"),
+        "a"
+    );
+
+    engine.eval("document.activeElement.blur();").expect("blur");
+    assert_eq!(
+        engine.eval("document.activeElement ? 'some' : 'null'").expect("x"),
+        "null",
+        "blur clears focus"
+    );
+}
+
 /// innerHTML parses a fragment, replaces children, and the new nodes are
 /// queryable + connected (orphan parse artifacts are not matched).
 #[test]

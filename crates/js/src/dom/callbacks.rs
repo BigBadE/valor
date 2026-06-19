@@ -239,6 +239,24 @@ fn cb_set_timeout(
     ret.set_int32(dom.set_timeout(callback, delay) as i32);
 }
 
+fn cb_set_interval(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let Some(dom) = bindings(&args) else {
+        ret.set_int32(0);
+        return;
+    };
+    let Ok(function) = Local::<Function>::try_from(args.get(0)) else {
+        ret.set_int32(0);
+        return;
+    };
+    let delay = args.get(1).number_value(scope).unwrap_or(0.0);
+    let callback = Global::new(scope, function);
+    ret.set_int32(dom.set_interval(callback, delay) as i32);
+}
+
 fn cb_clear_timeout(
     scope: &mut v8::PinScope<'_, '_>,
     args: FunctionCallbackArguments,
@@ -251,6 +269,47 @@ fn cb_clear_timeout(
         dom.clear_timeout(id as u32);
     }
     ret.set_undefined();
+}
+
+fn cb_focus(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let handle = arg_i32(scope, &args, 0);
+    if let Some(dom) = bindings(&args) {
+        dom.focus(handle);
+    }
+    ret.set_undefined();
+}
+
+fn cb_blur(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let handle = arg_i32(scope, &args, 0);
+    if let Some(dom) = bindings(&args) {
+        dom.blur(handle);
+    }
+    ret.set_undefined();
+}
+
+fn cb_active_element(
+    _scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    ret.set_int32(bindings(&args).map_or(-1, DomBindings::active_element));
+}
+
+fn cb_focus_next(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let forward = args.get(0).boolean_value(scope);
+    ret.set_int32(bindings(&args).map_or(-1, |dom| dom.focus_next(forward)));
 }
 
 /// Install the native `__valor_*` functions onto the global object.
@@ -299,5 +358,10 @@ pub(crate) fn install(
     register!("__valor_createTextNode", cb_create_text_node);
     register!("__valor_appendChild", cb_append_child);
     register!("__valor_setTimeout", cb_set_timeout);
+    register!("__valor_setInterval", cb_set_interval);
     register!("__valor_clearTimeout", cb_clear_timeout);
+    register!("__valor_focus", cb_focus);
+    register!("__valor_blur", cb_blur);
+    register!("__valor_activeElement", cb_active_element);
+    register!("__valor_focusNext", cb_focus_next);
 }

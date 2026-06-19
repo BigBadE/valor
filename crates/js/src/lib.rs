@@ -167,7 +167,7 @@ impl JsEngine {
             let Some(bindings) = bindings else {
                 break;
             };
-            let Some(callback) = bindings.take_next_timer() else {
+            let Some(due) = bindings.take_next_timer() else {
                 break;
             };
             if budget == 0 {
@@ -178,9 +178,14 @@ impl JsEngine {
             v8::scope!(let scope, isolate_mut);
             let local_context: Local<Context> = Local::new(scope, context);
             let scope = &mut ContextScope::new(scope, local_context);
-            let function = Local::new(scope, &callback);
+            let function = Local::new(scope, &due.callback);
             let recv = v8::undefined(scope);
             let _called = function.call(scope, recv.into(), &[]);
+
+            // Re-arm a repeating (setInterval) timer under its stable id.
+            if let Some((id, interval)) = due.repeat {
+                bindings.rearm_timer(id, interval, Global::new(scope, function));
+            }
         }
     }
 
