@@ -351,11 +351,13 @@ impl LayoutState {
     /// next read of child-set-dependent formulas revalidates.
     pub fn on_node_created(&mut self, node: NodeId, parent: NodeId) {
         if self.finalized {
+            // Pre-size the dense cache (single-threaded here) so a later parallel
+            // pull can index the new node's slot.
+            self.ctx.ensure_capacity(node.0 as usize + 1);
             self.ctx
                 .invalidate_inputs(&[ResolveContext::children_key(parent)]);
             // Bring the new node's own entries into the graph on next read by
             // deferring an immediate pull; reads go through `get_node`/`resolve`.
-            let _ = node;
             return;
         }
         self.deferred.push((node, parent));
@@ -410,11 +412,17 @@ impl LayoutState {
     /// recursively pulls and memoizes its inputs; there is no eager push.
     pub fn finalize(&mut self) {
         let deferred = std::mem::take(&mut self.deferred);
+        // Pre-size the dense cache to cover every node id BEFORE the parallel
+        // pull, so workers only ever index existing slots (growth is never
+        // concurrent). Node ids are dense and a parent precedes its children, so
+        // the max deferred id bounds them all.
+        let max_id = deferred.iter().map(|(n, _)| n.0).max().unwrap_or(0);
+        self.ctx.ensure_capacity(max_id as usize + 1);
         // Independent subtrees share only read-mostly ancestors, which live in
-        // the thread-safe DashMap cache with per-thread dependency frames, so the
-        // initial pull parallelizes across nodes. Redundant concurrent compute of
-        // a shared ancestor is harmless — values are pure functions of inputs, so
-        // every thread derives the same result (last write wins, same value).
+        // the dense per-node-locked cache with per-thread dependency frames, so
+        // the initial pull parallelizes across nodes. Redundant concurrent
+        // compute of a shared ancestor is harmless — values are pure functions
+        // of inputs, so every thread derives the same result (last write wins).
         rayon::prelude::ParallelIterator::for_each(
             rayon::prelude::IntoParallelRefIterator::par_iter(&deferred),
             |(node, _)| self.resolve_node(*node),
@@ -423,9 +431,14 @@ impl LayoutState {
     }
 
     /// Pull many nodes' layout boxes in parallel (rayon). Safe because the
-    /// resolver is `&self` over a concurrent cache with per-thread dependency
-    /// frames; used for a parallel relayout / display-list rebuild.
+    /// resolver is `&self` over a per-node-locked cache with per-thread
+    /// dependency frames; used for a parallel relayout / display-list rebuild.
     pub fn resolve_nodes_parallel(&self, nodes: &[NodeId]) {
+        // Pre-size single-threaded so the parallel pull only indexes existing
+        // slots.
+        if let Some(max) = nodes.iter().map(|n| n.0).max() {
+            self.ctx.ensure_capacity(max as usize + 1);
+        }
         rayon::prelude::ParallelIterator::for_each(
             rayon::prelude::IntoParallelRefIterator::par_iter(nodes),
             |&node| {

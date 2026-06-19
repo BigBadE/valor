@@ -533,13 +533,19 @@ fn bench_vs_chrome() {
     );
     println!("                 on first push, so the cold load pays nothing for it.");
     println!(
-        "  * V relay∥   = same global relayout, re-pulled in parallel (rayon). Situational:"
+        "  * V relay∥   = same global relayout, re-pulled in parallel (rayon). A GLOBAL"
     );
     println!(
-        "                 wins on independent-subtree (block) pages, ~even/slower on flex-"
+        "                 change has a serial dependency spine (every node reads shared"
     );
-    println!("                 heavy pages (redundant shared-ancestor compute); formatting-");
-    println!("                 context-aware scheduling is the next step.");
+    println!(
+        "                 ancestors), so naive per-node parallelism adds redundant recompute"
+    );
+    println!(
+        "                 + per-node-lock contention and loses to serial. Kept for genuinely"
+    );
+    println!("                 independent node sets; per-formatting-context scheduling is the");
+    println!("                 real lever for parallel layout.");
     println!(
         "  * V relayout = toggle <body> width, then re-pull every node's box (per iteration)."
     );

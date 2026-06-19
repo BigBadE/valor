@@ -21,6 +21,7 @@ use lightningcss::properties::{Property, PropertyId};
 // keys dominated layout time; `FxHashMap`/`FxHashSet` cut it dramatically.
 use dashmap::DashMap;
 use rustc_hash::{FxBuildHasher, FxHashMap as HashMap, FxHashSet};
+use parking_lot::RwLock;
 use std::collections::VecDeque;
 use std::ptr::from_ref;
 use std::sync::Arc;
@@ -306,14 +307,11 @@ pub trait StylerAccess: Send + Sync {
     fn measure_text(&self, text: &str, max_width: Option<f32>) -> Option<TextMeasurement>;
 }
 
-/// Key for cached line assignments: (parent_node, item_main_size_fn_ptr, available_main_ptr, gap_ptr).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct LineCacheKey {
-    parent: NodeId,
-    main_size_fn: usize,
-    available_ptr: usize,
-    gap_ptr: usize,
-}
+/// Sub-key identifying a specific line assignment WITHIN a parent's bucket:
+/// (item_main_size_fn_ptr, available_main_ptr, gap_ptr). The parent is the outer
+/// `line_cache` key, so dropping a parent's assignments on a structural change is
+/// an O(1) `remove(parent)` instead of an O(all-assignments) scan.
+type LineSubKey = (usize, usize, usize);
 
 /// Cached line assignment for a parent's children.
 /// Each inner `Vec<usize>` contains the child indices on that line.
@@ -342,16 +340,22 @@ pub type StylerFactory = Box<dyn Fn(NodeId) -> Box<dyn StylerAccess> + Send + Sy
 /// default read path stays pull-based.
 pub struct ResolveContext {
     /// Memoized entries, grouped per node: `cache[node][formula_ptr] = Entry`.
-    /// Nesting by `NodeId` keeps a node's ~dozens of entries in one inner map
-    /// (locality) and shards the outer map by node rather than by every
-    /// `(node, ptr)` pair. All access goes through the `c_*` accessors, which
-    /// never hold a `DashMap` guard across a nested resolve (re-entrancy-safe).
-    cache: CMap<NodeId, HashMap<usize, Entry>>,
+    /// Stored as a **dense, NodeId-indexed** `boxcar::Vec` (node ids are dense
+    /// and assigned in order) of per-node maps behind their own `RwLock`. Versus
+    /// the old `DashMap<NodeId, …>` this removes the outer hash on the hot
+    /// validation path and gives **per-node** locking, so resolving different
+    /// nodes in parallel never contends (DashMap shard collisions did). Growth
+    /// (`ensure_capacity`) is single-threaded — the renderer pre-sizes before the
+    /// parallel finalize and grows on incremental node insert — so concurrent
+    /// access only ever *reads* the boxcar (lock-free indexing). All access goes
+    /// through the `c_*` accessors, which never hold a lock across a nested
+    /// resolve (re-entrancy-safe).
+    cache: boxcar::Vec<RwLock<HashMap<usize, Entry>>>,
 
     /// Cached line assignments: computed once per (parent, line-breaking params),
     /// reused by both `LineAggregate` and `LineItemAggregate`. Memo only — the
     /// `(parent, LINE_SENTINEL)` entry in `cache` carries its deps/revisions.
-    line_cache: CMap<LineCacheKey, LineAssignment>,
+    line_cache: CMap<NodeId, HashMap<LineSubKey, LineAssignment>>,
 
     /// Batch-imperative results, cached once per `(container, imp_ptr|BATCH_BIT)`
     /// so a flex container's whole flexible-length distribution is one entry (all
@@ -408,7 +412,7 @@ impl ResolveContext {
     /// used to recompute entries during demand-driven validation.
     pub fn new(viewport_width: u32, viewport_height: u32, factory: StylerFactory) -> Self {
         Self {
-            cache: CMap::default(),
+            cache: boxcar::Vec::new(),
             line_cache: CMap::default(),
             batch_cache: CMap::default(),
             input_changed: CMap::default(),
@@ -427,7 +431,7 @@ impl ResolveContext {
 
     /// Number of materialized cache entries (for profiling working-set size).
     pub fn entry_count(&self) -> usize {
-        self.cache.iter().map(|row| row.len()).sum()
+        self.cache.iter().map(|(_, lock)| lock.read().len()).sum()
     }
 
     /// Bucket cache entries by `Formula` variant (for working-set profiling /
@@ -435,8 +439,8 @@ impl ResolveContext {
     pub fn entry_histogram(&self) -> Vec<(&'static str, usize)> {
         use std::collections::HashMap as Map;
         let mut counts: Map<&'static str, usize> = Map::new();
-        for row in self.cache.iter() {
-            for &ptr in row.keys() {
+        for (_, lock) in self.cache.iter() {
+            for &ptr in lock.read().keys() {
                 let label = if ptr & BATCH_BIT != 0 {
                     "batch"
                 } else if ptr <= SENTINEL_BUCKET {
@@ -469,44 +473,65 @@ impl ResolveContext {
         counts.into_iter().collect()
     }
 
-    // --- Cache accessors (per-node nested storage) -------------------------
-    // Each holds the `DashMap` guard for a single statement only, so no guard
-    // is ever live across a nested `resolve` (which would deadlock the shard).
+    // --- Cache accessors (dense per-node storage) --------------------------
+    // Each takes a per-node `RwLock` for a single statement only, so no guard is
+    // ever live across a nested `resolve` (which would re-enter and deadlock).
+
+    /// The per-node lock for `node`, if its slot exists.
+    fn slot(&self, node: NodeId) -> Option<&RwLock<HashMap<usize, Entry>>> {
+        self.cache.get(node.0 as usize)
+    }
+
+    /// Ensure a slot exists for `node`, growing the dense vec with empty maps.
+    /// **Single-threaded only** (the renderer pre-sizes before parallel finalize
+    /// and grows on incremental insert); during parallel resolution every needed
+    /// slot already exists, so this is a no-op count check (no `push`, no race).
+    fn ensure_slot(&self, node: NodeId) {
+        let idx = node.0 as usize;
+        while self.cache.count() <= idx {
+            self.cache.push(RwLock::new(HashMap::default()));
+        }
+    }
+
+    /// Grow the cache so every node id `< count` has a slot. Call single-threaded
+    /// before any parallel resolution touches these nodes.
+    pub fn ensure_capacity(&self, count: usize) {
+        while self.cache.count() < count {
+            self.cache.push(RwLock::new(HashMap::default()));
+        }
+    }
 
     /// The stored value of `key`, flattening "absent entry" and "entry whose
     /// value is `None`" to `None`.
     fn c_value(&self, key: Key) -> Option<Subpixel> {
-        self.cache
-            .get(&key.0)
-            .and_then(|row| row.get(&key.1).and_then(|entry| entry.value))
+        self.slot(key.0)?
+            .read()
+            .get(&key.1)
+            .and_then(|entry| entry.value)
     }
 
     /// A copy of `key`'s entry bookkeeping (value, deps, revisions), if present.
     fn c_snapshot(&self, key: Key) -> Option<(Option<Subpixel>, Arc<[Key]>, Revision, Revision)> {
-        self.cache.get(&key.0).and_then(|row| {
-            row.get(&key.1).map(|entry| {
-                (
-                    entry.value,
-                    // Cheap: clones the `Arc` refcount, not the dep slice.
-                    Arc::clone(&entry.deps),
-                    entry.changed_at,
-                    entry.verified_at,
-                )
-            })
+        self.slot(key.0)?.read().get(&key.1).map(|entry| {
+            (
+                entry.value,
+                // Cheap: clones the `Arc` refcount, not the dep slice.
+                Arc::clone(&entry.deps),
+                entry.changed_at,
+                entry.verified_at,
+            )
         })
     }
 
     /// `key`'s `changed_at`, if the entry exists.
     fn c_changed_at(&self, key: Key) -> Option<Revision> {
-        self.cache
-            .get(&key.0)
-            .and_then(|row| row.get(&key.1).map(|entry| entry.changed_at))
+        self.slot(key.0)?.read().get(&key.1).map(|entry| entry.changed_at)
     }
 
     /// Mark `key` verified at `rev` (no-op if absent).
     fn c_set_verified(&self, key: Key, rev: Revision) {
-        if let Some(mut row) = self.cache.get_mut(&key.0)
-            && let Some(entry) = row.get_mut(&key.1)
+        if let Some(slot) = self.slot(key.0)
+            && let Some(entry) = slot.write().get_mut(&key.1)
         {
             entry.verified_at = rev;
         }
@@ -514,7 +539,10 @@ impl ResolveContext {
 
     /// Insert/replace `key`'s entry.
     fn c_insert(&self, key: Key, entry: Entry) {
-        self.cache.entry(key.0).or_default().insert(key.1, entry);
+        self.ensure_slot(key.0);
+        if let Some(slot) = self.slot(key.0) {
+            slot.write().insert(key.1, entry);
+        }
     }
 
     /// The current revision.
@@ -540,7 +568,12 @@ impl ResolveContext {
     /// pointing at it are left in place — harmless, since a removed node is
     /// filtered from its parent's children and never read again.
     pub fn purge_node(&self, node: NodeId) {
-        self.cache.remove(&node);
+        // The dense slot can't be removed (boxcar is append-only); clear it so
+        // the node holds no entries. The slot is never read again (a removed node
+        // is filtered from its parent's children).
+        if let Some(slot) = self.slot(node) {
+            slot.write().clear();
+        }
         self.damage.remove(&node);
         self.input_changed.retain(|key, _| key.0 != node);
     }
@@ -1128,9 +1161,9 @@ impl ResolveContext {
     /// run when incremental push is first needed, so cold load is untaxed.
     fn build_reverse_index(&self) {
         self.reverse_deps.clear();
-        for row in self.cache.iter() {
-            let node = *row.key();
-            for (&ptr, entry) in row.value().iter() {
+        for (idx, lock) in self.cache.iter() {
+            let node = NodeId(idx as u32);
+            for (&ptr, entry) in lock.read().iter() {
                 let key = (node, ptr);
                 for &dep in entry.deps.iter() {
                     self.reverse_deps.entry(dep).or_default().push(key);
@@ -1556,12 +1589,11 @@ impl ResolveContext {
         available_main: &'static Formula,
         gap: &'static Formula,
     ) -> Vec<Vec<usize>> {
-        let line_key = LineCacheKey {
-            parent: parent_node,
-            main_size_fn: item_main_size as usize,
-            available_ptr: from_ref::<Formula>(available_main) as usize,
-            gap_ptr: from_ref::<Formula>(gap) as usize,
-        };
+        let sub_key: LineSubKey = (
+            item_main_size as usize,
+            from_ref::<Formula>(available_main) as usize,
+            from_ref::<Formula>(gap) as usize,
+        );
 
         // The caller (an item's line/offset formula) depends on this parent's
         // line assignment, anchored on `(parent, LINE_SENTINEL)`. Validate that
@@ -1571,7 +1603,9 @@ impl ResolveContext {
         record_dep(anchor);
         self.validate_line(anchor);
 
-        if let Some(cached) = self.line_cache.get(&line_key) {
+        if let Some(bucket) = self.line_cache.get(&parent_node)
+            && let Some(cached) = bucket.get(&sub_key)
+        {
             return cached.lines.clone();
         }
 
@@ -1653,12 +1687,12 @@ impl ResolveContext {
             lines.push(Vec::new());
         }
 
-        self.line_cache.insert(
-            line_key,
-            LineAssignment {
+        self.line_cache
+            .entry(parent_node)
+            .or_default()
+            .insert(sub_key, LineAssignment {
                 lines: lines.clone(),
-            },
-        );
+            });
 
         // Record the line-breaking input reads as the anchor's forward deps so a
         // later revision can tell whether the assignment may have changed. A
@@ -1667,8 +1701,9 @@ impl ResolveContext {
         let reads = pop_force().map(|f| f.reads).unwrap_or_default();
         let cur = self.current();
         self.add_reverse_edges(anchor, &reads);
-        {
-            let mut row = self.cache.entry(anchor.0).or_default();
+        self.ensure_slot(anchor.0);
+        if let Some(slot) = self.slot(anchor.0) {
+            let mut row = slot.write();
             match row.get_mut(&anchor.1) {
                 // Merge into any existing assignment's deps (rebuilding the Arc,
                 // since it is shared-immutable) so several assignments under one
@@ -1721,7 +1756,7 @@ impl ResolveContext {
         // Stale: clear the parent's assignments and reset the anchor (deps are
         // repopulated when an assignment is next computed this revision).
         let parent = anchor.0;
-        self.line_cache.retain(|key, _| key.parent != parent);
+        self.line_cache.remove(&parent);
         self.c_insert(
             anchor,
             Entry {
