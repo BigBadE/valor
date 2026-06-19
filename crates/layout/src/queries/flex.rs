@@ -333,52 +333,42 @@ fn is_wrapping(wrap: FlexWrap) -> bool {
 
 /// Available main-axis content width for row containers (for line breaking).
 /// = self.width - padding - border
-static ROW_AVAILABLE_MAIN: Formula = Formula::BinOp(
-    rewrite_core::Operation::Sub,
-    &Formula::BinOp(
-        rewrite_core::Operation::Sub,
-        &Formula::BinOp(
-            rewrite_core::Operation::Sub,
-            &Formula::BinOp(
-                rewrite_core::Operation::Sub,
-                &Formula::Related(rewrite_core::SingleRelationship::Self_, {
-                    fn wrap(sty: &dyn StylerAccess) -> Option<&'static Formula> {
-                        size_query(sty, Axis::Horizontal)
-                    }
-                    wrap as QueryFn
-                }),
-                &Formula::CssValueOrDefault(PropertyId::PaddingLeft, Subpixel::ZERO),
-            ),
-            &Formula::CssValueOrDefault(PropertyId::PaddingRight, Subpixel::ZERO),
-        ),
-        &Formula::CssValueOrDefault(PropertyId::BorderLeftWidth, Subpixel::ZERO),
-    ),
-    &Formula::CssValueOrDefault(PropertyId::BorderRightWidth, Subpixel::ZERO),
-);
+/// Fused into one `Compute` (was a 4-deep `BinOp` chain ≈ 4 entries/container).
+static ROW_AVAILABLE_MAIN: Formula = Formula::Compute(fused_row_available_main);
+
+fn fused_row_available_main(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
+    let size = size_query(styler, Axis::Horizontal)
+        .and_then(|formula| resolve(formula, node, styler))
+        .unwrap_or(Subpixel::ZERO);
+    let pl = resolve(css_prop!(PaddingLeft), node, styler).unwrap_or(Subpixel::ZERO);
+    let pr = resolve(css_prop!(PaddingRight), node, styler).unwrap_or(Subpixel::ZERO);
+    let bl = resolve(css_prop!(BorderLeftWidth), node, styler).unwrap_or(Subpixel::ZERO);
+    let br = resolve(css_prop!(BorderRightWidth), node, styler).unwrap_or(Subpixel::ZERO);
+    Some(size - pl - pr - bl - br)
+}
 
 /// Available main-axis content height for column containers (for line breaking).
-static COL_AVAILABLE_MAIN: Formula = Formula::BinOp(
-    rewrite_core::Operation::Sub,
-    &Formula::BinOp(
-        rewrite_core::Operation::Sub,
-        &Formula::BinOp(
-            rewrite_core::Operation::Sub,
-            &Formula::BinOp(
-                rewrite_core::Operation::Sub,
-                &Formula::Related(rewrite_core::SingleRelationship::Self_, {
-                    fn wrap(sty: &dyn StylerAccess) -> Option<&'static Formula> {
-                        size_query(sty, Axis::Vertical)
-                    }
-                    wrap as QueryFn
-                }),
-                &Formula::CssValueOrDefault(PropertyId::PaddingTop, Subpixel::ZERO),
-            ),
-            &Formula::CssValueOrDefault(PropertyId::PaddingBottom, Subpixel::ZERO),
-        ),
-        &Formula::CssValueOrDefault(PropertyId::BorderTopWidth, Subpixel::ZERO),
-    ),
-    &Formula::CssValueOrDefault(PropertyId::BorderBottomWidth, Subpixel::ZERO),
-);
+/// Fused into one `Compute` (see [`ROW_AVAILABLE_MAIN`]).
+static COL_AVAILABLE_MAIN: Formula = Formula::Compute(fused_col_available_main);
+
+fn fused_col_available_main(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
+    let size = size_query(styler, Axis::Vertical)
+        .and_then(|formula| resolve(formula, node, styler))
+        .unwrap_or(Subpixel::ZERO);
+    let pt = resolve(css_prop!(PaddingTop), node, styler).unwrap_or(Subpixel::ZERO);
+    let pb = resolve(css_prop!(PaddingBottom), node, styler).unwrap_or(Subpixel::ZERO);
+    let bt = resolve(css_prop!(BorderTopWidth), node, styler).unwrap_or(Subpixel::ZERO);
+    let bb = resolve(css_prop!(BorderBottomWidth), node, styler).unwrap_or(Subpixel::ZERO);
+    Some(size - pt - pb - bt - bb)
+}
 
 /// Column gap formula (for row containers' line-breaking gap parameter).
 static COLUMN_GAP: Formula = Formula::CssValueOrDefault(PropertyId::ColumnGap, Subpixel::ZERO);

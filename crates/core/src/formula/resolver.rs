@@ -1041,8 +1041,9 @@ impl ResolveContext {
                 self.c_set_verified(key, cur);
                 return value;
             }
-            // Red: recompute against fresh inputs, with equality cutoff.
-            return self.compute(key, formula, styler, Some((value, changed_at)));
+            // Red: recompute against fresh inputs, with equality cutoff. Pass the
+            // old deps so `compute` can reuse the `Arc` when they're unchanged.
+            return self.compute(key, formula, styler, Some((value, deps, changed_at)));
         }
         // Cold: never computed.
         self.compute(key, formula, styler, None)
@@ -1079,7 +1080,7 @@ impl ResolveContext {
         key: Key,
         formula: Option<&'static Formula>,
         styler: Option<&dyn StylerAccess>,
-        old: Option<(Option<Subpixel>, Revision)>,
+        old: Option<(Option<Subpixel>, Arc<[Key]>, Revision)>,
     ) -> Option<Subpixel> {
         let (node, ptr) = key;
         let formula = formula.unwrap_or_else(|| unsafe { &*(ptr as *const Formula) });
@@ -1106,16 +1107,27 @@ impl ResolveContext {
         DEPTH.with(|d| d.set(d.get() - 1));
 
         let cur = self.current();
-        let changed_at = match old {
-            Some((old_value, old_changed)) if old_value == value => old_changed,
-            _ => cur,
+        let (changed_at, deps) = match old {
+            Some((old_value, old_deps, old_changed)) => {
+                let changed_at = if old_value == value { old_changed } else { cur };
+                // Reuse the old dep `Arc` when the dependency SET is unchanged
+                // (the common case — a value-only relayout reads the same inputs),
+                // saving a heap allocation + copy on every recompute.
+                let deps = if reads.as_slice() == old_deps.as_ref() {
+                    old_deps
+                } else {
+                    Arc::from(reads.as_slice())
+                };
+                (changed_at, deps)
+            }
+            None => (cur, Arc::from(reads.as_slice())),
         };
         self.add_reverse_edges(key, &reads);
         self.c_insert(
             key,
             Entry {
                 value,
-                deps: Arc::from(reads.as_slice()),
+                deps,
                 changed_at,
                 verified_at: cur,
             },

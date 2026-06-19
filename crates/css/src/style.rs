@@ -629,29 +629,41 @@ impl Styler {
     fn node_winners(&self, node_id: NodeId) -> Vec<&Property<'static>> {
         let node_rules = &self.matched_rules[node_id.0 as usize];
 
-        // Collect unique property IDs from low-confidence rules for this node.
-        let mut prop_ids: Vec<PropertyId<'static>> = Vec::new();
+        // Single pass over all matched rules: per property, track the cascade
+        // winner (highest *effective* specificity — important folded in via the
+        // Ord, later rule wins on a tie) and whether any LOW-confidence rule set
+        // it. Replaces the old O(props × rules) two-step (collect low-conf prop
+        // ids, then re-scan all rules per id via `cascade_winner`).
+        let mut winners: HashMap<PropertyId<'static>, (Specificity, &Property<'static>, bool)> =
+            HashMap::new();
         for (_, &rule_idx) in node_rules.iter() {
             let rule = &self.rules[rule_idx];
-            if rule.specificity() >= CONFIDENCE_THRESHOLD {
-                continue;
-            }
+            let spec = rule.specificity();
+            let low = spec < CONFIDENCE_THRESHOLD;
             let props = rule.properties();
-            for prop in props.normal.iter().chain(props.important.iter()) {
-                let pid = prop.property_id();
-                if !prop_ids.contains(&pid) {
-                    prop_ids.push(pid);
+            for (prop, eff) in props
+                .normal
+                .iter()
+                .map(|prop| (prop, spec))
+                .chain(props.important.iter().map(|prop| (prop, spec.with_important(true))))
+            {
+                let entry = winners
+                    .entry(prop.property_id())
+                    .or_insert((eff, prop, false));
+                if eff >= entry.0 {
+                    entry.0 = eff;
+                    entry.1 = prop;
                 }
+                entry.2 |= low;
             }
         }
 
-        let mut winners = Vec::with_capacity(prop_ids.len());
-        for prop_id in &prop_ids {
-            if let Some(winner) = self.cascade_winner(node_id, prop_id) {
-                winners.push(winner);
-            }
-        }
+        // Flush only owns properties a low-confidence rule set; confident rules
+        // already notified during parse (and re-notifying is a no-op anyway).
         winners
+            .into_values()
+            .filter_map(|(_, prop, low)| low.then_some(prop))
+            .collect()
     }
 }
 

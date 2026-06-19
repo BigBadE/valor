@@ -158,29 +158,26 @@ fn fused_collapsed_margin_box_height(
     Some(size + mb + (collapsed - prev_mb))
 }
 
-/// Available content width formula for the container (used for inline line-breaking).
-static CONTENT_WIDTH: Formula = Formula::BinOp(
-    rewrite_core::Operation::Sub,
-    &Formula::BinOp(
-        rewrite_core::Operation::Sub,
-        &Formula::BinOp(
-            rewrite_core::Operation::Sub,
-            &Formula::BinOp(
-                rewrite_core::Operation::Sub,
-                &Formula::Related(rewrite_core::SingleRelationship::Self_, {
-                    fn wrap(sty: &dyn StylerAccess) -> Option<&'static Formula> {
-                        super::size::size_query(sty, Axis::Horizontal)
-                    }
-                    wrap as rewrite_core::QueryFn
-                }),
-                &Formula::CssValueOrDefault(PropertyId::PaddingLeft, Subpixel::ZERO),
-            ),
-            &Formula::CssValueOrDefault(PropertyId::PaddingRight, Subpixel::ZERO),
-        ),
-        &Formula::CssValueOrDefault(PropertyId::BorderLeftWidth, Subpixel::ZERO),
-    ),
-    &Formula::CssValueOrDefault(PropertyId::BorderRightWidth, Subpixel::ZERO),
-);
+/// Available content width formula for the container (used for inline
+/// line-breaking). Fused into a single `Compute` — the former 4-deep `BinOp`
+/// chain (`width − padding − border`) materialized ~4 entries per container;
+/// running the subtraction inline collapses them to one.
+static CONTENT_WIDTH: Formula = Formula::Compute(fused_content_width);
+
+fn fused_content_width(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
+    let size = super::size::size_query(styler, Axis::Horizontal)
+        .and_then(|formula| resolve(formula, node, styler))
+        .unwrap_or(Subpixel::ZERO);
+    let pl = resolve(css_prop!(PaddingLeft), node, styler).unwrap_or(Subpixel::ZERO);
+    let pr = resolve(css_prop!(PaddingRight), node, styler).unwrap_or(Subpixel::ZERO);
+    let bl = resolve(css_prop!(BorderLeftWidth), node, styler).unwrap_or(Subpixel::ZERO);
+    let br = resolve(css_prop!(BorderRightWidth), node, styler).unwrap_or(Subpixel::ZERO);
+    Some(size - pl - pr - bl - br)
+}
 
 /// Zero gap formula (inline has no gap between items).
 static ZERO_GAP: Formula = Formula::Constant(Subpixel::ZERO);
