@@ -169,6 +169,56 @@ struct Entry {
     verified_at: Revision,
 }
 
+/// A tiny per-node map from formula-pointer/sentinel key → `Entry`, stored as
+/// structure-of-arrays. With ~15–22 entries/node, a linear scan of the
+/// contiguous `keys` (no hashing, sequential cache lines, branch-predictable)
+/// is competitive with — and on the get-heavy validation path often beats — a
+/// hash map, which probes scattered buckets and hashes every lookup. Exposes the
+/// subset of the `HashMap` API the `c_*` accessors use.
+#[derive(Default)]
+struct NodeMap {
+    keys: Vec<usize>,
+    vals: Vec<Entry>,
+}
+
+impl NodeMap {
+    #[inline]
+    fn pos(&self, key: usize) -> Option<usize> {
+        self.keys.iter().position(|&k| k == key)
+    }
+    #[inline]
+    fn get(&self, key: &usize) -> Option<&Entry> {
+        self.pos(*key).map(|i| &self.vals[i])
+    }
+    #[inline]
+    fn get_mut(&mut self, key: &usize) -> Option<&mut Entry> {
+        self.pos(*key).map(|i| &mut self.vals[i])
+    }
+    #[inline]
+    fn insert(&mut self, key: usize, entry: Entry) {
+        match self.pos(key) {
+            Some(i) => self.vals[i] = entry,
+            None => {
+                self.keys.push(key);
+                self.vals.push(entry);
+            }
+        }
+    }
+    fn iter(&self) -> impl Iterator<Item = (&usize, &Entry)> {
+        self.keys.iter().zip(self.vals.iter())
+    }
+    fn keys(&self) -> impl Iterator<Item = &usize> {
+        self.keys.iter()
+    }
+    fn len(&self) -> usize {
+        self.keys.len()
+    }
+    fn clear(&mut self) {
+        self.keys.clear();
+        self.vals.clear();
+    }
+}
+
 /// An empty dependency list (cold/structural entries with no recorded reads).
 fn no_deps() -> Arc<[Key]> {
     Arc::from(Vec::new())
@@ -350,7 +400,7 @@ pub struct ResolveContext {
     /// access only ever *reads* the boxcar (lock-free indexing). All access goes
     /// through the `c_*` accessors, which never hold a lock across a nested
     /// resolve (re-entrancy-safe).
-    cache: boxcar::Vec<RwLock<HashMap<usize, Entry>>>,
+    cache: boxcar::Vec<RwLock<NodeMap>>,
 
     /// Cached line assignments: computed once per (parent, line-breaking params),
     /// reused by both `LineAggregate` and `LineItemAggregate`. Memo only — the
@@ -478,7 +528,7 @@ impl ResolveContext {
     // ever live across a nested `resolve` (which would re-enter and deadlock).
 
     /// The per-node lock for `node`, if its slot exists.
-    fn slot(&self, node: NodeId) -> Option<&RwLock<HashMap<usize, Entry>>> {
+    fn slot(&self, node: NodeId) -> Option<&RwLock<NodeMap>> {
         self.cache.get(node.0 as usize)
     }
 
@@ -489,7 +539,7 @@ impl ResolveContext {
     fn ensure_slot(&self, node: NodeId) {
         let idx = node.0 as usize;
         while self.cache.count() <= idx {
-            self.cache.push(RwLock::new(HashMap::default()));
+            self.cache.push(RwLock::new(NodeMap::default()));
         }
     }
 
@@ -497,7 +547,7 @@ impl ResolveContext {
     /// before any parallel resolution touches these nodes.
     pub fn ensure_capacity(&self, count: usize) {
         while self.cache.count() < count {
-            self.cache.push(RwLock::new(HashMap::default()));
+            self.cache.push(RwLock::new(NodeMap::default()));
         }
     }
 
