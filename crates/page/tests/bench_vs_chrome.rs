@@ -60,6 +60,22 @@ impl Subscriber for LayoutCollector {
                     .expect("lock")
                     .on_node_created(node, parent);
             }
+            DomBroadcast::RemoveNode { node, parent } => {
+                self.layout
+                    .lock()
+                    .expect("lock")
+                    .on_node_removed(node, parent);
+            }
+            DomBroadcast::MoveNode {
+                node,
+                old_parent,
+                new_parent,
+            } => {
+                self.layout
+                    .lock()
+                    .expect("lock")
+                    .on_node_moved(node, old_parent, new_parent);
+            }
         }
     }
 
@@ -161,6 +177,24 @@ struct ValorTiming {
     /// box (what the renderer does to rebuild the display list). Comparable to
     /// Chrome's forced reflow. `None` if `<body>` wasn't found.
     reflow: Option<std::time::Duration>,
+    /// Same global relayout as `reflow`, but re-pulling every node in parallel
+    /// (`resolve_nodes_parallel`). Shows the multi-core speedup. `None` if no
+    /// `<body>`.
+    reflow_par: Option<std::time::Duration>,
+    /// Per-iteration eager-push relayout for the GLOBAL case: toggle `<body>`
+    /// width via `push_property_change`, which recomputes the damaged dependents
+    /// directly and returns them. Time and average damage-set size. `None` if
+    /// `<body>` wasn't found.
+    push_full: Option<(std::time::Duration, f64)>,
+    /// Per-iteration eager-push relayout for the LOCALIZED case: toggle a deep
+    /// LEAF element's width via `push_property_change`. Time and average
+    /// damage-set size. `None` if no suitable leaf was found.
+    push_local: Option<(std::time::Duration, f64)>,
+    /// Per-iteration AFFINE-DELTA relayout: toggle the viewport WIDTH via
+    /// `resize_delta`, which updates viewport-dependent values by an affine
+    /// nudge (coefficient × Δviewport) instead of recomputing them. Time and
+    /// average damage-set size.
+    resize_delta: (std::time::Duration, f64),
     entries: usize,
 }
 
@@ -194,6 +228,10 @@ fn time_valor(html: &str) -> ValorTiming {
         .subscriptions()
         .add_subscriber(Box::new(CollectorSubscriber(collector.clone())));
 
+    // Eager-push tracking now lazily self-activates on the first
+    // `push_property_change` (it builds the reverse index in one pass from the
+    // deps already stored in every entry), so "V load" below is the untaxed cold
+    // load — the push columns build the index on first use.
     let _keep: &Styler = &page.styler;
 
     let t0 = Instant::now();
@@ -225,9 +263,110 @@ fn time_valor(html: &str) -> ValorTiming {
         t.elapsed() / ITERS
     });
 
+    // Parallel relayout: same global change, but re-pull every node's box in
+    // parallel (rayon) via `resolve_nodes_parallel`. The resolver is `&self`
+    // over a concurrent cache, so independent nodes resolve on multiple cores.
+    let all_ids: Vec<NodeId> = (0..node_count).map(NodeId).collect();
+    let reflow_par = body.map(|body| {
+        const ITERS: u32 = 10;
+        let t = Instant::now();
+        for i in 0..ITERS {
+            let prop = width_prop(800 - (i % 2) as i32 * 20);
+            page.db
+                .set_property(body, prop.clone(), rewrite_core::Specificity::INLINE);
+            {
+                let mut layout = collector.layout.lock().expect("lock");
+                layout.on_property_change(body, &prop);
+                layout.resolve_nodes_parallel(&all_ids);
+            }
+        }
+        t.elapsed() / ITERS
+    });
+
+    // Eager-push GLOBAL case: same change as the reflow above (toggle <body>
+    // width) but applied via `push_property_change`, which recomputes the
+    // damaged dependents directly and returns them — no whole-tree re-pull.
+    // Damage should be ~all nodes (a width change on <body> reflows everything).
+    let push_full = body.map(|body| {
+        const ITERS: u32 = 10;
+        let mut dmg_total = 0usize;
+        let t = Instant::now();
+        for i in 0..ITERS {
+            let prop = width_prop(800 - (i % 2) as i32 * 20);
+            page.db
+                .set_property(body, prop.clone(), rewrite_core::Specificity::INLINE);
+            let damaged = {
+                let mut layout = collector.layout.lock().expect("lock");
+                layout.push_property_change(body, &prop)
+            };
+            dmg_total += damaged.len();
+        }
+        let avg = t.elapsed() / ITERS;
+        (avg, dmg_total as f64 / ITERS as f64)
+    });
+
+    // Eager-push LOCALIZED case: find a DEEP LEAF element (an element node with
+    // no element children, picked from the end of the tree so it is as deep as
+    // possible) and toggle ITS width. The damage closure should be SMALL and the
+    // time MUCH less than the global relayout — targeted incremental update.
+    let leaf = (0..node_count).map(NodeId).rev().find(|n| {
+        let is_leaf_element = matches!(
+            page.tree.get_node(*n),
+            Some(rewrite_html::NodeData::Element { .. })
+        ) && page.tree.children(*n).all(|c| {
+            !matches!(
+                page.tree.get_node(c),
+                Some(rewrite_html::NodeData::Element { .. })
+            )
+        });
+        // Must be attached to the DOM for a property change to affect layout.
+        is_leaf_element && page.db.dom_parent(*n).is_some()
+    });
+    let push_local = leaf.map(|leaf| {
+        const ITERS: u32 = 10;
+        let mut dmg_total = 0usize;
+        let t = Instant::now();
+        for i in 0..ITERS {
+            let prop = width_prop(40 - (i % 2) as i32 * 10);
+            page.db
+                .set_property(leaf, prop.clone(), rewrite_core::Specificity::INLINE);
+            let damaged = {
+                let mut layout = collector.layout.lock().expect("lock");
+                layout.push_property_change(leaf, &prop)
+            };
+            dmg_total += damaged.len();
+        }
+        let avg = t.elapsed() / ITERS;
+        (avg, dmg_total as f64 / ITERS as f64)
+    });
+
+    // Affine-delta resize: toggle the viewport WIDTH via `resize_delta`. Each
+    // iteration applies the new viewport and pushes the change through the
+    // affine fast path, returning the damaged nodes. Averaged the same way as
+    // the other relayout columns.
+    let resize_delta = {
+        const ITERS: u32 = 10;
+        let mut dmg_total = 0usize;
+        let t = Instant::now();
+        for i in 0..ITERS {
+            let new_w = common::VIEWPORT_WIDTH - (i % 2) * 20;
+            let damaged = {
+                let mut layout = collector.layout.lock().expect("lock");
+                layout.resize_delta(new_w, common::VIEWPORT_HEIGHT)
+            };
+            dmg_total += damaged.len();
+        }
+        let avg = t.elapsed() / ITERS;
+        (avg, dmg_total as f64 / ITERS as f64)
+    };
+
     ValorTiming {
         load,
         reflow,
+        reflow_par,
+        push_full,
+        push_local,
+        resize_delta,
         entries,
     }
 }
@@ -310,10 +449,23 @@ fn bench_vs_chrome() {
     };
 
     println!(
-        "{:<14} {:>7} | {:>10} {:>11} {:>9} | {:>10} {:>12}",
-        "size", "nodes", "V load", "V relayout", "ent/node", "Chr goto", "Chr reflow"
+        "{:<14} {:>7} | {:>10} {:>11} {:>10} {:>9} | {:>11} {:>8} {:>12} {:>9} | {:>10} {:>9} | {:>10} {:>12}",
+        "size",
+        "nodes",
+        "V load",
+        "V relayout",
+        "V relay∥",
+        "ent/node",
+        "V push-full",
+        "dmg-full",
+        "V push-local",
+        "dmg-local",
+        "V delta",
+        "dmg-delta",
+        "Chr goto",
+        "Chr reflow",
     );
-    println!("{}", "-".repeat(78));
+    println!("{}", "-".repeat(135));
 
     // (label, html, node count)
     let mut cases: Vec<(String, String, usize)> = Vec::new();
@@ -340,13 +492,31 @@ fn bench_vs_chrome() {
         };
 
         let relayout_ms = v.reflow.map_or(f64::NAN, |d| d.as_secs_f64() * 1000.0);
+        let relayout_par_ms = v.reflow_par.map_or(f64::NAN, |d| d.as_secs_f64() * 1000.0);
+        let (push_full_ms, dmg_full) = v
+            .push_full
+            .map_or((f64::NAN, f64::NAN), |(d, n)| (d.as_secs_f64() * 1000.0, n));
+        let (push_local_ms, dmg_local) = v
+            .push_local
+            .map_or((f64::NAN, f64::NAN), |(d, n)| (d.as_secs_f64() * 1000.0, n));
+        let (delta_ms, dmg_delta) = (
+            v.resize_delta.0.as_secs_f64() * 1000.0,
+            v.resize_delta.1,
+        );
         println!(
-            "{:<14} {:>7} | {:>8.1}ms {:>9.2}ms {:>9.1} | {:>8.1}ms {:>10.2}ms",
+            "{:<14} {:>7} | {:>8.1}ms {:>9.2}ms {:>8.2}ms {:>9.1} | {:>9.2}ms {:>8.0} {:>10.3}ms {:>9.0} | {:>8.2}ms {:>9.0} | {:>8.1}ms {:>10.2}ms",
             label,
             nodes,
             v.load.as_secs_f64() * 1000.0,
             relayout_ms,
+            relayout_par_ms,
             v.entries as f64 / *nodes as f64,
+            push_full_ms,
+            dmg_full,
+            push_local_ms,
+            dmg_local,
+            delta_ms,
+            dmg_delta,
             goto_ms,
             reflow_ms,
         );
@@ -357,9 +527,57 @@ fn bench_vs_chrome() {
     }
 
     println!("\nNotes:");
-    println!("  * V load     = Valor parse + style + layout (full, from scratch).");
+    println!("  * V load     = Valor parse + style + layout (full, from scratch; parallel");
+    println!(
+        "                 finalize). Untaxed: push tracking lazily builds its reverse index"
+    );
+    println!("                 on first push, so the cold load pays nothing for it.");
+    println!(
+        "  * V relay∥   = same global relayout, re-pulled in parallel (rayon). Situational:"
+    );
+    println!(
+        "                 wins on independent-subtree (block) pages, ~even/slower on flex-"
+    );
+    println!("                 heavy pages (redundant shared-ancestor compute); formatting-");
+    println!("                 context-aware scheduling is the next step.");
     println!(
         "  * V relayout = toggle <body> width, then re-pull every node's box (per iteration)."
+    );
+    println!(
+        "  * V push-full  = toggle <body> width via push_property_change (eager push: recompute"
+    );
+    println!(
+        "                   the damaged dependents directly, no whole-tree re-pull) per iteration."
+    );
+    println!("  * dmg-full     = avg # nodes whose layout actually moved for the push-full change");
+    println!("                   (~all nodes: a <body> width change reflows the whole page).");
+    println!(
+        "  * V push-local = toggle a DEEP LEAF element's width via push_property_change per iter."
+    );
+    println!(
+        "  * dmg-local    = avg # nodes damaged by the leaf change (SMALL: only the leaf and the"
+    );
+    println!(
+        "                   ancestors whose size depends on it), so push-local is far cheaper."
+    );
+    println!("                   dmg-local can be 0 for an auto-width block leaf (R-* pages): its");
+    println!(
+        "                   width resolves from the containing block and never reads the leaf's"
+    );
+    println!(
+        "                   own explicit width, so nothing depends on the anchor that changed."
+    );
+    println!(
+        "  * V delta    = toggle the viewport WIDTH via resize_delta (AFFINE fast path): each"
+    );
+    println!(
+        "                 viewport-dependent value is bumped by coefficient*Δviewport instead of"
+    );
+    println!(
+        "                 recomputed where provably linear; the rest fall back to a full validate."
+    );
+    println!(
+        "  * dmg-delta  = avg # nodes whose layout actually moved for the viewport-width delta."
     );
     println!(
         "  * Chr goto   = navigation + parse + first layout (gross; includes process overhead)."

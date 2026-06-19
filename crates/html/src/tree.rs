@@ -1,8 +1,10 @@
 //! DOM tree structure using boxcar::Vec with atomic relationships.
 
 use crate::types::{DomUpdate, NodeData};
-use lasso::ThreadedRodeo;
+use dashmap::{DashMap, DashSet};
+use lasso::{Spur, ThreadedRodeo};
 use rewrite_core::NodeId;
+use rustc_hash::FxBuildHasher;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -31,6 +33,37 @@ pub struct DomTree {
     pub nodes: boxcar::Vec<NodeData>,
     pub relationships: boxcar::Vec<NodeRelationships>,
     pub interner: Arc<ThreadedRodeo>,
+    /// Post-parse attribute mutation overlay (simulates JS `setAttribute` /
+    /// `classList.add`). Keyed by `(node, interned attribute name)`; a present
+    /// entry shadows the parsed attribute value without mutating `NodeData`.
+    attr_overrides: DashMap<(NodeId, Spur), Box<str>, FxBuildHasher>,
+    /// Tombstone set for incrementally-removed nodes. `boxcar::Vec` is
+    /// append-only and cannot truly delete a slot, so removal is modeled as a
+    /// tombstone: a removed node is filtered out of the *canonical* children
+    /// iteration ([`DomTree::children`]) — and therefore out of sibling
+    /// navigation, layout, and selector matching, all of which route through it
+    /// — so it disappears from its parent's child list everywhere at once.
+    /// Simulates JS `node.remove()` / `parent.removeChild(child)`.
+    removed: DashSet<NodeId, FxBuildHasher>,
+    /// Reparent overlay for incrementally-moved nodes (`node → new parent`).
+    /// `boxcar::Vec` relationships are append-only, so a move is modeled as an
+    /// override analogous to `removed`/`attr_overrides`: a present entry shadows
+    /// the node's original parent without mutating `relationships`. The two
+    /// chokepoints honor it so the move is consistent for layout AND selector
+    /// matching: [`DomTree::parent`] returns the override, and
+    /// [`DomTree::children`] drops nodes reparented *away* (via the original
+    /// linked-list walk) and appends nodes reparented *in* (after the original
+    /// children — append order; exact sibling order among moved-in nodes is not
+    /// preserved). Simulates JS `newParent.appendChild(node)` reparenting.
+    reparent: DashMap<NodeId, NodeId, FxBuildHasher>,
+    /// Fast-path flags: true once any node has been removed / reparented. The
+    /// overwhelmingly common case is no structural mutation, where `children`,
+    /// `parent`, and sibling navigation must NOT pay for a `removed`/`reparent`
+    /// DashMap probe (or a `reparented_in` scan + `Vec` alloc) on the hot tree-
+    /// traversal path. These let those paths stay a pure linked-list walk until
+    /// a mutation actually happens.
+    has_removed: std::sync::atomic::AtomicBool,
+    has_reparented: std::sync::atomic::AtomicBool,
 }
 
 impl DomTree {
@@ -39,7 +72,100 @@ impl DomTree {
             nodes: boxcar::Vec::new(),
             relationships: boxcar::Vec::new(),
             interner,
+            attr_overrides: DashMap::with_hasher(FxBuildHasher),
+            removed: DashSet::with_hasher(FxBuildHasher),
+            reparent: DashMap::with_hasher(FxBuildHasher),
+            has_removed: std::sync::atomic::AtomicBool::new(false),
+            has_reparented: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Whether any structural mutation (removal or reparent) has occurred — the
+    /// child-listing / sibling / parent paths use this to skip overlay probes.
+    #[inline]
+    fn structurally_mutated(&self) -> bool {
+        self.has_removed.load(Ordering::Relaxed) || self.has_reparented.load(Ordering::Relaxed)
+    }
+
+    /// Tombstone a node, removing it from its parent's child list everywhere
+    /// (layout, sibling navigation, selector matching). Simulates JS
+    /// `node.remove()`. The slot in `nodes`/`relationships` is left in place
+    /// (boxcar is append-only); the node simply stops appearing in any
+    /// canonical children iteration.
+    pub fn remove_node(&self, node: NodeId) {
+        self.removed.insert(node);
+        self.has_removed.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether `node` has been tombstoned by [`DomTree::remove_node`].
+    pub fn is_removed(&self, node: NodeId) -> bool {
+        self.removed.contains(&node)
+    }
+
+    /// Reparent `node` under `new_parent`, moving it from its old parent's child
+    /// list to `new_parent`'s — the structural-axis counterpart to
+    /// [`DomTree::remove_node`]. Simulates JS `newParent.appendChild(node)`.
+    /// The slots in `nodes`/`relationships` are untouched (boxcar is
+    /// append-only); the move is recorded as an override consulted by the same
+    /// chokepoints the tombstone filters: [`DomTree::parent`] returns
+    /// `new_parent`, and [`DomTree::children`] drops `node` from its old parent's
+    /// walk while appending it to `new_parent`'s (after the original children).
+    pub fn move_node(&self, node: NodeId, new_parent: NodeId) {
+        self.reparent.insert(node, new_parent);
+        self.has_reparented.store(true, Ordering::Relaxed);
+    }
+
+    /// The effective parent of `node`, honoring the reparent overlay: the
+    /// override if [`DomTree::move_node`] moved `node`, else its original parent.
+    pub fn effective_parent(&self, node: NodeId) -> Option<NodeId> {
+        if self.has_reparented.load(Ordering::Relaxed)
+            && let Some(p) = self.reparent.get(&node)
+        {
+            return Some(*p);
+        }
+        self.original_parent(node)
+    }
+
+    /// Nodes reparented *into* `parent` by [`DomTree::move_node`] (excluding
+    /// removed ones), in append order. Empty for most parents.
+    fn reparented_in(&self, parent: NodeId) -> Vec<NodeId> {
+        // No move has happened: skip the whole-map scan + allocation entirely.
+        if !self.has_reparented.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        self.reparent
+            .iter()
+            .filter(|e| *e.value() == parent && !self.is_removed(*e.key()))
+            .map(|e| *e.key())
+            .collect()
+    }
+
+    /// Set (or override) an attribute on a node post-parse, simulating
+    /// JS `element.setAttribute(key, value)`. The override layer is consulted
+    /// by [`DomTree::node_attribute`] and never mutates `NodeData`.
+    pub fn set_attribute(&self, node: NodeId, key: &str, value: &str) {
+        let key = self.interner.get_or_intern(key);
+        self.attr_overrides.insert((node, key), value.into());
+    }
+
+    /// Replace the full class list on a node, simulating
+    /// `element.className = class_list` / `classList` mutations.
+    pub fn set_class(&self, node: NodeId, class_list: &str) {
+        self.set_attribute(node, "class", class_list);
+    }
+
+    /// Read an attribute for a node, consulting the post-parse override layer
+    /// first and falling back to the parsed `NodeData::Element` attributes.
+    /// Returns `None` for non-element nodes or absent attributes.
+    pub fn node_attribute(&self, node: NodeId, key: &str) -> Option<Box<str>> {
+        let key = self.interner.get(key)?;
+        if let Some(value) = self.attr_overrides.get(&(node, key)) {
+            return Some(value.clone());
+        }
+        let NodeData::Element { attributes, .. } = self.get_node(node)? else {
+            return None;
+        };
+        attributes.get(&key).cloned()
     }
 
     pub fn apply_update(&self, update: DomUpdate) -> NodeId {
@@ -63,8 +189,23 @@ impl DomTree {
         }
     }
 
-    /// Get the parent of a node, if it has one.
+    /// Get the parent of a node, if it has one. Honors the reparent overlay
+    /// (the single parent-lookup chokepoint), so a moved node reports its new
+    /// parent everywhere at once — layout, sibling navigation, selector matching.
     pub fn parent(&self, node: NodeId) -> Option<NodeId> {
+        if self.has_reparented.load(Ordering::Relaxed)
+            && let Some(p) = self.reparent.get(&node)
+        {
+            return Some(*p);
+        }
+        self.original_parent(node)
+    }
+
+    /// The raw parent stored in `relationships`, ignoring the reparent overlay.
+    /// Used by [`DomTree::children`] to walk a parent's *original* child list
+    /// (the overlay is applied on top: away-moved children are filtered, in-moved
+    /// children appended).
+    fn original_parent(&self, node: NodeId) -> Option<NodeId> {
         let parent_id = self.relationships[node.0 as usize]
             .parent
             .load(Ordering::Acquire);
@@ -100,10 +241,30 @@ impl DomTree {
     }
 
     /// Iterate over all children of a node.
+    ///
+    /// The reparent overlay is applied here (the child-listing chokepoint):
+    /// nodes moved *away* from `node` are skipped during the linked-list walk,
+    /// and nodes moved *in* to `node` are yielded **first**, before the original
+    /// children. `children()` yields *reverse* DOM order (last-appended first,
+    /// from the prepend-to-head linked list), and a reparented-in node is
+    /// logically the newest child (DOM-last), so it leads the iterator — placing
+    /// it last in DOM order, after the original children. This keeps sibling
+    /// navigation (`prev_siblings`/`next_siblings`, which key off this ordering)
+    /// and block flow consistent: a moved-in node flows after the existing ones.
+    /// Exact sibling order *among* multiple moved-in nodes is append order and
+    /// not otherwise specified. Tombstoned (removed) nodes are filtered as before.
     pub fn children(&self, node: NodeId) -> ChildrenIter<'_> {
         ChildrenIter {
             tree: self,
             current: self.first_child(node),
+            // Snapshot the reparented-in set so iteration is stable. Empty (no
+            // allocation churn) for the overwhelmingly common no-move case.
+            reparented_in: self.reparented_in(node),
+            in_index: 0,
+            // Snapshot once: when no structural mutation has occurred, `next`
+            // skips the per-node removed/reparent DashMap probes and is a pure
+            // linked-list walk.
+            filtered: self.structurally_mutated(),
         }
     }
 
@@ -185,15 +346,50 @@ impl DomTree {
 pub struct ChildrenIter<'a> {
     tree: &'a DomTree,
     current: Option<NodeId>,
+    /// Nodes reparented *into* this parent, yielded after the original list.
+    reparented_in: Vec<NodeId>,
+    /// Cursor into `reparented_in` once the original walk is exhausted.
+    in_index: usize,
+    /// Whether any removal/reparent has occurred (snapshot). When false, `next`
+    /// skips the overlay probes — a pure linked-list walk.
+    filtered: bool,
 }
 
 impl Iterator for ChildrenIter<'_> {
     type Item = NodeId;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let node = self.current?;
-        self.current = self.tree.next_sibling(node);
-        Some(node)
+        // Reparented-in nodes lead (they are the newest children — DOM-last —
+        // and `children()` yields reverse-DOM order, last-appended first).
+        if self.in_index < self.reparented_in.len() {
+            let node = self.reparented_in[self.in_index];
+            self.in_index += 1;
+            return Some(node);
+        }
+        // Fast path: no structural mutation has ever happened, so no node is
+        // removed or reparented — walk the original linked list with zero
+        // overlay probes (the common case for every page that doesn't mutate).
+        if !self.filtered {
+            let node = self.current?;
+            self.current = self.tree.next_sibling(node);
+            return Some(node);
+        }
+        // Canonical children walk + the tombstone/reparent chokepoint: skip any
+        // removed node OR any node reparented *away* from this parent, so it
+        // vanishes from this parent's child list for every consumer (layout,
+        // sibling navigation built on `children`, the selector matcher). A
+        // filtered first child or a filtered run of middle siblings is
+        // transparently stepped over.
+        loop {
+            let node = self.current?;
+            self.current = self.tree.next_sibling(node);
+            // `reparent` holding `node` means it was moved away from the parent
+            // whose original list we're walking — skip it (it now appears under
+            // its new parent's reparented-in lead instead).
+            if !self.tree.is_removed(node) && !self.tree.reparent.contains_key(&node) {
+                return Some(node);
+            }
+        }
     }
 }
 

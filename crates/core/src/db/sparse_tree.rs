@@ -183,6 +183,36 @@ impl SparseTree {
         }
     }
 
+    /// Remove a single property from a DOM node.
+    ///
+    /// Returns `true` if the property was present (and is now removed),
+    /// `false` if the node is absent from this tree or did not carry the
+    /// property. The node itself stays in the tree even if this was its
+    /// last property; after removal, reads fall back to the sparse default
+    /// (or, for inherited groups, an ancestor's value) because an absent
+    /// entry is exactly equivalent to "default".
+    pub fn remove_property(&self, node: NodeId, prop_id: &PropertyId<'static>) -> bool {
+        let Some(local) = self.local_id(node) else {
+            return false;
+        };
+        self.props[local.0 as usize].remove(prop_id).is_some()
+    }
+
+    /// Enumerate the `PropertyId`s currently set on a DOM node.
+    ///
+    /// Returns an empty `Vec` when the node is absent from this tree. The
+    /// keys are collected eagerly so no per-node map lock is held by the
+    /// caller while iterating.
+    pub fn property_ids(&self, node: NodeId) -> Vec<PropertyId<'static>> {
+        let Some(local) = self.local_id(node) else {
+            return Vec::new();
+        };
+        self.props[local.0 as usize]
+            .iter()
+            .map(|entry| entry.key().clone())
+            .collect()
+    }
+
     /// Get a property at a specific local ID.
     fn get_at_local(
         &self,

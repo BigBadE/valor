@@ -3,7 +3,6 @@
 //! This module matches lightningcss's parsed selectors directly against DOM elements,
 //! avoiding the need to re-parse selectors from strings.
 
-use lasso::Spur;
 use lightningcss::selector::{Component, PseudoClass, Selector, SelectorList};
 use parcel_selectors::attr::{
     AttrSelectorOperator, ParsedAttrSelectorOperation, ParsedCaseSensitivity,
@@ -71,7 +70,7 @@ fn find_next_element(tree: &DomTree, node_id: NodeId, combinator: Combinator) ->
 /// Match a single component against an element.
 fn matches_component(tree: &DomTree, node_id: NodeId, component: &Component<'_>) -> bool {
     let node = &tree.nodes[node_id.0 as usize];
-    let NodeData::Element { tag, attributes } = node else {
+    let NodeData::Element { tag, .. } = node else {
         return false;
     };
 
@@ -81,12 +80,12 @@ fn matches_component(tree: &DomTree, node_id: NodeId, component: &Component<'_>)
             tag_str.eq_ignore_ascii_case(local.name.0.as_ref())
         }
 
-        Component::ID(id) => attributes
-            .get(&tree.interner.get("id").unwrap_or(Spur::default()))
+        Component::ID(id) => tree
+            .node_attribute(node_id, "id")
             .is_some_and(|v| v.as_ref() == id.0.as_ref()),
 
-        Component::Class(class) => attributes
-            .get(&tree.interner.get("class").unwrap_or(Spur::default()))
+        Component::Class(class) => tree
+            .node_attribute(node_id, "class")
             .is_some_and(|v| v.split_whitespace().any(|c| c == class.0.as_ref())),
 
         Component::ExplicitUniversalType | Component::ExplicitAnyNamespace => true,
@@ -104,10 +103,7 @@ fn matches_component(tree: &DomTree, node_id: NodeId, component: &Component<'_>)
             } else {
                 local_name.0.as_ref()
             };
-            tree.interner
-                .get(name)
-                .and_then(|key| attributes.get(&key))
-                .is_some()
+            tree.node_attribute(node_id, name).is_some()
         }
 
         Component::AttributeInNoNamespace {
@@ -120,11 +116,7 @@ fn matches_component(tree: &DomTree, node_id: NodeId, component: &Component<'_>)
             if *never_matches {
                 return false;
             }
-            let Some(attr_value) = tree
-                .interner
-                .get(local_name.0.as_ref())
-                .and_then(|key| attributes.get(&key))
-            else {
+            let Some(attr_value) = tree.node_attribute(node_id, local_name.0.as_ref()) else {
                 return false;
             };
             match_attr_value(
@@ -142,11 +134,7 @@ fn matches_component(tree: &DomTree, node_id: NodeId, component: &Component<'_>)
             } else {
                 &attr.local_name
             };
-            let Some(attr_value) = tree
-                .interner
-                .get(local_name.0.as_ref())
-                .and_then(|key| attributes.get(&key))
-            else {
+            let Some(attr_value) = tree.node_attribute(node_id, local_name.0.as_ref()) else {
                 return matches!(attr.operation, ParsedAttrSelectorOperation::Exists);
             };
             match &attr.operation {

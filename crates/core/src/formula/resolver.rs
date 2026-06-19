@@ -20,8 +20,10 @@ use lightningcss::properties::{Property, PropertyId};
 // (cache, formulas, dep graph, dirty set). Profiling showed SipHash on these
 // keys dominated layout time; `FxHashMap`/`FxHashSet` cut it dramatically.
 use dashmap::DashMap;
-use rustc_hash::{FxBuildHasher, FxHashMap as HashMap};
+use rustc_hash::{FxBuildHasher, FxHashMap as HashMap, FxHashSet};
+use std::collections::VecDeque;
 use std::ptr::from_ref;
+use std::sync::Arc;
 
 /// A concurrent map specialized to fast integer-ish keys.
 type CMap<K, V> = DashMap<K, V, FxBuildHasher>;
@@ -115,10 +117,18 @@ const LINE_SENTINEL: usize = 53;
 /// touching the parent's own size/offset (so no child-offset cascade).
 pub const CHILDREN_SENTINEL: usize = 54;
 
+/// Sentinel anchoring the viewport width. `Formula::ViewportWidth` records a
+/// read of `(NodeId::ROOT, VIEWPORT_W_SENTINEL)` so a window resize that bumps
+/// just this one anchor invalidates exactly the formulas that read the viewport
+/// (root sizing, fixed-position offsets, `vw` units, containing-block fallback).
+const VIEWPORT_W_SENTINEL: usize = 55;
+/// Sentinel anchoring the viewport height (see [`VIEWPORT_W_SENTINEL`]).
+const VIEWPORT_H_SENTINEL: usize = 56;
+
 /// Highest sentinel id. Any second key component `<= SENTINEL_MAX` is a
 /// sentinel (a per-property / structural dependency anchor); anything larger
 /// is a real `&'static Formula` pointer.
-const SENTINEL_MAX: usize = CHILDREN_SENTINEL;
+const SENTINEL_MAX: usize = VIEWPORT_H_SENTINEL;
 
 /// High bit OR-ed into an imperative formula pointer to form a **batch key**
 /// `(container, imp_ptr | BATCH_BIT)`, kept distinct from the item-value key
@@ -148,9 +158,19 @@ type Revision = u64;
 ///   what makes unchanged subtrees O(1) to revalidate.
 struct Entry {
     value: Option<Subpixel>,
-    deps: smallvec::SmallVec<[Key; 8]>,
+    /// Forward dependencies: the keys this entry read while computing. Stored as
+    /// `Arc<[Key]>` so a validation snapshot clones a refcount, not the slice —
+    /// the green-check on a hot relayout reads these on every entry. Also makes
+    /// the entry small (one fat pointer vs an inline `[Key; 8]` buffer) and lets
+    /// identical dep-lists be interned in a later pass.
+    deps: Arc<[Key]>,
     changed_at: Revision,
     verified_at: Revision,
+}
+
+/// An empty dependency list (cold/structural entries with no recorded reads).
+fn no_deps() -> Arc<[Key]> {
+    Arc::from(Vec::new())
 }
 
 /// One in-progress force on the current thread: the entry being computed and
@@ -205,6 +225,21 @@ fn force_in_progress(key: Key) -> bool {
 /// `get_property`/`get_css_property`. No-op when not inside a force.
 pub fn record_css_read(node: NodeId, prop_id: &PropertyId<'static>) {
     record_dep((node, css_sentinel(prop_id)));
+}
+
+/// Record that the current force depends on the viewport WIDTH. Called from the
+/// styler when a value falls back to the viewport through a path that isn't the
+/// `Formula::ViewportWidth` variant (e.g. a `%` resolved against an auto-width
+/// containing block, which bottoms out at the viewport). Without this the
+/// dependency graph would miss that read and a resize would not invalidate it.
+pub fn record_viewport_width_read() {
+    record_dep((NodeId::ROOT, VIEWPORT_W_SENTINEL));
+}
+
+/// Record that the current force depends on the viewport HEIGHT (see
+/// [`record_viewport_width_read`]).
+pub fn record_viewport_height_read() {
+    record_dep((NodeId::ROOT, VIEWPORT_H_SENTINEL));
 }
 
 /// Trait for the interface the resolver needs from a styler.
@@ -299,8 +334,12 @@ pub type StylerFactory = Box<dyn Fn(NodeId) -> Box<dyn StylerAccess> + Send + Sy
 /// Inputs (CSS properties, child sets) bump the `current` revision when they
 /// change; nothing recomputes eagerly. On the next read, an entry is reused if
 /// `verified_at == current`, else revalidated by walking its deps — recomputing
-/// only when a dependency actually changed (equality cutoff). There is no dirty
-/// queue and no reverse-dependency graph.
+/// only when a dependency actually changed (equality cutoff).
+///
+/// A reverse-dependency map and damage set are maintained alongside the lazy
+/// pull: [`Self::push_recompute`] uses them to drive an eager push (recompute a
+/// changed input's dependents directly) and report which nodes moved, while the
+/// default read path stays pull-based.
 pub struct ResolveContext {
     /// Memoized entries, grouped per node: `cache[node][formula_ptr] = Entry`.
     /// Nesting by `NodeId` keeps a node's ~dozens of entries in one inner map
@@ -323,6 +362,27 @@ pub struct ResolveContext {
     /// key `(node, css_sentinel(prop) | CHILDREN_SENTINEL | …)`. Absent = never
     /// changed (revision 0). Bumped by the host on a property / child-set change.
     input_changed: CMap<Key, Revision>,
+
+    /// Reverse dependency edges: `dep -> {entries that read dep}`. Mirrors every
+    /// forward dep recorded in `compute`/`validate_*`. Lets [`Self::push_recompute`]
+    /// walk *outward* from a changed input to its dependents (eager push) instead
+    /// of discovering them by green-checking every node (lazy pull). Edges are
+    /// over-approximate (stale edges from a prior dep-set are never pruned), which
+    /// only costs extra green-checks, never correctness.
+    reverse_deps: CMap<Key, Vec<Key>>,
+
+    /// Nodes whose computed layout value actually changed since the last
+    /// [`Self::drain_damage`]. Populated by `compute` at the equality cutoff, so
+    /// it is complete by construction for whatever was resolved. The renderer
+    /// drains it to repaint only what moved instead of re-reading every node.
+    damage: CMap<NodeId, ()>,
+
+    /// Whether the reverse index + damage set are live. Starts false so cold
+    /// load pays nothing; flips true the first time `push_recompute` is called
+    /// (it builds the reverse index in one pass from the deps already stored in
+    /// every entry) or when [`Self::enable_dep_tracking`] pre-builds it. Once
+    /// live, `compute` maintains edges/damage incrementally.
+    track_deps: std::sync::atomic::AtomicBool,
 
     /// The current revision. Incremented once per externally-applied change.
     current: std::sync::atomic::AtomicU64,
@@ -352,6 +412,9 @@ impl ResolveContext {
             line_cache: CMap::default(),
             batch_cache: CMap::default(),
             input_changed: CMap::default(),
+            reverse_deps: CMap::default(),
+            damage: CMap::default(),
+            track_deps: std::sync::atomic::AtomicBool::new(false),
             // Start at revision 1 so freshly-computed entries (verified_at = 1)
             // sit above the default input revision (0); an unchanged input never
             // looks newer than the entries that read it during the load pass.
@@ -419,20 +482,13 @@ impl ResolveContext {
     }
 
     /// A copy of `key`'s entry bookkeeping (value, deps, revisions), if present.
-    fn c_snapshot(
-        &self,
-        key: Key,
-    ) -> Option<(
-        Option<Subpixel>,
-        smallvec::SmallVec<[Key; 8]>,
-        Revision,
-        Revision,
-    )> {
+    fn c_snapshot(&self, key: Key) -> Option<(Option<Subpixel>, Arc<[Key]>, Revision, Revision)> {
         self.cache.get(&key.0).and_then(|row| {
             row.get(&key.1).map(|entry| {
                 (
                     entry.value,
-                    entry.deps.clone(),
+                    // Cheap: clones the `Arc` refcount, not the dep slice.
+                    Arc::clone(&entry.deps),
                     entry.changed_at,
                     entry.verified_at,
                 )
@@ -477,6 +533,355 @@ impl ResolveContext {
         for &anchor in anchors {
             self.input_changed.insert(anchor, next);
         }
+    }
+
+    /// Drop all cached state for a node that was removed from the DOM: its cache
+    /// entries, its input anchors, and any pending damage. Stale reverse edges
+    /// pointing at it are left in place — harmless, since a removed node is
+    /// filtered from its parent's children and never read again.
+    pub fn purge_node(&self, node: NodeId) {
+        self.cache.remove(&node);
+        self.damage.remove(&node);
+        self.input_changed.retain(|key, _| key.0 != node);
+    }
+
+    /// Drain the set of nodes whose computed layout changed since the last call.
+    /// The renderer reads this to repaint only what moved instead of re-reading
+    /// every node. Clears the set.
+    pub fn drain_damage(&self) -> Vec<NodeId> {
+        let nodes: Vec<NodeId> = self.damage.iter().map(|e| *e.key()).collect();
+        self.damage.clear();
+        nodes
+    }
+
+    /// **Eager push.** Apply an input change and then recompute its dependents by
+    /// walking the reverse-dependency closure (breadth-first, pruned at the
+    /// equality cutoff), rather than waiting for a lazy pull to discover them.
+    /// Returns the nodes whose layout actually changed (drained damage).
+    ///
+    /// This is glitch-free without a height-ordered queue: validating an entry
+    /// (`maybe_changed_at`) validates its own deps first, so a dependent never
+    /// reads a half-updated input. The reverse edges only decide *what to visit*.
+    pub fn push_recompute(&self, anchors: &[Key]) -> Vec<NodeId> {
+        // Build the reverse index lazily the first time push is used, from the
+        // forward deps already stored in every entry — so cold load paid nothing
+        // and tracking is effectively always-on without a caller opt-in.
+        if !self.track_deps.load(std::sync::atomic::Ordering::Relaxed) {
+            self.build_reverse_index();
+            self.track_deps
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let next = self
+            .current
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
+        for &anchor in anchors {
+            self.input_changed.insert(anchor, next);
+            // Seed damage with the directly-changed node itself. Its own box may
+            // be resolved *inline* (leaf `CssValue` reads materialize no entry,
+            // so they carry no reverse edge), in which case the closure walk
+            // below would never reach it. Marking it here keeps the damage list
+            // complete — a superset is safe for a repaint signal.
+            self.damage.insert(anchor.0, ());
+        }
+
+        let mut visited: FxHashSet<Key> = FxHashSet::default();
+        let mut queue: VecDeque<Key> = VecDeque::new();
+        for &anchor in anchors {
+            if let Some(deps) = self.reverse_deps.get(&anchor) {
+                for &dependent in deps.iter() {
+                    if visited.insert(dependent) {
+                        queue.push_back(dependent);
+                    }
+                }
+            }
+        }
+
+        while let Some(key) = queue.pop_front() {
+            // Validates (and recomputes if stale) `key`, returning the revision
+            // at which it last changed. Only propagate outward when it actually
+            // moved this revision — the equality cutoff prunes the wavefront.
+            if self.maybe_changed_at(key) == next {
+                if let Some(deps) = self.reverse_deps.get(&key) {
+                    for &dependent in deps.iter() {
+                        if visited.insert(dependent) {
+                            queue.push_back(dependent);
+                        }
+                    }
+                }
+            }
+        }
+
+        self.drain_damage()
+    }
+
+    /// Set the viewport fields directly (without invalidating). Used by the
+    /// affine-delta resize path, which applies the new viewport value first
+    /// (so any fallback recompute reads the correct viewport) and then drives
+    /// the delta through [`Self::push_delta`].
+    pub fn set_viewport_fields(&mut self, viewport_width: u32, viewport_height: u32) {
+        self.viewport_width = viewport_width;
+        self.viewport_height = viewport_height;
+    }
+
+    /// The partial derivative ∂(formula value)/∂(value of `input`), as an `f32`,
+    /// or `None` if the formula is not *provably* affine in `input` (the caller
+    /// must then fall back to a full recompute).
+    ///
+    /// "Affine" means the formula's value is `a * input + b` over the region
+    /// around the current inputs, with `a` the returned coefficient and `b`
+    /// constant w.r.t. `input`. Only the cases that are exactly linear are
+    /// admitted; anything that could clamp (`Max`/`Min`), multiply two
+    /// input-dependent terms, or read a value through an opaque unit conversion
+    /// that *might* depend on `input` returns `None`. This is the correctness
+    /// crux of the delta fast path: a wrong coefficient silently corrupts
+    /// layout, so every uncertain case is `None` (recompute) rather than a guess.
+    ///
+    /// `self.resolve(...)` calls here read the *cached, pre-delta* operand
+    /// values; they are only made for operands whose coefficient is `0.0` (i.e.
+    /// input-independent), so their value is stable across the delta.
+    fn delta_coefficient(
+        &self,
+        formula: &'static Formula,
+        node: NodeId,
+        styler: &dyn StylerAccess,
+        input: Key,
+    ) -> Option<f32> {
+        match formula {
+            Formula::Constant(_) => Some(0.0),
+            Formula::ViewportWidth => Some(if input == (NodeId::ROOT, VIEWPORT_W_SENTINEL) {
+                1.0
+            } else {
+                0.0
+            }),
+            Formula::ViewportHeight => Some(if input == (NodeId::ROOT, VIEWPORT_H_SENTINEL) {
+                1.0
+            } else {
+                0.0
+            }),
+            Formula::BinOp(Operation::Add, l, r) => {
+                let cl = self.delta_coefficient(l, node, styler, input)?;
+                let cr = self.delta_coefficient(r, node, styler, input)?;
+                Some(cl + cr)
+            }
+            Formula::BinOp(Operation::Sub, l, r) => {
+                let cl = self.delta_coefficient(l, node, styler, input)?;
+                let cr = self.delta_coefficient(r, node, styler, input)?;
+                Some(cl - cr)
+            }
+            Formula::BinOp(Operation::Mul, l, r) => {
+                let cl = self.delta_coefficient(l, node, styler, input)?;
+                let cr = self.delta_coefficient(r, node, styler, input)?;
+                if cl == 0.0 {
+                    // l is input-independent: value scales r's coefficient by l.
+                    Some(self.resolve(l, node, styler)?.to_f32() * cr)
+                } else if cr == 0.0 {
+                    Some(self.resolve(r, node, styler)?.to_f32() * cl)
+                } else {
+                    // Product of two input-dependent terms is nonlinear.
+                    None
+                }
+            }
+            Formula::BinOp(Operation::Div, l, r) => {
+                let cl = self.delta_coefficient(l, node, styler, input)?;
+                let cr = self.delta_coefficient(r, node, styler, input)?;
+                if cr == 0.0 {
+                    let rv = self.resolve(r, node, styler)?.to_f32();
+                    if rv == 0.0 { None } else { Some(cl / rv) }
+                } else {
+                    // input appears in the divisor — nonlinear.
+                    None
+                }
+            }
+            // Max/Min are the clamp boundary: the derivative flips across the
+            // crossover, so a delta can carry the value past it incorrectly.
+            Formula::BinOp(Operation::Max | Operation::Min, _, _) => None,
+            Formula::Related(rel, query) => {
+                let t = styler.related(*rel);
+                let f = query(t.as_ref())?;
+                self.delta_coefficient(f, t.node_id(), t.as_ref(), input)
+            }
+            Formula::Aggregate(Aggregation::Sum, list) => {
+                let FormulaList::Related(rel, query) = list;
+                let query = *query;
+                let mut total = 0.0_f32;
+                let mut ok = true;
+                styler.for_each_related(*rel, &mut |child| {
+                    if !ok {
+                        return;
+                    }
+                    if let Some(f) = query(child) {
+                        match self.delta_coefficient(f, child.node_id(), child, input) {
+                            Some(c) => total += c,
+                            None => ok = false,
+                        }
+                    }
+                });
+                if ok { Some(total) } else { None }
+            }
+            // Only Sum aggregation is affine; Max/Min clamp, Count/Average are
+            // not linear in a single child's value the way we model deltas.
+            Formula::Aggregate(_, _) => None,
+            // Leaf CSS read: its resolved value may depend on `input` through an
+            // opaque unit conversion (%, vw, em, …) inside `get_property`. Only
+            // return 0.0 when we can CONFIRM the value is viewport/containing-
+            // block/font INDEPENDENT — absent (⇒ absolute-length default) or an
+            // explicit absolute px length. Otherwise None (conservative).
+            Formula::CssValue(p) | Formula::CssValueOrDefault(p, _) => {
+                match styler.get_css_property(p) {
+                    // Absent: falls back to the default, an absolute length.
+                    None => Some(0.0),
+                    Some(prop) => {
+                        if property_is_absolute_length(&prop) {
+                            Some(0.0)
+                        } else {
+                            None
+                        }
+                    }
+                }
+            }
+            // Everything else: opaque to the affine analysis, recompute.
+            Formula::InlineMeasure(_, _)
+            | Formula::LineAggregate(_)
+            | Formula::LineItemAggregate(_)
+            | Formula::PrevLinesAggregate(_)
+            | Formula::Imperative(_)
+            | Formula::Compute(_) => None,
+        }
+    }
+
+    /// **Affine eager push.** Like [`Self::push_recompute`], but for an input
+    /// whose numeric value changed by a known `delta`, it tries to update each
+    /// dependent entry by `coeff * delta` (where `coeff` is its provable partial
+    /// derivative from [`Self::delta_coefficient`]) instead of recomputing it.
+    /// Entries that are not provably affine fall back to the full validate path.
+    ///
+    /// Contract (mirrors `push_recompute`): this bumps the revision and stamps
+    /// `anchor` itself. The caller must have already applied the *actual* input
+    /// change to the underlying source (e.g. set the viewport field) so that any
+    /// fallback recompute reads the new value — see
+    /// [`Self::set_viewport_fields`] and the renderer's `resize_delta`.
+    pub fn push_delta(&self, anchor: Key, delta: f32) -> Vec<NodeId> {
+        // Lazily build the reverse index, exactly like push_recompute.
+        if !self.track_deps.load(std::sync::atomic::Ordering::Relaxed) {
+            self.build_reverse_index();
+            self.track_deps
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let next = self
+            .current
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
+        self.input_changed.insert(anchor, next);
+        // Seed damage with the directly-changed node (same rationale as push).
+        self.damage.insert(anchor.0, ());
+
+        let mut visited: FxHashSet<Key> = FxHashSet::default();
+        let mut queue: VecDeque<Key> = VecDeque::new();
+        if let Some(deps) = self.reverse_deps.get(&anchor) {
+            for &dependent in deps.iter() {
+                if visited.insert(dependent) {
+                    queue.push_back(dependent);
+                }
+            }
+        }
+
+        while let Some(key) = queue.pop_front() {
+            let (node, ptr) = key;
+            // Only real-formula entries can take the affine path; sentinel /
+            // batch / line keys go through the ordinary validate path.
+            let changed = if ptr > SENTINEL_MAX && ptr & BATCH_BIT == 0 {
+                self.push_delta_entry(key, node, ptr, anchor, delta, next)
+            } else {
+                self.maybe_changed_at(key) == next
+            };
+            if changed {
+                if let Some(deps) = self.reverse_deps.get(&key) {
+                    for &dependent in deps.iter() {
+                        if visited.insert(dependent) {
+                            queue.push_back(dependent);
+                        }
+                    }
+                }
+            }
+        }
+
+        self.drain_damage()
+    }
+
+    /// Try the affine fast path for one formula-entry `key`. Returns whether the
+    /// entry's value changed at revision `next` (so the caller propagates to its
+    /// dependents). On an affine hit, the value is bumped by `coeff * delta` and
+    /// the entry is re-inserted KEEPING its old deps (the dependency structure is
+    /// unchanged by an affine input nudge). On a miss, falls back to the full
+    /// validate/recompute (`maybe_changed_at`).
+    fn push_delta_entry(
+        &self,
+        key: Key,
+        node: NodeId,
+        ptr: usize,
+        anchor: Key,
+        delta: f32,
+        next: Revision,
+    ) -> bool {
+        let Some((old_value, old_deps, old_changed, _old_verified)) = self.c_snapshot(key) else {
+            // No entry yet — fall back (it will be computed fresh).
+            return self.maybe_changed_at(key) == next;
+        };
+
+        // SAFETY: a formula-pointer key (> SENTINEL_MAX, no BATCH_BIT) is the
+        // address of the `&'static Formula` it was resolved for — the same
+        // deref `compute` performs to recover a formula from its key.
+        let formula = unsafe { &*(ptr as *const Formula) };
+        let styler = (self.factory)(node);
+
+        match self.delta_coefficient(formula, node, styler.as_ref(), anchor) {
+            Some(coeff) => {
+                let new_value = old_value.map(|v| v + Subpixel::from_f32(coeff * delta));
+                let changed = new_value != old_value;
+                let changed_at = if changed { next } else { old_changed };
+                self.c_insert(
+                    key,
+                    Entry {
+                        value: new_value,
+                        deps: old_deps,
+                        changed_at,
+                        verified_at: next,
+                    },
+                );
+                if changed {
+                    self.damage.insert(node, ());
+                }
+                changed
+            }
+            None => {
+                // Not provably affine: full validate/recompute. (`maybe_changed_at`
+                // recomputes against the already-applied input and marks damage.)
+                self.maybe_changed_at(key) == next
+            }
+        }
+    }
+
+    /// Change the viewport and invalidate exactly the formulas that read it
+    /// (root sizing, `vw`/`vh`, fixed offsets, containing-block fallback).
+    pub fn resize(&mut self, viewport_width: u32, viewport_height: u32) {
+        self.viewport_width = viewport_width;
+        self.viewport_height = viewport_height;
+        self.invalidate_inputs(&[
+            (NodeId::ROOT, VIEWPORT_W_SENTINEL),
+            (NodeId::ROOT, VIEWPORT_H_SENTINEL),
+        ]);
+    }
+
+    /// The dependency anchor for viewport width (invalidate to refresh every
+    /// formula that read it). Paired with [`Self::resize`].
+    pub fn viewport_width_key() -> Key {
+        (NodeId::ROOT, VIEWPORT_W_SENTINEL)
+    }
+
+    /// The dependency anchor for viewport height (see [`Self::viewport_width_key`]).
+    pub fn viewport_height_key() -> Key {
+        (NodeId::ROOT, VIEWPORT_H_SENTINEL)
     }
 
     /// Record that the current reader depends on the set of children that a
@@ -593,7 +998,7 @@ impl ResolveContext {
             // Green check: reuse the cached value unless some dependency has
             // changed since we last verified this entry.
             let mut stale = false;
-            for dep in &deps {
+            for dep in deps.iter() {
                 if self.maybe_changed_at(*dep) > verified_at {
                     stale = true;
                     break;
@@ -672,16 +1077,66 @@ impl ResolveContext {
             Some((old_value, old_changed)) if old_value == value => old_changed,
             _ => cur,
         };
+        self.add_reverse_edges(key, &reads);
         self.c_insert(
             key,
             Entry {
                 value,
-                deps: reads,
+                deps: Arc::from(reads.as_slice()),
                 changed_at,
                 verified_at: cur,
             },
         );
+        // Damage: a real-formula entry (not a sentinel/batch anchor) whose value
+        // moved this revision marks its node for repaint. Complete by
+        // construction — anything resolved this revision that changed is here.
+        let (_, ptr) = key;
+        if self.track_deps.load(std::sync::atomic::Ordering::Relaxed)
+            && changed_at == cur
+            && ptr > SENTINEL_MAX
+            && ptr & BATCH_BIT == 0
+        {
+            self.damage.insert(node, ());
+        }
         value
+    }
+
+    /// Mirror an entry's forward deps into the reverse-dependency map so a later
+    /// input change can push outward to `key`. Over-approximate by design: a
+    /// stale edge only costs an extra green-check, never a missed update.
+    fn add_reverse_edges(&self, key: Key, deps: &[Key]) {
+        if !self.track_deps.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        for &dep in deps {
+            self.reverse_deps.entry(dep).or_default().push(key);
+        }
+    }
+
+    /// Eagerly activate reverse-dependency + damage tracking. Optional: push
+    /// lazily activates on first use anyway. Useful to pre-build the index (from
+    /// whatever is already cached) so the first `push_recompute` isn't slowed.
+    /// Idempotent.
+    pub fn enable_dep_tracking(&self) {
+        self.build_reverse_index();
+        self.track_deps
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Rebuild the reverse-dependency map from the forward deps stored in every
+    /// cache entry — one pass over the cache. Cheap relative to layout, and only
+    /// run when incremental push is first needed, so cold load is untaxed.
+    fn build_reverse_index(&self) {
+        self.reverse_deps.clear();
+        for row in self.cache.iter() {
+            let node = *row.key();
+            for (&ptr, entry) in row.value().iter() {
+                let key = (node, ptr);
+                for &dep in entry.deps.iter() {
+                    self.reverse_deps.entry(dep).or_default().push(key);
+                }
+            }
+        }
     }
 
     /// Resolve a formula in the context of a different node.
@@ -716,8 +1171,14 @@ impl ResolveContext {
     ) -> Option<Subpixel> {
         match formula {
             Formula::Constant(value) => Some(*value),
-            Formula::ViewportWidth => Some(Subpixel::from_px(self.viewport_width as i32)),
-            Formula::ViewportHeight => Some(Subpixel::from_px(self.viewport_height as i32)),
+            Formula::ViewportWidth => {
+                record_dep((NodeId::ROOT, VIEWPORT_W_SENTINEL));
+                Some(Subpixel::from_px(self.viewport_width as i32))
+            }
+            Formula::ViewportHeight => {
+                record_dep((NodeId::ROOT, VIEWPORT_H_SENTINEL));
+                Some(Subpixel::from_px(self.viewport_height as i32))
+            }
             Formula::BinOp(oper, lhs, rhs) => {
                 let lhs_val = self.resolve(lhs, node, styler)?;
                 let rhs_val = self.resolve(rhs, node, styler)?;
@@ -823,7 +1284,7 @@ impl ResolveContext {
                 return;
             }
             let mut stale = false;
-            for dep in &deps {
+            for dep in deps.iter() {
                 if self.maybe_changed_at(*dep) > verified_at {
                     stale = true;
                     break;
@@ -880,11 +1341,12 @@ impl ResolveContext {
             _ => cur,
         };
         self.batch_cache.insert(bkey, new_map);
+        self.add_reverse_edges(bkey, &reads);
         self.c_insert(
             bkey,
             Entry {
                 value: None,
-                deps: reads,
+                deps: Arc::from(reads.as_slice()),
                 changed_at,
                 verified_at: cur,
             },
@@ -919,9 +1381,11 @@ impl ResolveContext {
             };
 
             if is_block {
-                let raw_width = current
-                    .get_property(&PropertyId::Width)
-                    .unwrap_or_else(|| Subpixel::from_px(self.viewport_width as i32));
+                let raw_width = current.get_property(&PropertyId::Width).unwrap_or_else(|| {
+                    // Fell back to the viewport: depend on it so a resize invalidates.
+                    record_dep((NodeId::ROOT, VIEWPORT_W_SENTINEL));
+                    Subpixel::from_px(self.viewport_width as i32)
+                });
                 let padding_left = current
                     .get_property(&PropertyId::PaddingLeft)
                     .unwrap_or(Subpixel::ZERO);
@@ -942,6 +1406,7 @@ impl ResolveContext {
             let parent = current.related(SingleRelationship::Parent);
             if parent.node_id() == current.node_id() {
                 // Reached the root without finding a block ancestor.
+                record_dep((NodeId::ROOT, VIEWPORT_W_SENTINEL));
                 return self.viewport_width as f32;
             }
             current = parent;
@@ -1114,6 +1579,13 @@ impl ResolveContext {
         // main-sizes, available width, gap) is captured as the anchor's deps.
         push_force(anchor);
 
+        // The line assignment partitions *this parent's children* by index, so
+        // it depends on the parent's child set: a child added / removed / moved
+        // (in or out) changes the index space and must drop the stale
+        // assignment. Without this the cached `lines` could index a child list
+        // of a different length (out-of-bounds) after a structural mutation.
+        record_dep((parent_node, CHILDREN_SENTINEL));
+
         let available = self
             .resolve(available_main, parent_node, parent_styler)
             .unwrap_or(Subpixel::from_px(self.viewport_width as i32))
@@ -1194,16 +1666,28 @@ impl ResolveContext {
         // anchor, so merge into (rather than replace) any existing deps.
         let reads = pop_force().map(|f| f.reads).unwrap_or_default();
         let cur = self.current();
+        self.add_reverse_edges(anchor, &reads);
         {
             let mut row = self.cache.entry(anchor.0).or_default();
-            let entry = row.entry(anchor.1).or_insert_with(|| Entry {
-                value: None,
-                deps: smallvec::SmallVec::new(),
-                changed_at: cur,
-                verified_at: cur,
-            });
-            entry.deps.extend(reads);
-            entry.verified_at = cur;
+            match row.get_mut(&anchor.1) {
+                // Merge into any existing assignment's deps (rebuilding the Arc,
+                // since it is shared-immutable) so several assignments under one
+                // anchor accumulate their inputs.
+                Some(entry) => {
+                    let mut merged: Vec<Key> = entry.deps.to_vec();
+                    merged.extend(reads.iter().copied());
+                    entry.deps = Arc::from(merged);
+                    entry.verified_at = cur;
+                }
+                None => {
+                    row.insert(anchor.1, Entry {
+                        value: None,
+                        deps: Arc::from(reads.as_slice()),
+                        changed_at: cur,
+                        verified_at: cur,
+                    });
+                }
+            }
         }
 
         lines
@@ -1224,7 +1708,7 @@ impl ResolveContext {
         }
 
         let mut stale = false;
-        for dep in &deps {
+        for dep in deps.iter() {
             if self.maybe_changed_at(*dep) > verified_at {
                 stale = true;
                 break;
@@ -1242,7 +1726,7 @@ impl ResolveContext {
             anchor,
             Entry {
                 value: None,
-                deps: smallvec::SmallVec::new(),
+                deps: no_deps(),
                 changed_at: cur,
                 verified_at: cur,
             },
@@ -1474,6 +1958,74 @@ impl ResolveContext {
 
         let result = aggregate_values(params.line_agg, &line_values);
         Some(result + total_line_gap)
+    }
+}
+
+/// Whether a `LengthValue` is an **absolute** length — one whose pixel value is
+/// independent of the viewport, the containing block, and any font metric. These
+/// are exactly the units the value resolver converts with a fixed factor (see
+/// `resolve_length`): px and the physical units. em/rem/lh (font-relative),
+/// vw/vh/vmin/… (viewport-relative), and the container-query units are NOT
+/// absolute, so a value in them may move when the delta's input moves.
+fn length_value_is_absolute(lv: &lightningcss::values::length::LengthValue) -> bool {
+    use lightningcss::values::length::LengthValue::{Cm, In, Mm, Pc, Pt, Px, Q};
+    matches!(lv, Px(_) | In(_) | Cm(_) | Mm(_) | Q(_) | Pt(_) | Pc(_))
+}
+
+/// Whether a raw box-model `Property`'s value is a confirmed absolute length
+/// (so a `CssValue`/`CssValueOrDefault` reading it cannot depend on the delta's
+/// input). Percentages, `auto`, `calc()`, font/viewport-relative units, and any
+/// property shape we don't explicitly recognize all return `false` — the
+/// conservative answer that makes the caller recompute rather than guess.
+fn property_is_absolute_length(prop: &Property<'static>) -> bool {
+    use lightningcss::properties::Property::{
+        BorderBottomWidth, BorderLeftWidth, BorderRightWidth, BorderTopWidth, Bottom, Height, Left,
+        MarginBottom, MarginLeft, MarginRight, MarginTop, MaxHeight, MaxWidth, MinHeight, MinWidth,
+        PaddingBottom, PaddingLeft, PaddingRight, PaddingTop, Right, Top, Width,
+    };
+    use lightningcss::properties::border::BorderSideWidth;
+    use lightningcss::properties::size::{MaxSize, Size};
+    use lightningcss::values::length::{Length, LengthPercentageOrAuto};
+    use lightningcss::values::percentage::DimensionPercentage;
+
+    fn dim_pct_is_absolute(
+        lp: &DimensionPercentage<lightningcss::values::length::LengthValue>,
+    ) -> bool {
+        match lp {
+            DimensionPercentage::Dimension(lv) => length_value_is_absolute(lv),
+            // Percentage depends on the containing block; calc() is opaque.
+            DimensionPercentage::Percentage(_) | DimensionPercentage::Calc(_) => false,
+        }
+    }
+    fn lpa_is_absolute(v: &LengthPercentageOrAuto) -> bool {
+        match v {
+            LengthPercentageOrAuto::LengthPercentage(lp) => dim_pct_is_absolute(lp),
+            LengthPercentageOrAuto::Auto => false,
+        }
+    }
+
+    match prop {
+        Width(Size::LengthPercentage(lp))
+        | MinWidth(Size::LengthPercentage(lp))
+        | Height(Size::LengthPercentage(lp))
+        | MinHeight(Size::LengthPercentage(lp)) => dim_pct_is_absolute(lp),
+        MaxWidth(MaxSize::LengthPercentage(lp)) | MaxHeight(MaxSize::LengthPercentage(lp)) => {
+            dim_pct_is_absolute(lp)
+        }
+        MarginTop(v) | MarginRight(v) | MarginBottom(v) | MarginLeft(v) | PaddingTop(v)
+        | PaddingRight(v) | PaddingBottom(v) | PaddingLeft(v) | Top(v) | Right(v) | Bottom(v)
+        | Left(v) => lpa_is_absolute(v),
+        BorderTopWidth(w) | BorderRightWidth(w) | BorderBottomWidth(w) | BorderLeftWidth(w) => {
+            match w {
+                BorderSideWidth::Length(Length::Value(lv)) => length_value_is_absolute(lv),
+                // Thin/Medium/Thick keywords resolve to fixed px — also absolute.
+                BorderSideWidth::Thin | BorderSideWidth::Medium | BorderSideWidth::Thick => true,
+                BorderSideWidth::Length(Length::Calc(_)) => false,
+            }
+        }
+        // Anything else (auto sizes, keyword sizes, non-box properties): not a
+        // confirmed absolute length.
+        _ => false,
     }
 }
 

@@ -37,6 +37,12 @@ pub struct LayoutState {
     ctx: ResolveContext,
     styler: Arc<Styler>,
     db: Arc<Database>,
+    /// Live viewport dimensions shared with the resolver's styler factory, so a
+    /// factory-built styler (used by validation-time recompute) always reads the
+    /// CURRENT viewport — not the value captured when the factory was created.
+    /// Updated by `resize`/`resize_delta` alongside the resolver's own fields.
+    factory_vw: Arc<AtomicU32>,
+    factory_vh: Arc<AtomicU32>,
     /// Nodes created during parsing, deferred until `finalize`, where the whole
     /// tree is pulled once. Deferring avoids resolving against partial sibling/
     /// descendant info while styles are still streaming in.
@@ -55,22 +61,29 @@ impl LayoutState {
         viewport_height: u32,
     ) -> Self {
         // The resolver builds stylers for arbitrary nodes (during validation)
-        // via this factory over the shared styler/db.
+        // via this factory over the shared styler/db. The factory reads the live
+        // viewport from shared atomics so a resize is reflected in recomputes.
+        let factory_vw = Arc::new(AtomicU32::new(viewport_width));
+        let factory_vh = Arc::new(AtomicU32::new(viewport_height));
         let factory_styler = styler.clone();
         let factory_db = db.clone();
+        let f_vw = factory_vw.clone();
+        let f_vh = factory_vh.clone();
         let factory: StylerFactory = Box::new(move |node| {
             Box::new(NodeStylerContext::new(
                 factory_styler.clone(),
                 factory_db.clone(),
                 node,
-                viewport_width,
-                viewport_height,
+                f_vw.load(Ordering::Relaxed),
+                f_vh.load(Ordering::Relaxed),
             ))
         });
         Self {
             ctx: ResolveContext::new(viewport_width, viewport_height, factory),
             styler,
             db,
+            factory_vw,
+            factory_vh,
             deferred: Vec::new(),
             finalized: false,
         }
@@ -195,42 +208,141 @@ impl LayoutState {
     /// including reads hidden in query functions (display/position) and the
     /// value resolver (em/rem/%) — and stops the moment a change is absorbed.
     pub fn on_property_change(&mut self, node: NodeId, property: &Property<'static>) {
-        // During parsing nothing is resolved (every node is deferred); the
-        // initial pull at `finalize` resolves the whole tree from final state,
-        // so pre-finalize property changes need no handling.
-        if !self.finalized {
-            return;
-        }
-
-        let prop_id = property.property_id();
-
-        // Fast gate: purely visual properties (colors, backgrounds, etc.)
-        // never feed a layout formula, so skip relayout entirely.
-        if !Self::affects_layout(&prop_id) {
-            return;
-        }
-
-        // Skip nodes not yet attached to the DOM.
-        if self.db.dom_parent(node).is_none() {
-            return;
-        }
-
         // Demand-driven invalidation: bump the resolver's revision and stamp the
         // changed input anchor(s). Nothing recomputes now — the next read
-        // revalidates and recomputes only what actually moved. Inherited
-        // properties also feed descendants' text/`em` reads, so stamp the same
-        // anchor on each descendant.
-        let mut anchors = vec![ResolveContext::css_key(node, &prop_id)];
-        if Self::is_inherited(&prop_id) {
+        // revalidates and recomputes only what actually moved.
+        if let Some(anchors) = self.layout_anchors(node, property) {
+            self.ctx.invalidate_inputs(&anchors);
+        }
+    }
+
+    /// Build the input anchors a property change invalidates, or `None` if the
+    /// change can't affect layout (pre-finalize, non-layout property, detached
+    /// node). Inherited properties also feed descendants' text/`em` reads, so
+    /// each descendant gets the same anchor.
+    fn layout_anchors(
+        &self,
+        node: NodeId,
+        property: &Property<'static>,
+    ) -> Option<Vec<(NodeId, usize)>> {
+        self.layout_anchors_for_prop(node, &property.property_id())
+    }
+
+    /// As [`Self::layout_anchors`] but from a bare `PropertyId` — used by
+    /// [`Self::on_property_removed`], where there is no `Property` value.
+    fn layout_anchors_for_prop(
+        &self,
+        node: NodeId,
+        prop_id: &PropertyId<'static>,
+    ) -> Option<Vec<(NodeId, usize)>> {
+        // During parsing nothing is resolved (every node is deferred); the
+        // initial pull at `finalize` resolves the whole tree from final state.
+        if !self.finalized {
+            return None;
+        }
+        // Fast gate: purely visual properties never feed a layout formula.
+        if !Self::affects_layout(prop_id) {
+            return None;
+        }
+        // Skip nodes not yet attached to the DOM.
+        if self.db.dom_parent(node).is_none() {
+            return None;
+        }
+        let mut anchors = vec![ResolveContext::css_key(node, prop_id)];
+        if Self::is_inherited(prop_id) {
             let mut subtree = Vec::new();
             self.collect_subtree(node, &mut subtree);
             anchors.extend(
                 subtree
                     .into_iter()
-                    .map(|d| ResolveContext::css_key(d, &prop_id)),
+                    .map(|d| ResolveContext::css_key(d, prop_id)),
             );
         }
-        self.ctx.invalidate_inputs(&anchors);
+        Some(anchors)
+    }
+
+    /// Handle a CSS property being *removed* from a node (incremental restyle
+    /// dropped a rule). Invalidates the same anchors as a change, so the next
+    /// read recomputes against the reverted (inherited / initial) value.
+    pub fn on_property_removed(&mut self, node: NodeId, prop_id: &PropertyId<'static>) {
+        if let Some(anchors) = self.layout_anchors_for_prop(node, prop_id) {
+            self.ctx.invalidate_inputs(&anchors);
+        }
+    }
+
+    /// Eager-push variant of [`Self::on_property_change`]: invalidate the change
+    /// and immediately recompute its dependents via the reverse-dependency
+    /// closure, returning the nodes whose layout actually moved. Lets a caller
+    /// (e.g. a JS `style.width` write) get the damaged set without re-pulling the
+    /// whole tree. Returns an empty vec when the change can't affect layout.
+    pub fn push_property_change(
+        &mut self,
+        node: NodeId,
+        property: &Property<'static>,
+    ) -> Vec<NodeId> {
+        match self.layout_anchors(node, property) {
+            Some(anchors) => self.ctx.push_recompute(&anchors),
+            None => Vec::new(),
+        }
+    }
+
+    /// Change the viewport and invalidate exactly the viewport-dependent
+    /// formulas (root sizing, `vw`/`vh`, fixed offsets, containing-block
+    /// fallback). The next read revalidates only those.
+    pub fn resize(&mut self, viewport_width: u32, viewport_height: u32) {
+        self.factory_vw.store(viewport_width, Ordering::Relaxed);
+        self.factory_vh.store(viewport_height, Ordering::Relaxed);
+        self.ctx.resize(viewport_width, viewport_height);
+    }
+
+    /// **Affine-delta resize.** Change the viewport width/height and propagate
+    /// the change through the AFFINE FAST PATH: viewport-dependent entries whose
+    /// value is a provable linear function of the viewport are bumped by
+    /// `coefficient * delta` instead of recomputed; the rest fall back to a full
+    /// validate. Returns the nodes whose layout actually moved (drained damage).
+    ///
+    /// The new viewport value is applied to the resolver *first* (so any
+    /// fallback recompute reads it), then each axis is driven through
+    /// [`ResolveContext::push_delta`].
+    pub fn resize_delta(&mut self, new_w: u32, new_h: u32) -> Vec<NodeId> {
+        let old_w = self.ctx.viewport_width;
+        let old_h = self.ctx.viewport_height;
+        // Apply the new viewport BEFORE the delta so fallback recomputes are
+        // consistent with the affine updates. Update the factory atomics too so
+        // a factory-built styler reads the new viewport.
+        self.factory_vw.store(new_w, Ordering::Relaxed);
+        self.factory_vh.store(new_h, Ordering::Relaxed);
+        self.ctx.set_viewport_fields(new_w, new_h);
+
+        let mut damaged: Vec<NodeId> = Vec::new();
+        if new_w != old_w {
+            let dw = f64::from(new_w) as f32 - f64::from(old_w) as f32;
+            damaged.extend(
+                self.ctx
+                    .push_delta(ResolveContext::viewport_width_key(), dw),
+            );
+        }
+        if new_h != old_h {
+            let dh = f64::from(new_h) as f32 - f64::from(old_h) as f32;
+            damaged.extend(
+                self.ctx
+                    .push_delta(ResolveContext::viewport_height_key(), dh),
+            );
+        }
+        damaged
+    }
+
+    /// Drain the set of nodes whose layout changed since the last call, for
+    /// damage-driven repaint. See [`ResolveContext::drain_damage`].
+    pub fn drain_damage(&self) -> Vec<NodeId> {
+        self.ctx.drain_damage()
+    }
+
+    /// Enable eager-push tracking (reverse edges + damage). Call before load if
+    /// you intend to use [`Self::push_property_change`] / [`Self::drain_damage`].
+    /// Off by default so the pull-only path pays nothing.
+    pub fn enable_push_tracking(&self) {
+        self.ctx.enable_dep_tracking();
     }
 
     /// Handle a new DOM node being attached to its parent. During parsing the
@@ -249,15 +361,77 @@ impl LayoutState {
         self.deferred.push((node, parent));
     }
 
+    /// Handle a DOM node being removed from its parent — the structural-axis
+    /// counterpart to [`Self::on_node_created`]. Only meaningful post-finalize
+    /// (before that, the node is simply never pulled). Drops the node's cached
+    /// CSS state from the `Database`, purges its resolver cache entries, and
+    /// invalidates the parent's child-set anchor so the next read of
+    /// child-set-dependent formulas (sibling offsets, container sizes)
+    /// revalidates without the removed node.
+    pub fn on_node_removed(&mut self, node: NodeId, parent: NodeId) {
+        if !self.finalized {
+            return;
+        }
+        // Clear the removed node's CSS properties from every sparse tree.
+        self.db.clear_node(node);
+        // Drop its resolver cache state (entries, input anchors, damage).
+        self.ctx.purge_node(node);
+        // Bump the parent's child-set anchor; child-set-dependent formulas
+        // revalidate and the tombstoned node is filtered from the child list.
+        self.ctx
+            .invalidate_inputs(&[ResolveContext::children_key(parent)]);
+    }
+
+    /// Handle a DOM node being reparented (moved) from `old_parent` to
+    /// `new_parent` — the structural-axis MOVE, mirroring
+    /// [`Self::on_node_removed`]. Only meaningful post-finalize. Invalidates
+    /// *both* parents' child-set anchors so child-set-dependent formulas
+    /// (sibling offsets, container sizes) revalidate on each — `old_parent`
+    /// shrinks (the node left its child list) and `new_parent` grows (it gained
+    /// the node). Purges the moved node's resolver cache so its size/offset
+    /// re-resolve against the new containing block on next read.
+    pub fn on_node_moved(&mut self, node: NodeId, old_parent: NodeId, new_parent: NodeId) {
+        if !self.finalized {
+            return;
+        }
+        // Drop the moved node's stale cache (its offset/containing-block-dependent
+        // entries were resolved against the old parent).
+        self.ctx.purge_node(node);
+        // Bump both parents' child-set anchors so each revalidates without /
+        // with the moved node respectively.
+        self.ctx.invalidate_inputs(&[
+            ResolveContext::children_key(old_parent),
+            ResolveContext::children_key(new_parent),
+        ]);
+    }
+
     /// Drain deferred nodes once parsing is complete: pull every node's layout
     /// formulas once. This is a pure demand-driven pass — each formula
     /// recursively pulls and memoizes its inputs; there is no eager push.
     pub fn finalize(&mut self) {
         let deferred = std::mem::take(&mut self.deferred);
-        for (node, _) in &deferred {
-            self.resolve_node(*node);
-        }
+        // Independent subtrees share only read-mostly ancestors, which live in
+        // the thread-safe DashMap cache with per-thread dependency frames, so the
+        // initial pull parallelizes across nodes. Redundant concurrent compute of
+        // a shared ancestor is harmless — values are pure functions of inputs, so
+        // every thread derives the same result (last write wins, same value).
+        rayon::prelude::ParallelIterator::for_each(
+            rayon::prelude::IntoParallelRefIterator::par_iter(&deferred),
+            |(node, _)| self.resolve_node(*node),
+        );
         self.finalized = true;
+    }
+
+    /// Pull many nodes' layout boxes in parallel (rayon). Safe because the
+    /// resolver is `&self` over a concurrent cache with per-thread dependency
+    /// frames; used for a parallel relayout / display-list rebuild.
+    pub fn resolve_nodes_parallel(&self, nodes: &[NodeId]) {
+        rayon::prelude::ParallelIterator::for_each(
+            rayon::prelude::IntoParallelRefIterator::par_iter(nodes),
+            |&node| {
+                let _ = self.get_node(node);
+            },
+        );
     }
 
     /// Resolve a single node's active layout formulas, populating the cache and
@@ -330,6 +504,18 @@ impl Subscriber for Renderer {
             DomBroadcast::CreateNode { node, parent } => {
                 let mut layout = self.layout.lock().expect("lock poisoned");
                 layout.on_node_created(node, parent);
+            }
+            DomBroadcast::RemoveNode { node, parent } => {
+                let mut layout = self.layout.lock().expect("lock poisoned");
+                layout.on_node_removed(node, parent);
+            }
+            DomBroadcast::MoveNode {
+                node,
+                old_parent,
+                new_parent,
+            } => {
+                let mut layout = self.layout.lock().expect("lock poisoned");
+                layout.on_node_moved(node, old_parent, new_parent);
             }
         }
     }

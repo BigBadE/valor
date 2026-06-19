@@ -37,6 +37,22 @@ impl Subscriber for LayoutCollector {
                     .expect("lock")
                     .on_node_created(node, parent);
             }
+            DomBroadcast::RemoveNode { node, parent } => {
+                self.layout
+                    .lock()
+                    .expect("lock")
+                    .on_node_removed(node, parent);
+            }
+            DomBroadcast::MoveNode {
+                node,
+                old_parent,
+                new_parent,
+            } => {
+                self.layout
+                    .lock()
+                    .expect("lock")
+                    .on_node_moved(node, old_parent, new_parent);
+            }
         }
     }
     fn on_finalize(&self) {

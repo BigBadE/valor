@@ -48,6 +48,11 @@ pub struct Styler {
     /// forced — a tentative `display` (a low-confidence UA `div{display:block}`)
     /// would just be re-laid-out once the real value lands, so layout defers.
     confident_display: dashmap::DashSet<NodeId, FxBuildHasher>,
+    /// Indices of inline-`style=""` rules (one per node, no selector). They are
+    /// applied directly in `style_node` and don't `match()` via the selector
+    /// path, so incremental restyle must retain them explicitly rather than drop
+    /// them when re-deriving a node's matched set.
+    inline_rules: dashmap::DashSet<usize, FxBuildHasher>,
     /// Set once all stylesheets are parsed and the cascade is final. From then
     /// on every value is confident, so layout for all remaining nodes is forced.
     parse_done: std::sync::atomic::AtomicBool,
@@ -67,6 +72,7 @@ impl Styler {
             node_index: DashMap::with_hasher(FxBuildHasher),
             all_nodes: boxcar::Vec::new(),
             confident_display: dashmap::DashSet::with_hasher(FxBuildHasher),
+            inline_rules: dashmap::DashSet::with_hasher(FxBuildHasher),
             parse_done: std::sync::atomic::AtomicBool::new(false),
             tree,
             db,
@@ -86,22 +92,21 @@ impl Styler {
     /// The bucket keys a node carries: its tag (lowercased), each class, its id.
     fn node_bucket_keys(&self, node: NodeId) -> SmallVec<[BucketKey; 4]> {
         let mut keys = SmallVec::new();
-        let NodeData::Element { tag, attributes } = &self.tree.nodes[node.0 as usize] else {
+        let NodeData::Element { tag, .. } = &self.tree.nodes[node.0 as usize] else {
             return keys;
         };
         keys.push(BucketKey::Tag(
             self.tree.interner.resolve(tag).to_ascii_lowercase(),
         ));
-        if let Some(class_key) = self.tree.interner.get("class")
-            && let Some(classes) = attributes.get(&class_key)
-        {
+        // Class/id read through the override-aware accessor so a post-parse
+        // `set_class`/`set_attribute` surfaces the rules keyed by the new value
+        // (used by `candidate_rules` during incremental restyle).
+        if let Some(classes) = self.tree.node_attribute(node, "class") {
             for c in classes.split_whitespace() {
                 keys.push(BucketKey::Class(c.to_string()));
             }
         }
-        if let Some(id_key) = self.tree.interner.get("id")
-            && let Some(id) = attributes.get(&id_key)
-        {
+        if let Some(id) = self.tree.node_attribute(node, "id") {
             keys.push(BucketKey::Id(id.to_string()));
         }
         keys
@@ -245,6 +250,7 @@ impl Styler {
         if let Some(rule) = parse_inline_styles(node_id, &self.tree) {
             let rule_idx = self.rules.count();
             self.rules.push(rule);
+            self.inline_rules.insert(rule_idx);
             self.apply_rule(node_id, rule_idx);
         }
     }
@@ -404,6 +410,120 @@ impl Styler {
         }
 
         winner
+    }
+
+    /// Like [`Self::cascade_winner`] but over an explicit matched-rule set rather
+    /// than the node's stored (append-only) `matched_rules`. Used by incremental
+    /// restyle, which re-derives a node's matched set from scratch.
+    fn cascade_winner_over<'rules>(
+        &'rules self,
+        matched: &[usize],
+        prop_id: &PropertyId<'static>,
+    ) -> Option<&'rules Property<'static>> {
+        let mut winner: Option<&Property<'static>> = None;
+        let mut best_spec = Specificity::ZERO;
+        for &rule_idx in matched {
+            let rule = &self.rules[rule_idx];
+            let spec = rule.specificity();
+            let props = rule.properties();
+            for prop in &props.important {
+                if prop.property_id() == *prop_id {
+                    let important_spec = spec.with_important(true);
+                    if important_spec >= best_spec {
+                        winner = Some(prop);
+                        best_spec = important_spec;
+                    }
+                }
+            }
+            if !best_spec.important {
+                for prop in &props.normal {
+                    if prop.property_id() == *prop_id && spec >= best_spec {
+                        winner = Some(prop);
+                        best_spec = spec;
+                    }
+                }
+            }
+        }
+        winner
+    }
+
+    /// Incrementally re-style a node and its whole subtree after a class /
+    /// attribute change (the framework "toggle a className" case). For each node
+    /// it re-derives the matched-rule set from the current (possibly overridden)
+    /// attributes, recomputes the winning value of every property any matched
+    /// rule sets, and diffs against the database — notifying a property change
+    /// for values that moved and removing (reverting to the inherited / initial
+    /// value) properties no longer set by any rule. Those notifications flow
+    /// through the existing property-change pipeline into incremental relayout.
+    ///
+    /// The whole subtree is re-styled because descendant / sibling combinators
+    /// (`.a .b`, `.a ~ .b`) mean a class change on one element can change which
+    /// rules match its descendants and following siblings.
+    pub fn restyle_subtree(&self, node: NodeId) {
+        let mut stack = vec![node];
+        while let Some(current) = stack.pop() {
+            self.restyle_one(current);
+            for child in self.db.dom_children(current) {
+                stack.push(child);
+            }
+        }
+    }
+
+    /// Re-style a single node: re-match, re-cascade, diff against the DB.
+    fn restyle_one(&self, node: NodeId) {
+        if !matches!(
+            self.tree.nodes.get(node.0 as usize),
+            Some(NodeData::Element { .. })
+        ) {
+            return;
+        }
+
+        // Re-derive the matched set from current attributes. Start from the
+        // stylesheet candidates that match now, then retain any previously
+        // matched rule that *still* matches (covers ancestor-dependent matches)
+        // plus this node's inline-style rule (which has no selector to match).
+        let mut matched: Vec<usize> = self
+            .candidate_rules(node)
+            .into_iter()
+            .filter(|&idx| self.rules[idx].matches(node, &self.tree))
+            .collect();
+        for (_, &idx) in self.matched_rules[node.0 as usize].iter() {
+            let keep = self.inline_rules.contains(&idx)
+                || self.rules[idx].matches(node, &self.tree);
+            if keep && !matched.contains(&idx) {
+                matched.push(idx);
+            }
+        }
+
+        // Every property any matched rule sets.
+        let mut prop_ids: Vec<PropertyId<'static>> = Vec::new();
+        for &idx in &matched {
+            let props = self.rules[idx].properties();
+            for prop in props.normal.iter().chain(props.important.iter()) {
+                let pid = prop.property_id();
+                if !prop_ids.contains(&pid) {
+                    prop_ids.push(pid);
+                }
+            }
+        }
+
+        // Notify the new winner for each; track which props are now set.
+        let mut now_set: Vec<PropertyId<'static>> = Vec::with_capacity(prop_ids.len());
+        for pid in &prop_ids {
+            if let Some(winner) = self.cascade_winner_over(&matched, pid) {
+                self.notify_if_changed(node, winner);
+                now_set.push(pid.clone());
+            }
+        }
+
+        // Any property still in the DB but no longer won by a rule was set by a
+        // rule that no longer matches: remove it (reads revert to the inherited
+        // / initial value) and notify so layout that read it recomputes.
+        for pid in self.db.property_ids(node) {
+            if !now_set.contains(&pid) && self.db.remove_property(node, &pid) {
+                self.subscriptions.notify_property_removed(node, &pid);
+            }
+        }
     }
 
     /// Flush all low-confidence rules: resolve the cascade for each property

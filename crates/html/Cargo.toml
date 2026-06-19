@@ -11,6 +11,8 @@ markup5ever_rcdom = "0.3"
 tendril = "0.4"
 lasso = { version = "0.7", features = ["multi-threaded"] }
 boxcar = "0.2"
+dashmap = "6.1"
+rustc-hash = "2.1"
 
 [lints]
 workspace = true

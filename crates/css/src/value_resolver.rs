@@ -75,23 +75,31 @@ fn resolve_length_with_context(
         | LengthValue::Ic(_)
         | LengthValue::Ric(_) => Subpixel::ZERO,
 
-        // Viewport-relative lengths (1 unit = 1% of viewport dimension)
+        // Viewport-relative lengths (1 unit = 1% of viewport dimension). Each
+        // records a dependency on the viewport axis it reads, so a resize
+        // invalidates exactly the values that used `vw`/`vh`/`vmin`/`vmax`.
         LengthValue::Vw(v) | LengthValue::Lvw(v) | LengthValue::Svw(v) | LengthValue::Dvw(v) => {
+            rewrite_core::record_viewport_width_read();
             Subpixel::from_f32(v * styler.viewport_width() as f32 / 100.0)
         }
         LengthValue::Vh(v) | LengthValue::Lvh(v) | LengthValue::Svh(v) | LengthValue::Dvh(v) => {
+            rewrite_core::record_viewport_height_read();
             Subpixel::from_f32(v * styler.viewport_height() as f32 / 100.0)
         }
         LengthValue::Vi(v) | LengthValue::Svi(v) | LengthValue::Lvi(v) | LengthValue::Dvi(v) => {
+            rewrite_core::record_viewport_width_read();
             Subpixel::from_f32(v * styler.viewport_width() as f32 / 100.0)
         }
         LengthValue::Vb(v) | LengthValue::Svb(v) | LengthValue::Lvb(v) | LengthValue::Dvb(v) => {
+            rewrite_core::record_viewport_height_read();
             Subpixel::from_f32(v * styler.viewport_height() as f32 / 100.0)
         }
         LengthValue::Vmin(v)
         | LengthValue::Svmin(v)
         | LengthValue::Lvmin(v)
         | LengthValue::Dvmin(v) => {
+            rewrite_core::record_viewport_width_read();
+            rewrite_core::record_viewport_height_read();
             let min = styler.viewport_width().min(styler.viewport_height());
             Subpixel::from_f32(v * min as f32 / 100.0)
         }
@@ -99,6 +107,8 @@ fn resolve_length_with_context(
         | LengthValue::Svmax(v)
         | LengthValue::Lvmax(v)
         | LengthValue::Dvmax(v) => {
+            rewrite_core::record_viewport_width_read();
+            rewrite_core::record_viewport_height_read();
             let max = styler.viewport_width().max(styler.viewport_height());
             Subpixel::from_f32(v * max as f32 / 100.0)
         }

@@ -90,8 +90,24 @@ fn is_chrome_running() -> bool {
     TcpStream::connect(format!("127.0.0.1:{CHROME_PORT}")).is_ok()
 }
 
+/// Kill *only* the Chrome instance bound to our dedicated debug port — never the
+/// user's normal browser. A previous test run may have leaked one listening on
+/// `CHROME_PORT`; find just those PIDs (via `lsof`) and kill them. The user's
+/// everyday Chrome doesn't open a remote-debugging port, so it is never matched.
 async fn kill_existing_chrome() {
-    let _ = Command::new("pkill").args(["-9", "-f", "chrome"]).output();
+    if let Ok(output) = Command::new("lsof")
+        .args([
+            "-nP",
+            &format!("-iTCP:{CHROME_PORT}"),
+            "-sTCP:LISTEN",
+            "-t",
+        ])
+        .output()
+    {
+        for pid in String::from_utf8_lossy(&output.stdout).split_whitespace() {
+            let _ = Command::new("kill").args(["-9", pid]).output();
+        }
+    }
     sleep(Duration::from_secs(1)).await;
 }
 

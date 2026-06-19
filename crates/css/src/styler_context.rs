@@ -425,9 +425,13 @@ impl StylerAccess for NodeStylerContext {
 /// margins/padding use the containing block's WIDTH, not height).
 fn resolve_percentage_width(pct: f32, styler: &dyn StylerAccess) -> Subpixel {
     let cb = styler.related(SingleRelationship::BlockContainer);
-    let cb_width = cb
-        .get_property(&PropertyId::Width)
-        .unwrap_or_else(|| Subpixel::from_px(styler.viewport_width() as i32));
+    let cb_width = cb.get_property(&PropertyId::Width).unwrap_or_else(|| {
+        // Fell back to the viewport (auto-width containing block): depend on the
+        // viewport so a resize invalidates this percentage. `get_property` only
+        // anchored `(cb, Width)`, which never changes on resize.
+        rewrite_core::record_viewport_width_read();
+        Subpixel::from_px(styler.viewport_width() as i32)
+    });
     Subpixel::from_f32(cb_width.to_f32() * pct)
 }
 

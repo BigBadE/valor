@@ -163,6 +163,33 @@ impl Database {
         self.tree.children(node)
     }
 
+    /// Remove a single property from a node, routing it to the appropriate
+    /// sparse tree based on its property group.
+    ///
+    /// Returns `true` if the property was present (and is now removed). Returns
+    /// `false` when the property group cannot be classified or the property was
+    /// not set on the node. Used by incremental re-styling to drop a property
+    /// whose matching CSS rule went away — after removal, reads fall back to the
+    /// sparse default / inherited value.
+    pub fn remove_property(&self, node: NodeId, prop_id: &PropertyId<'static>) -> bool {
+        let Some(group) = classify(prop_id) else {
+            return false;
+        };
+        self.tree_for_group(group).remove_property(node, prop_id)
+    }
+
+    /// Enumerate every `PropertyId` currently set on a node across all groups.
+    ///
+    /// Concatenates the per-group property IDs from all five sparse trees.
+    pub fn property_ids(&self, node: NodeId) -> Vec<PropertyId<'static>> {
+        let mut ids = self.text.property_ids(node);
+        ids.extend(self.background.property_ids(node));
+        ids.extend(self.box_model.property_ids(node));
+        ids.extend(self.layout.property_ids(node));
+        ids.extend(self.position.property_ids(node));
+        ids
+    }
+
     /// Remove all properties for a node from every tree.
     pub fn clear_node(&self, node: NodeId) {
         self.text.remove_node(node);
