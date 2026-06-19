@@ -3,6 +3,7 @@
 use futures::Stream;
 use futures::StreamExt;
 use futures::stream;
+use lasso::ThreadedRodeo;
 use rewrite_core::{Database, DomBroadcast, NodeId, Parser, Subscriptions};
 use rewrite_css::{CssParser, ParsedRule, Styler};
 use rewrite_html::{DomTree, DomUpdate, HtmlParser, NodeData};
@@ -22,8 +23,11 @@ pub use net::{fetch_text, parse_base_url, resolve};
 
 /// An author CSS source encountered during HTML parsing, in document order.
 enum CssSource {
-    /// Inline CSS text from a `<style>` element.
-    Inline(String),
+    /// Inline CSS text from a `<style>` element. A single `<style>` may deliver
+    /// its content as several text-node chunks; consecutive chunks from the same
+    /// element (`style_node`) are merged into one source so a rule split across
+    /// chunks parses correctly (and so `@import` stays first in its own sheet).
+    Inline { style_node: NodeId, text: String },
     /// An external stylesheet referenced by `<link rel="stylesheet">`.
     External(Url),
 }
@@ -131,13 +135,23 @@ impl<'br> Page<'br> {
                                     let node_id = tree.apply_update(update);
                                     styler.restyle_node(child);
 
-                                    // Buffer CSS text from <style> elements.
+                                    // Buffer CSS text from <style> elements,
+                                    // merging consecutive chunks of the same
+                                    // <style> into one source.
                                     if is_style_element(&tree, parent) {
                                         if let Some(css_text) = tree.text_content(child) {
-                                            css_sources_cb
-                                                .lock()
-                                                .unwrap()
-                                                .push(CssSource::Inline(css_text.to_owned()));
+                                            let mut sources = css_sources_cb.lock().unwrap();
+                                            match sources.last_mut() {
+                                                Some(CssSource::Inline { style_node, text })
+                                                    if *style_node == parent =>
+                                                {
+                                                    text.push_str(css_text);
+                                                }
+                                                _ => sources.push(CssSource::Inline {
+                                                    style_node: parent,
+                                                    text: css_text.to_owned(),
+                                                }),
+                                            }
                                         }
                                     }
 
@@ -178,17 +192,38 @@ impl<'br> Page<'br> {
                     let texts = resolve_css_sources(sources).await;
 
                     if !texts.is_empty() {
-                        let styler_css = self.styler.clone();
-                        let mut css_parser = CssParser::new(
-                            move |rule: ParsedRule| styler_css.add_rule(rule),
-                            css_interner,
-                        );
-
+                        // Each author sheet is parsed independently (a fresh
+                        // parser per source) so that `@import` — which must
+                        // precede style rules in its own sheet — is seen first,
+                        // and so concatenation across sheets can't reorder rules.
+                        // Source order is preserved (sheets fed in order into the
+                        // shared `add_rule` sink). @import urls are collected for
+                        // a second fetch+cascade pass.
+                        let imports: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
                         for text in texts {
-                            css_parser.push_chunk(&text).await;
+                            feed_stylesheet(&self.styler, &css_interner, &imports, &text).await;
                         }
 
-                        css_parser.finish().await;
+                        // Resolve @import urls against the document base, fetch
+                        // them, and feed their rules. One level deep (imports
+                        // within imported sheets are not followed); imported rules
+                        // are appended after the importing sheet (a minor
+                        // source-order simplification).
+                        let import_urls = dedup(std::mem::take(&mut *imports.lock().unwrap()));
+                        let resolved: Vec<CssSource> = import_urls
+                            .iter()
+                            .filter_map(|href| match &base {
+                                Some(base_url) => net::resolve(base_url, href).ok(),
+                                None => Url::parse(href).ok(),
+                            })
+                            .map(CssSource::External)
+                            .collect();
+                        let import_texts = resolve_css_sources(resolved).await;
+                        let no_more_imports = Arc::new(Mutex::new(Vec::new()));
+                        for text in import_texts {
+                            feed_stylesheet(&self.styler, &css_interner, &no_more_imports, &text)
+                                .await;
+                        }
                     }
 
                     let t3 = Instant::now();
@@ -238,7 +273,7 @@ impl<'br> Page<'br> {
 async fn resolve_css_sources(sources: Vec<CssSource>) -> Vec<String> {
     let futures = sources.into_iter().map(|source| async move {
         match source {
-            CssSource::Inline(text) => Some(text),
+            CssSource::Inline { text, .. } => Some(text),
             CssSource::External(url) => net::fetch_text(&url).await.ok(),
         }
     });
@@ -247,6 +282,38 @@ async fn resolve_css_sources(sources: Vec<CssSource>) -> Vec<String> {
         .into_iter()
         .flatten()
         .collect()
+}
+
+/// Parse one complete stylesheet through a fresh parser into the styler's
+/// cascade, collecting any `@import` urls into `imports`. A per-sheet parser
+/// keeps each sheet's rules independent (so `@import` ordering is correct).
+async fn feed_stylesheet(
+    styler: &Arc<Styler>,
+    interner: &Arc<ThreadedRodeo>,
+    imports: &Arc<Mutex<Vec<String>>>,
+    text: &str,
+) {
+    let styler = styler.clone();
+    let imports = imports.clone();
+    let mut parser = CssParser::with_imports(
+        move |rule: ParsedRule| styler.add_rule(rule),
+        move |url| imports.lock().unwrap().push(url),
+        interner.clone(),
+    );
+    parser.push_chunk(text).await;
+    parser.finish().await;
+}
+
+/// Deduplicate strings, preserving first-seen order. Import lists are tiny, so a
+/// linear `contains` check is fine and avoids pulling in a hash set.
+fn dedup(items: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(items.len());
+    for item in items {
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    out
 }
 
 /// Print the internal load timing breakdown.

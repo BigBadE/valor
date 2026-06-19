@@ -200,3 +200,41 @@ fn external_link_stylesheet_matches_inline() {
         "external #b should be pushed to y=100; got {ext_b:?}"
     );
 }
+
+// ===========================================================================
+// TEST — @import pulls in a stylesheet's rules
+// ===========================================================================
+
+#[test]
+fn at_import_pulls_rules() {
+    let reset = common::CSS_RESET;
+    let body = r#"<div id="a"></div><div id="b" style="height:20px"></div>"#;
+
+    let dir = std::env::temp_dir().join(format!("valor_tier1_import_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let imported_path = dir.join("imported.css");
+    let html_path = dir.join("page.html");
+    std::fs::write(&imported_path, "#a { height: 70px }").expect("write imported css");
+
+    // Reset in its own <style>; a second <style> whose first statement is the
+    // relative @import (must precede other rules in its own sheet).
+    let html = format!(
+        "<html><head><style>{reset}</style>\
+         <style>@import url(\"imported.css\");</style></head>\
+         <body>{body}</body></html>"
+    );
+    std::fs::write(&html_path, &html).expect("write html");
+
+    let browser = Browser::default();
+    let (page, coll) = build_page(&browser);
+    let url = common::to_file_url(&html_path).expect("file url");
+    page.load_url(&url).expect("load_url");
+    let a = pull_one(&coll, find_by_id(&page.tree, "a"));
+    let b = pull_one(&coll, find_by_id(&page.tree, "b"));
+
+    drop(std::fs::remove_dir_all(&dir));
+
+    let seventy = rewrite_core::Subpixel::from_px(70);
+    assert_eq!(a.height, Some(seventy), "@import rule set #a height to 70");
+    assert_eq!(b.y, Some(seventy), "#b pushed to y=70 by imported #a height");
+}

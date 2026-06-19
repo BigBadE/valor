@@ -142,16 +142,29 @@ impl ParsedRule {
 pub struct CssParser<F> {
     buffer: String,
     callback: Arc<F>,
+    /// Called with the raw url of each `@import` rule encountered, in source
+    /// order. Defaults to a no-op; set via [`CssParser::with_imports`].
+    import_callback: Arc<dyn Fn(String) + Send + Sync>,
     #[allow(dead_code)]
     interner: Arc<ThreadedRodeo>,
 }
 
 impl<F: Fn(ParsedRule) + Send + Sync + 'static> CssParser<F> {
-    /// Create a new CSS parser with the given callback.
+    /// Create a new CSS parser with the given rule callback (imports ignored).
     pub fn new(callback: F, interner: Arc<ThreadedRodeo>) -> Self {
+        Self::with_imports(callback, |_url| {}, interner)
+    }
+
+    /// Create a CSS parser that also reports `@import` urls to `import_callback`.
+    pub fn with_imports(
+        callback: F,
+        import_callback: impl Fn(String) + Send + Sync + 'static,
+        interner: Arc<ThreadedRodeo>,
+    ) -> Self {
         Self {
             buffer: String::new(),
             callback: Arc::new(callback),
+            import_callback: Arc::new(import_callback),
             interner,
         }
     }
@@ -163,9 +176,11 @@ impl<F: Fn(ParsedRule) + Send + Sync + 'static> CssParser<F> {
         // Take ownership of buffer, get it back after parsing (avoids clone)
         let mut buffer = std::mem::take(&mut self.buffer);
         let callback = self.callback.clone();
+        let import_callback = self.import_callback.clone();
 
         self.buffer = rayon_dispatch(move || {
-            let consumed = parse_and_emit(&buffer, callback.as_ref(), true);
+            let consumed =
+                parse_and_emit(&buffer, callback.as_ref(), import_callback.as_ref(), true);
             buffer.drain(..consumed);
             buffer
         })
@@ -180,16 +195,22 @@ impl<F: Fn(ParsedRule) + Send + Sync + 'static> CssParser<F> {
 
         let buffer = self.buffer;
         let callback = self.callback.clone();
+        let import_callback = self.import_callback.clone();
 
         rayon_dispatch(move || {
-            parse_and_emit(&buffer, callback.as_ref(), false);
+            parse_and_emit(&buffer, callback.as_ref(), import_callback.as_ref(), false);
         })
         .await;
     }
 }
 
 /// Parse CSS text and invoke callback for each rule. Returns bytes consumed.
-fn parse_and_emit<F: Fn(ParsedRule)>(css_text: &str, callback: &F, error_recovery: bool) -> usize {
+fn parse_and_emit<F: Fn(ParsedRule)>(
+    css_text: &str,
+    callback: &F,
+    import_callback: &dyn Fn(String),
+    error_recovery: bool,
+) -> usize {
     let options = ParserOptions {
         error_recovery,
         ..Default::default()
@@ -203,12 +224,18 @@ fn parse_and_emit<F: Fn(ParsedRule)>(css_text: &str, callback: &F, error_recover
     let mut last_loc = None;
 
     for rule in stylesheet.rules.0 {
-        if let CssRule::Style(style_rule) = rule {
-            last_loc = Some(style_rule.loc);
-            rules.push(ParsedRule::Stylesheet {
-                selectors: style_rule.selectors.into_owned(),
-                properties: style_rule.declarations.into(),
-            });
+        match rule {
+            CssRule::Style(style_rule) => {
+                last_loc = Some(style_rule.loc);
+                rules.push(ParsedRule::Stylesheet {
+                    selectors: style_rule.selectors.into_owned(),
+                    properties: style_rule.declarations.into(),
+                });
+            }
+            CssRule::Import(import_rule) => {
+                import_callback(import_rule.url.as_ref().to_owned());
+            }
+            _ => {}
         }
     }
 
