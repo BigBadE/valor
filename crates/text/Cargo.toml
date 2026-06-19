@@ -6,6 +6,8 @@ edition.workspace = true
 [dependencies]
 cosmic-text = "0.17"
 lightningcss = { workspace = true }
+dashmap = "6.2"
+rustc-hash = "2.1"
 
 [lints]
 workspace = true

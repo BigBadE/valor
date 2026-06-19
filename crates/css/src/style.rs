@@ -488,8 +488,8 @@ impl Styler {
             .filter(|&idx| self.rules[idx].matches(node, &self.tree))
             .collect();
         for (_, &idx) in self.matched_rules[node.0 as usize].iter() {
-            let keep = self.inline_rules.contains(&idx)
-                || self.rules[idx].matches(node, &self.tree);
+            let keep =
+                self.inline_rules.contains(&idx) || self.rules[idx].matches(node, &self.tree);
             if keep && !matched.contains(&idx) {
                 matched.push(idx);
             }
@@ -641,12 +641,12 @@ impl Styler {
             let spec = rule.specificity();
             let low = spec < CONFIDENCE_THRESHOLD;
             let props = rule.properties();
-            for (prop, eff) in props
-                .normal
-                .iter()
-                .map(|prop| (prop, spec))
-                .chain(props.important.iter().map(|prop| (prop, spec.with_important(true))))
-            {
+            for (prop, eff) in props.normal.iter().map(|prop| (prop, spec)).chain(
+                props
+                    .important
+                    .iter()
+                    .map(|prop| (prop, spec.with_important(true))),
+            ) {
                 let entry = winners
                     .entry(prop.property_id())
                     .or_insert((eff, prop, false));

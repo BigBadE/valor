@@ -383,16 +383,45 @@ impl StylerAccess for NodeStylerContext {
             .unwrap_or(Subpixel::from_px(16))
             .to_f32();
 
+        // Build the memoization key from every input that affects the
+        // measured value: the text, the three font properties (stringified
+        // via ToCss so complex family/weight/style values are captured by
+        // their exact textual form — the same values `build_attrs` consumes),
+        // the font size (as f32 bits), and the available width (as
+        // Option<f32> bits). Because the key captures all inputs, the result
+        // is deterministic and never needs invalidation.
+        let key = rewrite_text::MeasureKey {
+            text: text.to_owned(),
+            family: font_property_css(font_family.as_ref()),
+            weight: font_property_css(font_weight.as_ref()),
+            style: font_property_css(font_style.as_ref()),
+            font_size_bits: font_size.to_bits(),
+            max_width_bits: max_width.map(f32::to_bits),
+        };
+
+        // CRITICAL ORDERING: check the cache BEFORE taking the global
+        // `FontSystem` mutex, so cache hits never serialize on that lock
+        // (parallel finalize measures text from many threads).
+        if let Some(cached) = rewrite_text::cache::lookup(&key) {
+            return Some(TextMeasurement {
+                width: cached.width,
+                height: cached.height,
+                ascent: cached.ascent,
+                descent: cached.descent,
+            });
+        }
+
         let attrs = rewrite_text::build_attrs(
             font_family.as_ref(),
             font_weight.as_ref(),
             font_style.as_ref(),
         );
 
+        // Cache miss: lock the font system, measure, then insert.
         let font_sys = rewrite_text::get_font_system();
         let mut font_sys_guard = font_sys.lock().unwrap_or_else(|err| err.into_inner());
 
-        if let Some(max_w) = max_width {
+        let metrics = if let Some(max_w) = max_width {
             let wrapped = rewrite_text::measure_text_wrapped(
                 &mut font_sys_guard,
                 text,
@@ -400,21 +429,51 @@ impl StylerAccess for NodeStylerContext {
                 font_size,
                 max_w,
             );
-            Some(TextMeasurement {
+            rewrite_text::CachedMetrics {
                 width: wrapped.max_line_width,
                 height: wrapped.total_height,
                 ascent: wrapped.ascent,
                 descent: wrapped.descent,
-            })
+            }
         } else {
-            let metrics = rewrite_text::measure_text(&mut font_sys_guard, text, &attrs, font_size);
-            Some(TextMeasurement {
-                width: metrics.width,
-                height: metrics.height,
-                ascent: metrics.ascent,
-                descent: metrics.descent,
-            })
-        }
+            let m = rewrite_text::measure_text(&mut font_sys_guard, text, &attrs, font_size);
+            rewrite_text::CachedMetrics {
+                width: m.width,
+                height: m.height,
+                ascent: m.ascent,
+                descent: m.descent,
+            }
+        };
+        drop(font_sys_guard);
+
+        rewrite_text::cache::insert(key, metrics);
+
+        Some(TextMeasurement {
+            width: metrics.width,
+            height: metrics.height,
+            ascent: metrics.ascent,
+            descent: metrics.descent,
+        })
+    }
+}
+
+/// Stringify a font CSS property to its exact textual form for use as a
+/// measurement-cache key component.
+///
+/// Using the printed CSS captures complex values (e.g. multi-family lists,
+/// numeric weights, oblique angles) losslessly. `None` (property absent)
+/// maps to the empty string, which is distinct from any real value and is
+/// stable across calls. The printed form is a faithful proxy for whatever
+/// `rewrite_text::build_attrs` derives from the same property, so equal keys
+/// always imply equal `Attrs`.
+fn font_property_css(prop: Option<&Property<'static>>) -> String {
+    use lightningcss::printer::PrinterOptions;
+    use lightningcss::traits::ToCss as _;
+    match prop {
+        Some(p) => p
+            .value_to_css_string(PrinterOptions::default())
+            .unwrap_or_default(),
+        None => String::new(),
     }
 }
 

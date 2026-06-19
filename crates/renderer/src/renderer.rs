@@ -418,15 +418,19 @@ impl LayoutState {
         // the max deferred id bounds them all.
         let max_id = deferred.iter().map(|(n, _)| n.0).max().unwrap_or(0);
         self.ctx.ensure_capacity(max_id as usize + 1);
-        // Independent subtrees share only read-mostly ancestors, which live in
-        // the dense per-node-locked cache with per-thread dependency frames, so
-        // the initial pull parallelizes across nodes. Redundant concurrent
-        // compute of a shared ancestor is harmless — values are pure functions
-        // of inputs, so every thread derives the same result (last write wins).
-        rayon::prelude::ParallelIterator::for_each(
-            rayon::prelude::IntoParallelRefIterator::par_iter(&deferred),
-            |(node, _)| self.resolve_node(*node),
-        );
+        // Serial pull. Counter-intuitively this BEATS a rayon par_iter here:
+        // resolving the first node warms the shared ancestor spine in the cache,
+        // so later nodes are mostly cache hits. A parallel pull instead has every
+        // worker race to recompute that shared spine (redundant work + per-node
+        // write-lock contention), which measured ~40% SLOWER on deep block pages
+        // (the realistic, real-website-like shape) and only marginally faster on
+        // wide flex grids. Genuine parallelism would need per-formatting-context
+        // scheduling (resolve a container once, then fan out its independent
+        // subtrees) — a larger change the bidirectional width/height dependency
+        // makes non-trivial. See `resolve_nodes_parallel` for the parallel tool.
+        for (node, _) in &deferred {
+            self.resolve_node(*node);
+        }
         self.finalized = true;
     }
 
