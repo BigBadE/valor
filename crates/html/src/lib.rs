@@ -6,5 +6,5 @@ mod tree;
 mod types;
 
 pub use parser::HtmlParser;
-pub use tree::DomTree;
+pub use tree::{ACTIVE, DomTree, FOCUS, HOVER};
 pub use types::{DomUpdate, NodeData};

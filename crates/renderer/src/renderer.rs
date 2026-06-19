@@ -130,6 +130,35 @@ impl LayoutState {
         result
     }
 
+    /// Hit-test a viewport point: return the topmost node whose computed box
+    /// contains `(x, y)`, in CSS pixels. "Topmost" is approximated as the last
+    /// node in document order that contains the point (later content paints over
+    /// earlier, and a descendant comes after its ancestor) — z-index stacking is
+    /// not yet modeled. Nodes without a resolved box, and removed nodes, are
+    /// skipped. Returns `None` when nothing contains the point.
+    pub fn hit_test(&self, x: f32, y: f32) -> Option<NodeId> {
+        let tree = self.styler.tree();
+        let mut hit = None;
+        for idx in 0..tree.nodes.count() as u32 {
+            let node = NodeId(idx);
+            if tree.is_removed(node) {
+                continue;
+            }
+            let bbox = self.get_node(node);
+            let (Some(bx), Some(by), Some(bw), Some(bh)) =
+                (bbox.x, bbox.y, bbox.width, bbox.height)
+            else {
+                continue;
+            };
+            let (left, top) = (bx.to_f32(), by.to_f32());
+            let (right, bottom) = ((bx + bw).to_f32(), (by + bh).to_f32());
+            if x >= left && x < right && y >= top && y < bottom {
+                hit = Some(node);
+            }
+        }
+        hit
+    }
+
     /// The active layout formulas for a node: width, height, x, y. These are the
     /// only formulas the finalize pull needs to materialize — box-model
     /// properties are leaf CSS reads (resolved inline, no cache entry) that the

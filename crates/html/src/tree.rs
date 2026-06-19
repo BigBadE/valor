@@ -64,7 +64,21 @@ pub struct DomTree {
     /// a mutation actually happens.
     has_removed: std::sync::atomic::AtomicBool,
     has_reparented: std::sync::atomic::AtomicBool,
+    /// Dynamic interaction state per node, as a bitmask of [`HOVER`]/[`ACTIVE`]/
+    /// [`FOCUS`]. Drives the dynamic pseudo-classes (`:hover`, `:active`,
+    /// `:focus`) in selector matching. Absent entry == no state set.
+    dynamic_state: DashMap<NodeId, u8, FxBuildHasher>,
+    /// Fast-path flag: true once any dynamic state has been set, so the matcher's
+    /// `:hover`/`:active`/`:focus` checks stay free until interaction begins.
+    has_dynamic_state: std::sync::atomic::AtomicBool,
 }
+
+/// Dynamic-state bit: pointer is over the node (`:hover`).
+pub const HOVER: u8 = 1 << 0;
+/// Dynamic-state bit: node is being activated, e.g. mouse-down (`:active`).
+pub const ACTIVE: u8 = 1 << 1;
+/// Dynamic-state bit: node has focus (`:focus`).
+pub const FOCUS: u8 = 1 << 2;
 
 impl DomTree {
     pub fn new(interner: Arc<ThreadedRodeo>) -> Self {
@@ -77,7 +91,37 @@ impl DomTree {
             reparent: DashMap::with_hasher(FxBuildHasher),
             has_removed: std::sync::atomic::AtomicBool::new(false),
             has_reparented: std::sync::atomic::AtomicBool::new(false),
+            dynamic_state: DashMap::with_hasher(FxBuildHasher),
+            has_dynamic_state: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Whether `node` currently has all of the given dynamic-state `bits` set.
+    /// Returns `false` instantly (no map probe) until any state has been set.
+    #[inline]
+    pub fn has_dynamic_state(&self, node: NodeId, bits: u8) -> bool {
+        if !self.has_dynamic_state.load(Ordering::Relaxed) {
+            return false;
+        }
+        self.dynamic_state
+            .get(&node)
+            .is_some_and(|state| *state & bits == bits)
+    }
+
+    /// Set or clear dynamic-state `bits` on `node`. Returns `true` if the node's
+    /// state actually changed (so callers can skip a redundant restyle).
+    pub fn set_dynamic_state(&self, node: NodeId, bits: u8, on: bool) -> bool {
+        if on {
+            self.has_dynamic_state.store(true, Ordering::Relaxed);
+        }
+        let mut entry = self.dynamic_state.entry(node).or_insert(0);
+        let previous = *entry;
+        if on {
+            *entry |= bits;
+        } else {
+            *entry &= !bits;
+        }
+        *entry != previous
     }
 
     /// Whether any structural mutation (removal or reparent) has occurred — the

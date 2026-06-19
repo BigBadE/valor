@@ -9,7 +9,7 @@ use parcel_selectors::attr::{
 };
 use parcel_selectors::parser::{Combinator, NthSelectorData, NthType};
 use rewrite_core::NodeId;
-use rewrite_html::{DomTree, NodeData};
+use rewrite_html::{ACTIVE, DomTree, FOCUS, HOVER, NodeData};
 
 /// Check if any selector in the list matches the element.
 pub fn matches_selector_list(
@@ -381,13 +381,16 @@ fn matches_pseudo_class(tree: &DomTree, node_id: NodeId, pc: &PseudoClass<'_>) -
                     .is_some()
         }
         PseudoClass::Visited => false, // Never match :visited for privacy
-        PseudoClass::Hover
-        | PseudoClass::Active
-        | PseudoClass::Focus
-        | PseudoClass::FocusVisible
-        | PseudoClass::FocusWithin => {
-            false // Dynamic state not tracked
+        // Dynamic interaction state, tracked per-node on the DOM tree. These are
+        // free (no map probe) until the input layer sets any state.
+        // (:focus-visible is approximated as :focus; :focus-within matches when
+        // the node or any descendant is focused.)
+        PseudoClass::Hover => tree.has_dynamic_state(node_id, HOVER),
+        PseudoClass::Active => tree.has_dynamic_state(node_id, ACTIVE),
+        PseudoClass::Focus | PseudoClass::FocusVisible => {
+            tree.has_dynamic_state(node_id, FOCUS)
         }
+        PseudoClass::FocusWithin => focus_within(tree, node_id),
         PseudoClass::Enabled => !is_disabled(tree, node_id),
         PseudoClass::Disabled => is_disabled(tree, node_id),
         PseudoClass::Checked => tree
@@ -526,6 +529,21 @@ fn matches_pseudo_class(tree: &DomTree, node_id: NodeId, pc: &PseudoClass<'_>) -
         // Unknown pseudo-classes
         PseudoClass::Custom { .. } | PseudoClass::CustomFunction { .. } => false,
     }
+}
+
+/// Whether `node_id` or any descendant currently has focus (`:focus-within`).
+fn focus_within(tree: &DomTree, node_id: NodeId) -> bool {
+    if !tree.has_dynamic_state(node_id, FOCUS) {
+        let mut stack: Vec<NodeId> = tree.children(node_id).collect();
+        while let Some(current) = stack.pop() {
+            if tree.has_dynamic_state(current, FOCUS) {
+                return true;
+            }
+            stack.extend(tree.children(current));
+        }
+        return false;
+    }
+    true
 }
 
 /// Match :has() selector by checking descendants/siblings.

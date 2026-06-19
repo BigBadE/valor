@@ -7,7 +7,7 @@ use lightningcss::declaration::DeclarationBlock;
 use lightningcss::properties::{Property, PropertyId};
 use lightningcss::stylesheet::ParserOptions;
 use rewrite_core::{Database, NodeId, Specificity, Subscriptions};
-use rewrite_html::{DomTree, NodeData};
+use rewrite_html::{ACTIVE, DomTree, FOCUS, HOVER, NodeData};
 use rustc_hash::FxBuildHasher;
 use smallvec::SmallVec;
 use std::collections::HashMap;
@@ -510,6 +510,34 @@ impl Styler {
                 stack.push(child);
             }
         }
+    }
+
+    /// Set or clear a dynamic interaction-state bit (`HOVER`/`ACTIVE`/`FOCUS`)
+    /// on a node and re-cascade its subtree so dynamic pseudo-class rules
+    /// (`:hover`, `:active`, `:focus`, and descendant combinations like
+    /// `.menu:hover .item`) apply or revert. A no-op when the state is unchanged.
+    ///
+    /// Note: only the node's own subtree is restyled, so sibling-combinator
+    /// dynamic rules (`.a:hover + .b`) are not yet covered.
+    pub fn set_dynamic_state(&self, node: NodeId, bits: u8, on: bool) {
+        if self.tree.set_dynamic_state(node, bits, on) {
+            self.restyle_subtree(node);
+        }
+    }
+
+    /// Convenience: set/clear `:hover` on a node (see [`Self::set_dynamic_state`]).
+    pub fn set_hover(&self, node: NodeId, on: bool) {
+        self.set_dynamic_state(node, HOVER, on);
+    }
+
+    /// Convenience: set/clear `:active` on a node (see [`Self::set_dynamic_state`]).
+    pub fn set_active(&self, node: NodeId, on: bool) {
+        self.set_dynamic_state(node, ACTIVE, on);
+    }
+
+    /// Convenience: set/clear `:focus` on a node (see [`Self::set_dynamic_state`]).
+    pub fn set_focus(&self, node: NodeId, on: bool) {
+        self.set_dynamic_state(node, FOCUS, on);
     }
 
     /// Replace a node's inline `style` declaration with `css_text` and re-cascade.
