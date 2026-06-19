@@ -347,6 +347,37 @@ fn click_at_point_dispatches_and_reflows() {
     assert_eq!(b_after.height, Some(px(90)), "#b grew via click at point");
 }
 
+/// z-index is scoped to its stacking context: a deep, high-z-index node does
+/// NOT escape its branch to beat a sibling branch with a higher-z-index root.
+#[test]
+fn hit_test_nested_z_index_is_scoped() {
+    // #p1(z=1) > #c1(z=100); #p2(z=2) > #c2(z=1). All overlap at (50,50).
+    // Topmost should be #c2 (its branch root #p2 has z=2 > #p1's z=1), even
+    // though #c1 has a much larger own z-index.
+    let html = "<html><head><style>html,body{margin:0;padding:0}\
+        #p1,#p2,#c1,#c2{position:absolute;top:0;left:0;width:100px;height:100px}\
+        #p1{z-index:1} #p2{z-index:2} #c1{z-index:100} #c2{z-index:1}</style></head>\
+        <body><div id=\"p1\"><div id=\"c1\"></div></div>\
+        <div id=\"p2\"><div id=\"c2\"></div></div></body></html>";
+    let browser = Browser::default();
+    let page = browser.new_page_headless();
+    let collector = Arc::new(LayoutCollector {
+        layout: Mutex::new(LayoutState::new(page.styler.clone(), page.db.clone(), VW, VH)),
+    });
+    browser
+        .subscriptions()
+        .add_subscriber(Box::new(CollectorSubscriber(collector.clone())));
+    page.load_html(stream::iter(vec![html.to_owned()]));
+
+    let c2 = find_by_id(&page.tree, "c2");
+    let hit = collector.layout.lock().expect("lock").hit_test(50.0, 50.0);
+    assert_eq!(
+        hit,
+        Some(c2),
+        "deep z-index stays scoped to its branch; got {hit:?}"
+    );
+}
+
 /// z-index orders overlapping hit-test candidates above document order: #high
 /// comes first in the document but has the larger z-index, so it wins the point.
 #[test]

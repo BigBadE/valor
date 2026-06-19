@@ -132,16 +132,14 @@ impl LayoutState {
     }
 
     /// Hit-test a viewport point: return the topmost node whose computed box
-    /// contains `(x, y)`, in CSS pixels. "Topmost" is ordered by `z-index`
-    /// (higher wins), with document order as the tiebreaker (later content
-    /// paints over earlier, and a descendant comes after its ancestor). This is
-    /// an approximation — real CSS stacking contexts are not modeled. Nodes
-    /// without a resolved box, and removed nodes, are skipped. Returns `None`
-    /// when nothing contains the point.
+    /// contains `(x, y)`, in CSS pixels. "Topmost" follows stacking order
+    /// (see [`Self::paints_above`]): `z-index` is scoped to the nearest common
+    /// ancestor's stacking context, so a deep high-`z-index` node does not escape
+    /// its branch. Nodes without a resolved box, and removed nodes, are skipped.
+    /// Returns `None` when nothing contains the point.
     pub fn hit_test(&self, x: f32, y: f32) -> Option<NodeId> {
         let tree = self.styler.tree();
-        let mut hit = None;
-        let mut best = (i32::MIN, 0u32); // (z-index, document index)
+        let mut hit: Option<NodeId> = None;
         for idx in 0..tree.nodes.count() as u32 {
             let node = NodeId(idx);
             if tree.is_removed(node) {
@@ -156,9 +154,7 @@ impl LayoutState {
             let (left, top) = (bx.to_f32(), by.to_f32());
             let (right, bottom) = ((bx + bw).to_f32(), (by + bh).to_f32());
             if x >= left && x < right && y >= top && y < bottom {
-                let rank = (self.z_index(node), idx);
-                if rank >= best {
-                    best = rank;
+                if hit.is_none_or(|current| self.paints_above(node, current)) {
                     hit = Some(node);
                 }
             }
@@ -166,8 +162,58 @@ impl LayoutState {
         hit
     }
 
-    /// The node's `z-index` as an integer (`auto` / unset → 0). Used to order
-    /// overlapping hit-test candidates.
+    /// Whether node `over` paints above node `under` in stacking order.
+    ///
+    /// Compares at the nearest common ancestor: if one is an ancestor of the
+    /// other, the descendant paints on top; otherwise the two diverging branch
+    /// roots are ranked by `z-index` (higher wins), with document order as the
+    /// tiebreaker. This scopes `z-index` to its branch — an approximation of CSS
+    /// stacking contexts that handles nesting correctly, without modeling the
+    /// finer negative-z / block / float / inline paint tiers.
+    fn paints_above(&self, over: NodeId, under: NodeId) -> bool {
+        if over == under {
+            return false;
+        }
+        let path_over = self.ancestor_path(over);
+        let path_under = self.ancestor_path(under);
+        let mut shared = 0;
+        while shared < path_over.len()
+            && shared < path_under.len()
+            && path_over[shared] == path_under[shared]
+        {
+            shared += 1;
+        }
+        // One is an ancestor of the other → the descendant paints on top.
+        if shared == path_over.len() {
+            return false;
+        }
+        if shared == path_under.len() {
+            return true;
+        }
+        // Diverging branch roots (siblings under the common ancestor).
+        let branch_over = path_over[shared];
+        let branch_under = path_under[shared];
+        let (z_over, z_under) = (self.z_index(branch_over), self.z_index(branch_under));
+        if z_over != z_under {
+            return z_over > z_under;
+        }
+        branch_over.0 > branch_under.0
+    }
+
+    /// Document-order path from the root to `node` (inclusive).
+    fn ancestor_path(&self, node: NodeId) -> Vec<NodeId> {
+        let tree = self.styler.tree();
+        let mut path = vec![node];
+        let mut cursor = tree.parent(node);
+        while let Some(parent) = cursor {
+            path.push(parent);
+            cursor = tree.parent(parent);
+        }
+        path.reverse();
+        path
+    }
+
+    /// The node's `z-index` as an integer (`auto` / unset → 0).
     fn z_index(&self, node: NodeId) -> i32 {
         match self.db.get_property(node, &PropertyId::ZIndex) {
             Some(Property::ZIndex(ZIndex::Integer(value))) => value,
