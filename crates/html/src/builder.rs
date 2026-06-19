@@ -15,17 +15,23 @@ pub struct TreeBuilder<F: Fn(DomUpdate) -> NodeId> {
     callback: F,
     interner: Arc<ThreadedRodeo>,
     element_names: RefCell<HashMap<NodeId, Box<QualName>>>,
+    /// The document node this parse builds into. For a top-level page parse this
+    /// is `NodeId::ROOT` (node 0, created first); for a *fragment* parse over an
+    /// already-populated tree it is a fresh orphan document, so the parsed
+    /// subtree never attaches to the real page root.
+    document: NodeId,
 }
 
 impl<F: Fn(DomUpdate) -> NodeId> TreeBuilder<F> {
     pub fn new(callback: F, interner: Arc<ThreadedRodeo>) -> Self {
-        // Create document node
-        callback(DomUpdate::CreateNode(NodeData::Document));
+        // Create document node and remember it as this parse's root.
+        let document = callback(DomUpdate::CreateNode(NodeData::Document));
 
         Self {
             callback,
             interner,
             element_names: RefCell::new(HashMap::new()),
+            document,
         }
     }
 
@@ -47,7 +53,7 @@ impl<F: Fn(DomUpdate) -> NodeId> TreeSink for TreeBuilder<F> {
     fn parse_error(&self, _msg: std::borrow::Cow<'static, str>) {}
 
     fn get_document(&self) -> Self::Handle {
-        NodeId::ROOT
+        self.document
     }
 
     fn elem_name<'a>(&'a self, target: &'a Self::Handle) -> Self::ElemName<'a> {

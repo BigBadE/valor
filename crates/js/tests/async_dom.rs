@@ -126,3 +126,41 @@ fn text_content_get_set() {
         .expect("eval");
     assert_eq!(result, "hello world");
 }
+
+/// innerHTML parses a fragment, replaces children, and the new nodes are
+/// queryable + connected (orphan parse artifacts are not matched).
+#[test]
+fn inner_html_replaces_children() {
+    let html = "<html><body><div id=\"host\"><span>old</span></div></body></html>";
+    let (_browser, mut engine) = engine_for(html);
+
+    engine
+        .eval(
+            "document.getElementById('host').innerHTML = \
+             '<p class=\"a\">x</p><p class=\"a\">y</p>';",
+        )
+        .expect("set innerHTML");
+
+    // The two new <p> are matchable; the old <span> is gone.
+    assert_eq!(
+        engine.eval("String(document.querySelectorAll('p.a').length)").expect("q"),
+        "2",
+        "both parsed <p> are present"
+    );
+    assert_eq!(
+        engine.eval("String(document.querySelectorAll('span').length)").expect("q"),
+        "0",
+        "old child removed"
+    );
+    // Concatenated text reflects the new children, in order.
+    assert_eq!(
+        engine.eval("document.getElementById('host').textContent").expect("t"),
+        "xy"
+    );
+    // Orphan <body>/<html> from fragment parsing must NOT be matched.
+    assert_eq!(
+        engine.eval("String(document.querySelectorAll('body').length)").expect("q"),
+        "1",
+        "fragment parse leaves no extra connected <body>"
+    );
+}

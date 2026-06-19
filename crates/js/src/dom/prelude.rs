@@ -39,6 +39,11 @@ pub(crate) const DOM_PRELUDE: &str = r#"
     get: function () { return __valor_getText(this.__id); },
     set: function (v) { __valor_setText(this.__id, String(v)); }
   });
+  // innerHTML: setter parses a fragment and replaces children. (Getter —
+  // serialization — is not yet implemented.)
+  Object.defineProperty(Element.prototype, 'innerHTML', {
+    set: function (v) { __valor_setInnerHtml(this.__id, String(v)); }
+  });
   Object.defineProperty(Element.prototype, 'classList', {
     get: function () {
       var id = this.__id;

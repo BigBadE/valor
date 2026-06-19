@@ -167,6 +167,19 @@ fn cb_set_text(
     ret.set_undefined();
 }
 
+fn cb_set_inner_html(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let handle = arg_i32(scope, &args, 0);
+    let html = arg_str(scope, &args, 1);
+    if let Some(dom) = bindings(&args) {
+        dom.set_inner_html(handle, &html);
+    }
+    ret.set_undefined();
+}
+
 fn cb_ancestors(
     scope: &mut v8::PinScope<'_, '_>,
     args: FunctionCallbackArguments,
@@ -280,6 +293,7 @@ pub(crate) fn install(
     register!("__valor_tagName", cb_tag_name);
     register!("__valor_getText", cb_get_text);
     register!("__valor_setText", cb_set_text);
+    register!("__valor_setInnerHtml", cb_set_inner_html);
     register!("__valor_ancestors", cb_ancestors);
     register!("__valor_createElement", cb_create_element);
     register!("__valor_createTextNode", cb_create_text_node);

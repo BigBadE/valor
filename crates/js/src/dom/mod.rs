@@ -22,9 +22,9 @@ pub(crate) use callbacks::install;
 pub(crate) use prelude::DOM_PRELUDE;
 
 use core::cell::RefCell;
-use rewrite_core::{DomBroadcast, NodeId, Subscriptions};
+use rewrite_core::{DomBroadcast, NodeId, Parser, Subscriptions};
 use rewrite_css::{Styler, matches_selector_list, parse_selector_list};
-use rewrite_html::{DomTree, DomUpdate, NodeData};
+use rewrite_html::{DomTree, DomUpdate, HtmlParser, NodeData};
 use std::collections::HashMap;
 use std::sync::Arc;
 use timers::Timers;
@@ -74,16 +74,32 @@ impl DomBindings {
     /// Find the first element with the given `id` attribute, in document order.
     fn get_element_by_id(&self, id: &str) -> i32 {
         for (idx, node) in self.tree.nodes.iter() {
+            let node_id = NodeId(idx as u32);
             if matches!(node, NodeData::Element { .. })
+                && self.is_connected(node_id)
                 && self
                     .tree
-                    .node_attribute(NodeId(idx as u32), "id")
+                    .node_attribute(node_id, "id")
                     .is_some_and(|value| value.as_ref() == id)
             {
                 return idx as i32;
             }
         }
         -1
+    }
+
+    /// Whether `node` is attached to the real document root. Fragment parsing
+    /// (`innerHTML`) leaves orphan `<html>/<body>` nodes behind; queries must not
+    /// match those, so they walk up to confirm a path to [`NodeId::ROOT`].
+    fn is_connected(&self, node: NodeId) -> bool {
+        let mut cursor = Some(node);
+        while let Some(current) = cursor {
+            if current == NodeId::ROOT {
+                return true;
+            }
+            cursor = self.tree.parent(current);
+        }
+        false
     }
 
     /// First element matching `selector` (full selector syntax), or -1.
@@ -114,6 +130,7 @@ impl DomBindings {
             let node_id = NodeId(idx as u32);
             if matches!(node, NodeData::Element { .. })
                 && !self.tree.is_removed(node_id)
+                && self.is_connected(node_id)
                 && matches_selector_list(&self.tree, node_id, &list)
             {
                 out.push(idx as u32);
@@ -224,6 +241,77 @@ impl DomBindings {
         kids.reverse();
         for kid in kids {
             self.collect_text(kid, out);
+        }
+    }
+
+    /// Replace a node's children with the parsed `html` fragment (`innerHTML`).
+    ///
+    /// The fragment is parsed as a document into a fresh *orphan* document node
+    /// (so it never attaches to the real page root), then the synthetic `<body>`'s
+    /// children are reparented under `target`, styled, and announced to layout.
+    fn set_inner_html(&self, handle: i32, html: &str) {
+        let Some(target) = self.node(handle) else {
+            return;
+        };
+        // Clear existing children.
+        for child in self.tree.children(target).collect::<Vec<_>>() {
+            self.tree.remove_node(child);
+            self.subscriptions
+                .notify_dom(DomBroadcast::RemoveNode { node: child, parent: target });
+        }
+
+        // Parse the fragment; newly-created nodes occupy [start, end).
+        let start = self.tree.nodes.count() as u32;
+        {
+            let tree = self.tree.clone();
+            let mut parser =
+                HtmlParser::new(move |update| tree.apply_update(update), self.tree.interner.clone());
+            parser.process(html);
+            parser.finish();
+        }
+        let end = self.tree.nodes.count() as u32;
+
+        // The document parser places flow content under a synthetic <body>.
+        let Some(body) = (start..end)
+            .map(NodeId)
+            .find(|&node| self.is_element_named(node, "body"))
+        else {
+            return;
+        };
+
+        // Reparent the body's children to the target in DOM order (children()
+        // yields reverse-DOM order, so reverse it), then style + announce them.
+        let mut kids: Vec<NodeId> = self.tree.children(body).collect();
+        kids.reverse();
+        for &kid in &kids {
+            self.tree.apply_update(DomUpdate::AppendChild {
+                parent: target,
+                child: kid,
+            });
+        }
+        for &kid in &kids {
+            self.announce_subtree(kid, target);
+        }
+        // Re-match ancestor-dependent (combinator) selectors over the new subtree.
+        self.styler.restyle_subtree(target);
+    }
+
+    /// Whether `node` is an element whose (lowercased) tag equals `name`.
+    fn is_element_named(&self, node: NodeId, name: &str) -> bool {
+        matches!(self.tree.get_node(node),
+            Some(NodeData::Element { tag, .. }) if self.tree.interner.resolve(tag) == name)
+    }
+
+    /// Style every node in a freshly-attached subtree and broadcast each as a
+    /// `CreateNode` so layout builds it (parents before children, DOM order).
+    fn announce_subtree(&self, node: NodeId, parent: NodeId) {
+        self.styler.style_node(node);
+        self.subscriptions
+            .notify_dom(DomBroadcast::CreateNode { node, parent });
+        let mut kids: Vec<NodeId> = self.tree.children(node).collect();
+        kids.reverse();
+        for kid in kids {
+            self.announce_subtree(kid, node);
         }
     }
 
