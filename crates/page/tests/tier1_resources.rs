@@ -202,6 +202,33 @@ fn external_link_stylesheet_matches_inline() {
 }
 
 // ===========================================================================
+// TEST — <img width/height> presentational hints size the box
+// ===========================================================================
+
+#[test]
+fn img_dimension_attrs_size_box() {
+    let reset = common::CSS_RESET;
+    let body = r#"<img id="x" width="120" height="60">"#;
+    let html = format!("<html><head><style>{reset}</style></head><body>{body}</body></html>");
+
+    let browser = Browser::default();
+    let (page, coll) = build_page(&browser);
+    page.load_html(stream::iter(vec![html]));
+    let img = pull_one(&coll, find_by_id(&page.tree, "x"));
+
+    assert_eq!(
+        img.width,
+        Some(rewrite_core::Subpixel::from_px(120)),
+        "img width from attribute; got {img:?}"
+    );
+    assert_eq!(
+        img.height,
+        Some(rewrite_core::Subpixel::from_px(60)),
+        "img height from attribute; got {img:?}"
+    );
+}
+
+// ===========================================================================
 // TEST — @import pulls in a stylesheet's rules
 // ===========================================================================
 

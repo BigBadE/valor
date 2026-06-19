@@ -35,5 +35,6 @@ span, a, em, strong, b, i, u, s, small, big, sub, sup, \
 abbr, cite, code, kbd, samp, var, q, mark, label { \
     display: inline; \
 } \
-img, br, input, select { display: inline; } \
+br, input, select { display: inline; } \
+img { display: inline-block; } \
 ";

@@ -5,7 +5,8 @@ use crate::selectors::{BucketKey, selector_list_keys};
 use dashmap::DashMap;
 use lightningcss::declaration::DeclarationBlock;
 use lightningcss::properties::{Property, PropertyId};
-use lightningcss::stylesheet::ParserOptions;
+use lightningcss::rules::CssRule;
+use lightningcss::stylesheet::{ParserOptions, StyleSheet};
 use rewrite_core::{Database, NodeId, Specificity, Subscriptions};
 use rewrite_html::{ACTIVE, DomTree, FOCUS, HOVER, NodeData};
 use rustc_hash::FxBuildHasher;
@@ -278,6 +279,9 @@ impl Styler {
             }
         }
 
+        // Presentational hints (e.g. <img width=…>) cascade below author rules.
+        self.apply_dimension_hints(node_id);
+
         // Parse and add inline styles as a rule (applied directly to this node).
         if let Some(rule) = parse_inline_styles(node_id, &self.tree) {
             let rule_idx = self.rules.count();
@@ -285,6 +289,31 @@ impl Styler {
             self.inline_rules.insert(rule_idx);
             self.current_inline_rule.insert(node_id, rule_idx);
             self.apply_rule(node_id, rule_idx);
+        }
+    }
+
+    /// Apply HTML presentational size hints: `width`/`height` attributes on
+    /// replaced elements (`<img>`, `<canvas>`, `<video>`, …) map to `width`/
+    /// `height` properties at zero specificity, so any author CSS overrides them.
+    /// This gives replaced elements an intrinsic box size without an image
+    /// decoder. (Written directly to the DB; a later explicit `restyle_subtree`
+    /// of the element would drop the hint — acceptable for static content.)
+    fn apply_dimension_hints(&self, node_id: NodeId) {
+        let NodeData::Element { tag, .. } = &self.tree.nodes[node_id.0 as usize] else {
+            return;
+        };
+        if !matches!(
+            self.tree.interner.resolve(tag),
+            "img" | "canvas" | "video" | "embed" | "iframe" | "object"
+        ) {
+            return;
+        }
+        for attr in ["width", "height"] {
+            if let Some(raw) = self.tree.node_attribute(node_id, attr)
+                && let Some(property) = dimension_property(attr, &raw)
+            {
+                self.db.set_property(node_id, property, Specificity::ZERO);
+            }
         }
     }
 
@@ -822,6 +851,29 @@ fn is_zero_box_default(property: &Property<'static>) -> bool {
         | Property::PaddingLeft(v) => lpa_is_zero(v),
         _ => false,
     }
+}
+
+/// Build a `width`/`height` `Property` from an HTML dimension attribute value.
+/// Bare numbers are pixels (`"100"` → `100px`); `"50%"` is a percentage. Returns
+/// `None` for anything else.
+fn dimension_property(name: &str, raw: &str) -> Option<Property<'static>> {
+    let raw = raw.trim();
+    let value = if raw.ends_with('%') {
+        raw.to_owned()
+    } else if raw.parse::<f32>().is_ok() {
+        format!("{raw}px")
+    } else {
+        return None;
+    };
+    let css = format!("hint {{ {name}: {value} }}");
+    let stylesheet = StyleSheet::parse(&css, ParserOptions::default()).ok()?;
+    stylesheet.rules.0.into_iter().find_map(|rule| match rule {
+        CssRule::Style(style_rule) => {
+            let properties: crate::Properties = style_rule.declarations.into();
+            properties.normal.into_iter().next()
+        }
+        _ => None,
+    })
 }
 
 /// Parse inline style attribute into a ParsedRule if present.
