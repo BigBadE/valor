@@ -689,3 +689,73 @@ fn entry_profile() {
         }
     }
 }
+
+/// Profiling target (no Chrome): tight loop of cold loads + global relayouts on
+/// the L page so a sampling profiler (samply) gets a clean flamegraph of where
+/// formula computation actually spends time. Run:
+///   samply record -- cargo test -p rewrite_page --test bench_vs_chrome \
+///       prof_cold_load --release -- --ignored --nocapture
+#[test]
+#[ignore]
+fn prof_cold_load() {
+    let (html, _) = generate_html(100, 100, 150);
+    let html_with_reset = common::prepend_css_reset(&html);
+
+    // Phase 1: cold loads (parse + style + finalize), fresh page each time.
+    const COLD_ITERS: u32 = 40;
+    let t = Instant::now();
+    for _ in 0..COLD_ITERS {
+        let browser = Browser::default();
+        let page = browser.new_page_headless();
+        let collector = Arc::new(LayoutCollector {
+            layout: Mutex::new(LayoutState::new(
+                page.styler.clone(),
+                page.db.clone(),
+                common::VIEWPORT_WIDTH,
+                common::VIEWPORT_HEIGHT,
+            )),
+        });
+        browser
+            .subscriptions()
+            .add_subscriber(Box::new(CollectorSubscriber(collector.clone())));
+        page.load_html(stream::iter(vec![html_with_reset.clone()]));
+        std::hint::black_box(collector.layout.lock().expect("lock").entry_count());
+    }
+    eprintln!("cold load avg: {:?}", t.elapsed() / COLD_ITERS);
+
+    // Phase 2: global relayouts on a single warm page.
+    let browser = Browser::default();
+    let page = browser.new_page_headless();
+    let collector = Arc::new(LayoutCollector {
+        layout: Mutex::new(LayoutState::new(
+            page.styler.clone(),
+            page.db.clone(),
+            common::VIEWPORT_WIDTH,
+            common::VIEWPORT_HEIGHT,
+        )),
+    });
+    browser
+        .subscriptions()
+        .add_subscriber(Box::new(CollectorSubscriber(collector.clone())));
+    page.load_html(stream::iter(vec![html_with_reset]));
+    let node_count = page.tree.nodes.count() as u32;
+    let body = (0..node_count).map(NodeId).find(|n| {
+        matches!(page.tree.get_node(*n),
+            Some(rewrite_html::NodeData::Element { tag, .. }) if page.tree.interner.resolve(tag) == "body")
+    });
+    if let Some(body) = body {
+        const RELAYOUT_ITERS: u32 = 200;
+        let t = Instant::now();
+        for i in 0..RELAYOUT_ITERS {
+            let prop = width_prop(800 - (i % 2) as i32 * 20);
+            page.db
+                .set_property(body, prop.clone(), rewrite_core::Specificity::INLINE);
+            let mut layout = collector.layout.lock().expect("lock");
+            layout.on_property_change(body, &prop);
+            for n in 0..node_count {
+                std::hint::black_box(layout.get_node(NodeId(n)));
+            }
+        }
+        eprintln!("relayout avg: {:?}", t.elapsed() / RELAYOUT_ITERS);
+    }
+}

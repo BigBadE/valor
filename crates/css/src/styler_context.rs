@@ -85,8 +85,16 @@ impl NodeStylerContext {
 impl StylerAccess for NodeStylerContext {
     fn get_property(&self, prop_id: &PropertyId<'static>) -> Option<Subpixel> {
         rewrite_core::record_css_read(self.node, prop_id);
-        let prop = self.db.get_property(self.node, prop_id.clone())?;
-        property_to_subpixel(&prop, self)
+        // Borrow the stored property instead of cloning it out: the layout pull
+        // reads ~20-30 properties per node and the old `get_property` clone of
+        // the (large) lightningcss `Property` enum on each one was pure waste —
+        // we only read a length/number back out. `property_to_subpixel` runs
+        // under the read guard and may recursively read other properties (e.g.
+        // font-size for `em`); during a layout pull the DB is read-only, so the
+        // nested reads are safe.
+        self.db
+            .with_property(self.node, prop_id, |prop| property_to_subpixel(prop, self))
+            .flatten()
     }
 
     fn get_css_property(&self, prop_id: &PropertyId<'static>) -> Option<Property<'static>> {

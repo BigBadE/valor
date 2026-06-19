@@ -8,7 +8,7 @@
 use crate::db::property_group::{PropertyGroup, classify};
 use crate::db::sparse_tree::SparseTree;
 use crate::db::tree_access::TreeAccess;
-use crate::{NodeId, Specificity};
+use crate::{NodeId, Specificity, record_css_read};
 use lightningcss::properties::border::LineStyle;
 use lightningcss::properties::{Property, PropertyId};
 use std::sync::Arc;
@@ -133,6 +133,48 @@ impl Database {
                 .or_else(|| css_initial_value(&prop_id))
         } else {
             tree.get_local(node, &prop_id)
+        }
+    }
+
+    /// Borrow-based [`Self::get_property`]: resolve the cascaded/inherited value
+    /// and pass it **by reference** to `f` instead of cloning the (large)
+    /// `Property` enum out. This is the hot layout-read path — every length read
+    /// during a layout pull went through `get_property`'s clone; borrowing
+    /// removes that per-read copy. Mirrors `get_property`'s logic exactly
+    /// (border-width computed-value gating, group routing, inheritance walk,
+    /// CSS initial-value fallback). `f` runs while a per-node read guard is held,
+    /// so it must not write the same node's property group (layout reads don't).
+    pub fn with_property<R>(
+        &self,
+        node: NodeId,
+        prop_id: &PropertyId<'static>,
+        f: impl FnOnce(&Property<'static>) -> R,
+    ) -> Option<R> {
+        if is_border_width_prop(prop_id) {
+            record_css_read(node, &border_style_for_width(prop_id));
+            if !self.has_border_style(node, prop_id) {
+                return None;
+            }
+        }
+
+        let group = classify(prop_id)?;
+        let tree = self.tree_for_group(group);
+
+        if group.is_inherited() {
+            let dom_tree = &self.tree;
+            let ancestors = DomAncestors {
+                current: dom_tree.parent(node),
+                tree: dom_tree,
+            };
+            match tree.inherited_local(node, prop_id, ancestors) {
+                Some(local) => tree.with_at_local(local, prop_id, f),
+                // No ancestor sets it: fall back to the CSS initial value, built
+                // on the stack and borrowed (still no per-read clone of a stored
+                // value; the initial only allocates for the rare miss).
+                None => css_initial_value(prop_id).map(|init| f(&init)),
+            }
+        } else {
+            tree.with_local(node, prop_id, f)
         }
     }
 

@@ -175,6 +175,59 @@ impl SparseTree {
         None
     }
 
+    /// Borrow a property at a local id and pass it to `f` without cloning it —
+    /// the per-node map's read guard is held only for the duration of `f`.
+    /// Returns `None` (without calling `f`) when the property is absent.
+    pub fn with_at_local<R>(
+        &self,
+        local: LocalId,
+        prop_id: &PropertyId<'static>,
+        f: impl FnOnce(&Property<'static>) -> R,
+    ) -> Option<R> {
+        self.props[local.0 as usize]
+            .get(prop_id)
+            .map(|entry| f(&entry.property))
+    }
+
+    /// Borrow-based [`Self::get_local`]: pass the property to `f` instead of
+    /// cloning it out. Returns `None` if the node is absent or lacks the
+    /// property.
+    pub fn with_local<R>(
+        &self,
+        node: NodeId,
+        prop_id: &PropertyId<'static>,
+        f: impl FnOnce(&Property<'static>) -> R,
+    ) -> Option<R> {
+        let local = self.local_id(node)?;
+        self.with_at_local(local, prop_id, f)
+    }
+
+    /// Resolve the [`LocalId`] that an inherited read of `prop_id` would land
+    /// on: the node itself, else its nearest in-tree DOM ancestor carrying the
+    /// property. Returns `None` if no node in the chain has it (caller falls
+    /// back to the CSS initial value). Pairs with [`Self::with_at_local`] so the
+    /// inherited read borrows rather than clones.
+    pub fn inherited_local(
+        &self,
+        node: NodeId,
+        prop_id: &PropertyId<'static>,
+        dom_ancestors: impl Iterator<Item = NodeId>,
+    ) -> Option<LocalId> {
+        if let Some(local) = self.local_id(node)
+            && self.props[local.0 as usize].contains_key(prop_id)
+        {
+            return Some(local);
+        }
+        for ancestor in dom_ancestors {
+            if let Some(local) = self.local_id(ancestor)
+                && self.props[local.0 as usize].contains_key(prop_id)
+            {
+                return Some(local);
+            }
+        }
+        None
+    }
+
     /// Remove all properties for a DOM node and drop it from the tree.
     /// (The `LocalId` slot is abandoned — slots are never reused.)
     pub fn remove_node(&self, node: NodeId) {
