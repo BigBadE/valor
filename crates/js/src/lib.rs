@@ -70,6 +70,9 @@ impl JsEngine {
             // SAFETY: the isolate is pinned in a Box and never moved; taking a
             // mutable reference through the pin is sound for scope creation.
             let isolate_mut = unsafe { isolate.as_mut().get_unchecked_mut() };
+            // Drain microtasks (promise reactions) only on an explicit checkpoint,
+            // so the event loop controls async ordering deterministically.
+            isolate_mut.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
             v8::scope!(let scope, isolate_mut);
             let ctx: Local<Context> = Context::new(scope, Default::default());
             Global::new(scope, ctx)
@@ -120,6 +123,65 @@ impl JsEngine {
     pub fn dispatch_event(&mut self, node: NodeId, event_type: &str) -> Result<bool> {
         let script = format!("__valor_dispatch({}, {})", node.0, js_string_literal(event_type));
         Ok(self.eval(&script)? == "true")
+    }
+
+    /// Run the event loop to completion: repeatedly drain the microtask queue
+    /// (promise reactions, `queueMicrotask`) and then fire the next-due
+    /// `setTimeout` callback, until both are empty. This is how async work
+    /// scheduled by scripts actually executes.
+    ///
+    /// Timers fire in logical order (earliest delay first, then insertion order)
+    /// rather than against a wall clock — suitable for headless/deterministic
+    /// runs. A fired callback may schedule more work; a fixed budget bounds
+    /// runaway `setTimeout(f, 0)` chains.
+    ///
+    /// # Errors
+    /// Currently infallible, but returns `Result` for forward compatibility.
+    pub fn run_event_loop(&mut self) -> Result<()> {
+        // SAFETY: the isolate is pinned and re-entered for the loop, then exited.
+        let isolate_mut = unsafe { self.isolate.as_mut().get_unchecked_mut() };
+        unsafe { isolate_mut.enter() };
+        Self::run_loop_impl(isolate_mut, &self.context, self.bindings.as_deref());
+        // SAFETY: balances the matching `enter` above.
+        unsafe { isolate_mut.exit() };
+        Ok(())
+    }
+
+    fn run_loop_impl(
+        isolate_mut: &mut Isolate,
+        context: &Global<Context>,
+        bindings: Option<&DomBindings>,
+    ) {
+        // Bounds a pathological self-rescheduling timer chain.
+        let mut budget = 100_000u32;
+        loop {
+            // 1. Drain microtasks (promise reactions) before the next macrotask.
+            {
+                v8::scope!(let scope, isolate_mut);
+                let local_context: Local<Context> = Local::new(scope, context);
+                let scope = &mut ContextScope::new(scope, local_context);
+                scope.perform_microtask_checkpoint();
+            }
+
+            // 2. Fire the next-due timer, if any.
+            let Some(bindings) = bindings else {
+                break;
+            };
+            let Some(callback) = bindings.take_next_timer() else {
+                break;
+            };
+            if budget == 0 {
+                break;
+            }
+            budget -= 1;
+
+            v8::scope!(let scope, isolate_mut);
+            let local_context: Local<Context> = Local::new(scope, context);
+            let scope = &mut ContextScope::new(scope, local_context);
+            let function = Local::new(scope, &callback);
+            let recv = v8::undefined(scope);
+            let _called = function.call(scope, recv.into(), &[]);
+        }
     }
 
     /// Compile and run `source`, returning the result coerced to a string.

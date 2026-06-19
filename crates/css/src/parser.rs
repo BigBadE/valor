@@ -204,6 +204,21 @@ impl<F: Fn(ParsedRule) + Send + Sync + 'static> CssParser<F> {
     }
 }
 
+/// Parse a standalone selector string (e.g. from `querySelector`) into an owned
+/// [`SelectorList`], by wrapping it in an empty rule and parsing.
+///
+/// Returns `None` if the selector is invalid or empty. This lets callers reuse
+/// the full selector matcher ([`crate::matches_selector_list`]) for arbitrary
+/// selectors rather than re-implementing a parser.
+pub fn parse_selector_list(selector: &str) -> Option<SelectorList<'static>> {
+    let css = format!("{selector} {{}}");
+    let stylesheet = StyleSheet::parse(&css, ParserOptions::default()).ok()?;
+    stylesheet.rules.0.into_iter().find_map(|rule| match rule {
+        CssRule::Style(style_rule) => Some(style_rule.selectors.into_owned()),
+        _ => None,
+    })
+}
+
 /// Parse CSS text and invoke callback for each rule. Returns bytes consumed.
 fn parse_and_emit<F: Fn(ParsedRule)>(
     css_text: &str,

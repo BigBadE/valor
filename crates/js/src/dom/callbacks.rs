@@ -1,0 +1,289 @@
+//! V8 glue: native `__valor_*` callbacks + installation.
+//!
+//! Each callback recovers the shared [`DomBindings`] from its `External` data,
+//! coerces arguments, calls the corresponding DOM operation, and writes the
+//! result back. The actual DOM logic lives on `DomBindings` (in the parent and
+//! sibling modules); this file is only the V8 marshalling boundary.
+
+use super::DomBindings;
+use core::ffi::c_void;
+use v8::{
+    Context, ContextScope, External, Function, FunctionCallbackArguments, Global, Isolate, Local,
+    ReturnValue, String as V8String,
+};
+
+/// Recover the `&DomBindings` an `External` callback-data pointer refers to.
+fn bindings(args: &FunctionCallbackArguments) -> Option<&'static DomBindings> {
+    let external = Local::<External>::try_from(args.data()).ok()?;
+    let ptr = external.value();
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: the pointer was produced from a `&DomBindings` whose backing box is
+    // owned by the `JsEngine` for at least as long as any callback can run.
+    Some(unsafe { &*ptr.cast::<DomBindings>() })
+}
+
+/// Read callback argument `index` as a string ("" if missing/uncoercible).
+fn arg_str(scope: &mut v8::PinScope<'_, '_>, args: &FunctionCallbackArguments, index: i32) -> String {
+    args.get(index)
+        .to_string(scope)
+        .map_or_else(String::new, |value| value.to_rust_string_lossy(scope))
+}
+
+/// Read callback argument `index` as an i32 (-1 if missing/uncoercible).
+fn arg_i32(scope: &mut v8::PinScope<'_, '_>, args: &FunctionCallbackArguments, index: i32) -> i32 {
+    args.get(index).int32_value(scope).unwrap_or(-1)
+}
+
+/// Set a `ReturnValue` to a JS string (undefined if allocation fails).
+fn set_string(scope: &mut v8::PinScope<'_, '_>, ret: &mut ReturnValue, text: &str) {
+    if let Some(value) = V8String::new(scope, text) {
+        ret.set(value.into());
+    } else {
+        ret.set_undefined();
+    }
+}
+
+fn cb_get_element_by_id(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let id = arg_str(scope, &args, 0);
+    ret.set_int32(bindings(&args).map_or(-1, |dom| dom.get_element_by_id(&id)));
+}
+
+fn cb_query_selector(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let selector = arg_str(scope, &args, 0);
+    ret.set_int32(bindings(&args).map_or(-1, |dom| dom.query_selector(&selector)));
+}
+
+fn cb_query_selector_all(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let selector = arg_str(scope, &args, 0);
+    let result = bindings(&args).map_or_else(String::new, |dom| dom.query_selector_all(&selector));
+    set_string(scope, &mut ret, &result);
+}
+
+fn cb_set_style(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let handle = arg_i32(scope, &args, 0);
+    let css = arg_str(scope, &args, 1);
+    if let Some(dom) = bindings(&args) {
+        dom.set_style(handle, &css);
+    }
+    ret.set_undefined();
+}
+
+fn cb_set_attr(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let handle = arg_i32(scope, &args, 0);
+    let name = arg_str(scope, &args, 1);
+    let value = arg_str(scope, &args, 2);
+    if let Some(dom) = bindings(&args) {
+        dom.set_attr(handle, &name, &value);
+    }
+    ret.set_undefined();
+}
+
+fn cb_get_attr(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let handle = arg_i32(scope, &args, 0);
+    let name = arg_str(scope, &args, 1);
+    let result = bindings(&args).map_or_else(String::new, |dom| dom.get_attr(handle, &name));
+    set_string(scope, &mut ret, &result);
+}
+
+fn cb_set_class(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let handle = arg_i32(scope, &args, 0);
+    let class_list = arg_str(scope, &args, 1);
+    if let Some(dom) = bindings(&args) {
+        dom.set_class(handle, &class_list);
+    }
+    ret.set_undefined();
+}
+
+fn cb_get_class(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let handle = arg_i32(scope, &args, 0);
+    let result = bindings(&args).map_or_else(String::new, |dom| dom.get_class(handle));
+    set_string(scope, &mut ret, &result);
+}
+
+fn cb_tag_name(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let handle = arg_i32(scope, &args, 0);
+    let result = bindings(&args).map_or_else(String::new, |dom| dom.tag_name(handle));
+    set_string(scope, &mut ret, &result);
+}
+
+fn cb_get_text(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let handle = arg_i32(scope, &args, 0);
+    let result = bindings(&args).map_or_else(String::new, |dom| dom.get_text_content(handle));
+    set_string(scope, &mut ret, &result);
+}
+
+fn cb_set_text(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let handle = arg_i32(scope, &args, 0);
+    let text = arg_str(scope, &args, 1);
+    if let Some(dom) = bindings(&args) {
+        dom.set_text_content(handle, &text);
+    }
+    ret.set_undefined();
+}
+
+fn cb_ancestors(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let handle = arg_i32(scope, &args, 0);
+    let result = bindings(&args).map_or_else(String::new, |dom| dom.ancestors(handle));
+    set_string(scope, &mut ret, &result);
+}
+
+fn cb_create_element(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let tag = arg_str(scope, &args, 0);
+    ret.set_int32(bindings(&args).map_or(-1, |dom| dom.create_element(&tag)));
+}
+
+fn cb_create_text_node(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let text = arg_str(scope, &args, 0);
+    ret.set_int32(bindings(&args).map_or(-1, |dom| dom.create_text_node(&text)));
+}
+
+fn cb_append_child(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let parent = arg_i32(scope, &args, 0);
+    let child = arg_i32(scope, &args, 1);
+    if let Some(dom) = bindings(&args) {
+        dom.append_child(parent, child);
+    }
+    ret.set_undefined();
+}
+
+fn cb_set_timeout(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let Some(dom) = bindings(&args) else {
+        ret.set_int32(0);
+        return;
+    };
+    let Ok(function) = Local::<Function>::try_from(args.get(0)) else {
+        ret.set_int32(0);
+        return;
+    };
+    let delay = args.get(1).number_value(scope).unwrap_or(0.0);
+    let callback = Global::new(scope, function);
+    ret.set_int32(dom.set_timeout(callback, delay) as i32);
+}
+
+fn cb_clear_timeout(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let id = arg_i32(scope, &args, 0);
+    if let Some(dom) = bindings(&args)
+        && id >= 0
+    {
+        dom.clear_timeout(id as u32);
+    }
+    ret.set_undefined();
+}
+
+/// Install the native `__valor_*` functions onto the global object.
+///
+/// `bindings_ptr` must point to a `DomBindings` that outlives every script
+/// execution on this engine. Run the JS prelude (`super::DOM_PRELUDE`) after this
+/// to build the ergonomic API on top.
+pub(crate) fn install(
+    isolate_mut: &mut Isolate,
+    context: &Global<Context>,
+    bindings_ptr: *const DomBindings,
+) {
+    v8::scope!(let scope, isolate_mut);
+    let local_context: Local<Context> = Local::new(scope, context);
+    let scope = &mut ContextScope::new(scope, local_context);
+    let global = local_context.global(scope);
+
+    macro_rules! register {
+        ($name:expr, $callback:expr) => {{
+            // SAFETY: the External merely carries the bindings pointer; it is
+            // read back (and null-checked) in `bindings()` before any deref.
+            let external = External::new(scope, bindings_ptr as *mut c_void);
+            if let Some(function) = Function::builder($callback).data(external.into()).build(scope)
+                && let Some(key) = V8String::new(scope, $name)
+            {
+                let assigned: Option<bool> = global.set(scope, key.into(), function.into());
+                drop(assigned);
+            }
+        }};
+    }
+
+    register!("__valor_getElementById", cb_get_element_by_id);
+    register!("__valor_querySelector", cb_query_selector);
+    register!("__valor_querySelectorAll", cb_query_selector_all);
+    register!("__valor_setStyle", cb_set_style);
+    register!("__valor_setAttr", cb_set_attr);
+    register!("__valor_getAttr", cb_get_attr);
+    register!("__valor_setClass", cb_set_class);
+    register!("__valor_getClass", cb_get_class);
+    register!("__valor_tagName", cb_tag_name);
+    register!("__valor_getText", cb_get_text);
+    register!("__valor_setText", cb_set_text);
+    register!("__valor_ancestors", cb_ancestors);
+    register!("__valor_createElement", cb_create_element);
+    register!("__valor_createTextNode", cb_create_text_node);
+    register!("__valor_appendChild", cb_append_child);
+    register!("__valor_setTimeout", cb_set_timeout);
+    register!("__valor_clearTimeout", cb_clear_timeout);
+}

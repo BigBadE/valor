@@ -5,7 +5,7 @@ mod selectors;
 mod style;
 mod styler_context;
 pub mod value_resolver;
-pub use parser::{CssParser, ParsedRule, Properties};
+pub use parser::{CssParser, ParsedRule, Properties, parse_selector_list};
 pub use selectors::matches_selector_list;
 pub use style::Styler;
 pub use styler_context::NodeStylerContext;
