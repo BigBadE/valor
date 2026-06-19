@@ -141,6 +141,38 @@ fn set_interval_repeats_until_cleared() {
     assert_eq!(engine.eval("String(n)").expect("read"), "3", "fired 3x then stopped");
 }
 
+/// fetch() resolves to a Response whose text() yields the body (data: URL, so
+/// the test stays offline). Chained .then microtasks run within the loop.
+#[test]
+fn fetch_resolves_body() {
+    let (_browser, mut engine) = engine_for("<html><body></body></html>");
+    engine
+        .eval(
+            "globalThis.out = null;\
+             fetch('data:text/plain,hello%20world')\
+               .then(function (r) { return r.text(); })\
+               .then(function (t) { out = t; });",
+        )
+        .expect("fetch");
+    engine.run_event_loop().expect("loop");
+    assert_eq!(engine.eval("String(out)").expect("read"), "hello world");
+}
+
+/// fetch() rejects on an unsupported scheme; .catch handles it.
+#[test]
+fn fetch_rejects_to_catch() {
+    let (_browser, mut engine) = engine_for("<html><body></body></html>");
+    engine
+        .eval(
+            "globalThis.out = 'pending';\
+             fetch('bogus://nope').then(function () { out = 'resolved'; })\
+               .catch(function () { out = 'rejected'; });",
+        )
+        .expect("fetch");
+    engine.run_event_loop().expect("loop");
+    assert_eq!(engine.eval("out").expect("read"), "rejected");
+}
+
 /// element.focus()/blur(), document.activeElement, and tab-order navigation.
 #[test]
 fn focus_and_tab_order() {

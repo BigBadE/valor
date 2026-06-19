@@ -28,7 +28,14 @@ use rewrite_html::{DomTree, DomUpdate, HtmlParser, NodeData};
 use std::collections::HashMap;
 use std::sync::Arc;
 use timers::{DueTimer, Timers};
-use v8::{Function, Global};
+use v8::{Function, Global, PromiseResolver};
+
+/// A `fetch()` awaiting resolution by the event loop: the requested URL and the
+/// promise resolver to settle once the body arrives.
+pub(crate) struct PendingFetch {
+    pub(crate) url: String,
+    pub(crate) resolver: Global<PromiseResolver>,
+}
 
 /// Host state shared with every native DOM callback (via an `External` pointer).
 pub struct DomBindings {
@@ -41,6 +48,8 @@ pub struct DomBindings {
     timers: RefCell<Timers>,
     /// The currently focused element (`document.activeElement`), if any.
     focused: RefCell<Option<NodeId>>,
+    /// `fetch()` calls awaiting resolution, settled by `run_event_loop`.
+    fetches: RefCell<Vec<PendingFetch>>,
 }
 
 impl DomBindings {
@@ -52,7 +61,18 @@ impl DomBindings {
             subscriptions,
             timers: RefCell::new(Timers::default()),
             focused: RefCell::new(None),
+            fetches: RefCell::new(Vec::new()),
         }
+    }
+
+    /// Queue a `fetch()` to be performed by the event loop.
+    fn queue_fetch(&self, url: String, resolver: Global<PromiseResolver>) {
+        self.fetches.borrow_mut().push(PendingFetch { url, resolver });
+    }
+
+    /// Take one pending fetch to perform (driven by the event loop).
+    pub(crate) fn take_fetch(&self) -> Option<PendingFetch> {
+        self.fetches.borrow_mut().pop()
     }
 
     // --- Node handle helpers -------------------------------------------------

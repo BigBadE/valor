@@ -9,7 +9,7 @@ use super::DomBindings;
 use core::ffi::c_void;
 use v8::{
     Context, ContextScope, External, Function, FunctionCallbackArguments, Global, Isolate, Local,
-    ReturnValue, String as V8String,
+    PromiseResolver, ReturnValue, String as V8String,
 };
 
 /// Recover the `&DomBindings` an `External` callback-data pointer refers to.
@@ -312,6 +312,26 @@ fn cb_focus_next(
     ret.set_int32(bindings(&args).map_or(-1, |dom| dom.focus_next(forward)));
 }
 
+fn cb_fetch(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let Some(dom) = bindings(&args) else {
+        ret.set_undefined();
+        return;
+    };
+    let url = arg_str(scope, &args, 0);
+    let Some(resolver) = PromiseResolver::new(scope) else {
+        ret.set_undefined();
+        return;
+    };
+    // Return the pending promise now; the event loop fetches + settles it later.
+    let promise = resolver.get_promise(scope);
+    dom.queue_fetch(url, Global::new(scope, resolver));
+    ret.set(promise.into());
+}
+
 /// Install the native `__valor_*` functions onto the global object.
 ///
 /// `bindings_ptr` must point to a `DomBindings` that outlives every script
@@ -364,4 +384,5 @@ pub(crate) fn install(
     register!("__valor_blur", cb_blur);
     register!("__valor_activeElement", cb_active_element);
     register!("__valor_focusNext", cb_focus_next);
+    register!("__valor_fetch", cb_fetch);
 }

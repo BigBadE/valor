@@ -35,6 +35,17 @@ pub fn resolve(base: &Url, href: &str) -> anyhow::Result<Url> {
         .with_context(|| format!("failed to resolve {href} against {base}"))
 }
 
+/// Parse `url` (absolute URL or filesystem path) and fetch it as text.
+///
+/// Convenience for callers that hold a string (e.g. JS `fetch`).
+///
+/// # Errors
+/// Returns an error if the URL is invalid or the fetch fails.
+pub async fn fetch_str(url: &str) -> anyhow::Result<String> {
+    let parsed = parse_base_url(url)?;
+    fetch_text(&parsed).await
+}
+
 /// Fetch a resource and decode it as UTF-8 (lossily).
 ///
 /// # Errors

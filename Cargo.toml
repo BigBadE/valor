@@ -13,6 +13,7 @@ members = [
     "crates/layout/crates/util",
     "crates/text",
     "crates/js",
+    "crates/net",
 ]
 
 exclude = [

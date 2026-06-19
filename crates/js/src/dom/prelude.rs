@@ -113,6 +113,20 @@ pub(crate) const DOM_PRELUDE: &str = r#"
   globalThis.clearInterval = function (id) { __valor_clearTimeout(id | 0); };
   globalThis.queueMicrotask = function (fn) { Promise.resolve().then(fn); };
 
+  // fetch(url) → Promise<Response-like>. The native side resolves to the body
+  // string; we wrap it in a minimal Response with text()/json(). (No request
+  // options, headers, or streaming yet.)
+  globalThis.fetch = function (url) {
+    return __valor_fetch(String(url)).then(function (body) {
+      return {
+        ok: true,
+        status: 200,
+        text: function () { return Promise.resolve(body); },
+        json: function () { return Promise.resolve(JSON.parse(body)); }
+      };
+    });
+  };
+
   globalThis.document = {
     getElementById: function (id) { return wrap(__valor_getElementById(String(id))); },
     querySelector: function (s) { return wrap(__valor_querySelector(String(s))); },

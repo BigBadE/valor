@@ -7,8 +7,10 @@ edition.workspace = true
 rewrite_core = { path = "../core" }
 rewrite_html = { path = "../html" }
 rewrite_css = { path = "../css" }
+rewrite_net = { path = "../net" }
 v8 = "150"
 anyhow = "1.0"
+tokio = { version = "1", features = ["rt-multi-thread"] }
 
 [dev-dependencies]
 rewrite_page = { path = "../page" }

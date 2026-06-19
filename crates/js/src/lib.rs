@@ -8,9 +8,11 @@ use anyhow::{Result, anyhow};
 use rewrite_core::{NodeId, Subscriptions};
 use rewrite_css::Styler;
 use rewrite_html::DomTree;
+use rewrite_net::fetch_str;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Once;
+use tokio::runtime::Runtime;
 use v8::{Context, ContextScope, CreateParams, Global, Isolate, Local, OwnedIsolate, Script};
 
 mod dom;
@@ -55,6 +57,9 @@ pub struct JsEngine {
     /// callbacks stays valid for the engine's lifetime (the heap allocation does
     /// not move when the `Box` is stored here).
     bindings: Option<Box<DomBindings>>,
+    /// Runtime used to drive `fetch()` requests synchronously inside the event
+    /// loop (the engine presents a blocking API to its single-threaded caller).
+    runtime: Runtime,
 }
 
 impl JsEngine {
@@ -78,10 +83,13 @@ impl JsEngine {
             Global::new(scope, ctx)
         };
 
+        let runtime = Runtime::new().map_err(|err| anyhow!("failed to create runtime: {err}"))?;
+
         Ok(Self {
             isolate,
             context,
             bindings: None,
+            runtime,
         })
     }
 
@@ -141,7 +149,12 @@ impl JsEngine {
         // SAFETY: the isolate is pinned and re-entered for the loop, then exited.
         let isolate_mut = unsafe { self.isolate.as_mut().get_unchecked_mut() };
         unsafe { isolate_mut.enter() };
-        Self::run_loop_impl(isolate_mut, &self.context, self.bindings.as_deref());
+        Self::run_loop_impl(
+            isolate_mut,
+            &self.context,
+            self.bindings.as_deref(),
+            &self.runtime,
+        );
         // SAFETY: balances the matching `enter` above.
         unsafe { isolate_mut.exit() };
         Ok(())
@@ -151,8 +164,9 @@ impl JsEngine {
         isolate_mut: &mut Isolate,
         context: &Global<Context>,
         bindings: Option<&DomBindings>,
+        runtime: &Runtime,
     ) {
-        // Bounds a pathological self-rescheduling timer chain.
+        // Bounds pathological self-rescheduling timer/fetch chains.
         let mut budget = 100_000u32;
         loop {
             // 1. Drain microtasks (promise reactions) before the next macrotask.
@@ -163,28 +177,65 @@ impl JsEngine {
                 scope.perform_microtask_checkpoint();
             }
 
-            // 2. Fire the next-due timer, if any.
             let Some(bindings) = bindings else {
-                break;
-            };
-            let Some(due) = bindings.take_next_timer() else {
                 break;
             };
             if budget == 0 {
                 break;
             }
-            budget -= 1;
 
-            v8::scope!(let scope, isolate_mut);
-            let local_context: Local<Context> = Local::new(scope, context);
-            let scope = &mut ContextScope::new(scope, local_context);
-            let function = Local::new(scope, &due.callback);
-            let recv = v8::undefined(scope);
-            let _called = function.call(scope, recv.into(), &[]);
+            // 2. Fire the next-due timer, if any.
+            if let Some(due) = bindings.take_next_timer() {
+                budget -= 1;
+                v8::scope!(let scope, isolate_mut);
+                let local_context: Local<Context> = Local::new(scope, context);
+                let scope = &mut ContextScope::new(scope, local_context);
+                let function = Local::new(scope, &due.callback);
+                let recv = v8::undefined(scope);
+                let _called = function.call(scope, recv.into(), &[]);
+                // Re-arm a repeating (setInterval) timer under its stable id.
+                if let Some((id, interval)) = due.repeat {
+                    bindings.rearm_timer(id, interval, Global::new(scope, function));
+                }
+                continue;
+            }
 
-            // Re-arm a repeating (setInterval) timer under its stable id.
-            if let Some((id, interval)) = due.repeat {
-                bindings.rearm_timer(id, interval, Global::new(scope, function));
+            // 3. Otherwise settle a pending fetch (performed synchronously here).
+            if let Some(fetch) = bindings.take_fetch() {
+                budget -= 1;
+                let result = runtime.block_on(fetch_str(&fetch.url));
+                Self::settle_fetch(isolate_mut, context, &fetch.resolver, result);
+                continue;
+            }
+
+            break;
+        }
+    }
+
+    /// Resolve (with the body string) or reject (with an Error) a `fetch`'s
+    /// promise. The follow-on `.then` reactions run on the next loop iteration's
+    /// microtask checkpoint.
+    fn settle_fetch(
+        isolate_mut: &mut Isolate,
+        context: &Global<Context>,
+        resolver: &Global<v8::PromiseResolver>,
+        result: Result<String>,
+    ) {
+        v8::scope!(let scope, isolate_mut);
+        let local_context: Local<Context> = Local::new(scope, context);
+        let scope = &mut ContextScope::new(scope, local_context);
+        let resolver = Local::new(scope, resolver);
+        match result {
+            Ok(body) => {
+                if let Some(value) = v8::String::new(scope, &body) {
+                    let _settled = resolver.resolve(scope, value.into());
+                }
+            }
+            Err(err) => {
+                if let Some(message) = v8::String::new(scope, &err.to_string()) {
+                    let exception = v8::Exception::error(scope, message);
+                    let _settled = resolver.reject(scope, exception);
+                }
             }
         }
     }

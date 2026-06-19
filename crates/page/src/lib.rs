@@ -15,11 +15,12 @@ use tokio::task::LocalSet;
 use url::Url;
 
 mod browser;
-mod net;
 mod ua_stylesheet;
 
+use rewrite_net as net;
+
 pub use browser::Browser;
-pub use net::{fetch_text, parse_base_url, resolve};
+pub use rewrite_net::{fetch_text, parse_base_url, resolve};
 
 /// An author CSS source encountered during HTML parsing, in document order.
 enum CssSource {
