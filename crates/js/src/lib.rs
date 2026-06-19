@@ -5,6 +5,7 @@
 //! changes flow into incremental restyle + relayout.
 
 use anyhow::{Result, anyhow};
+use rewrite_core::{NodeId, Subscriptions};
 use rewrite_css::Styler;
 use rewrite_html::DomTree;
 use std::pin::Pin;
@@ -15,6 +16,24 @@ use v8::{Context, ContextScope, CreateParams, Global, Isolate, Local, OwnedIsola
 mod dom;
 
 pub use dom::DomBindings;
+
+/// Render `text` as a double-quoted JavaScript string literal (escaping quotes,
+/// backslashes, and newlines) for safe interpolation into evaluated source.
+fn js_string_literal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for character in text.chars() {
+        match character {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(character),
+        }
+    }
+    out.push('"');
+    out
+}
 
 /// Initialize the V8 platform exactly once per process.
 fn init_platform() {
@@ -69,8 +88,13 @@ impl JsEngine {
     ///
     /// # Errors
     /// Returns an error if the DOM prelude fails to execute.
-    pub fn attach_dom(&mut self, tree: Arc<DomTree>, styler: Arc<Styler>) -> Result<()> {
-        let bindings = Box::new(DomBindings::new(tree, styler));
+    pub fn attach_dom(
+        &mut self,
+        tree: Arc<DomTree>,
+        styler: Arc<Styler>,
+        subscriptions: Arc<Subscriptions>,
+    ) -> Result<()> {
+        let bindings = Box::new(DomBindings::new(tree, styler, subscriptions));
         let bindings_ptr: *const DomBindings = &*bindings;
         // Keep the box alive for the engine's lifetime before exposing its
         // pointer to V8 callbacks.
@@ -84,6 +108,18 @@ impl JsEngine {
         unsafe { isolate_mut.exit() };
 
         self.eval(dom::DOM_PRELUDE).map(drop)
+    }
+
+    /// Dispatch a DOM event of `event_type` to `node`, running registered
+    /// listeners through the capture → target → bubble phases. Returns `false`
+    /// if a listener called `preventDefault()` (i.e. the default action should be
+    /// cancelled), `true` otherwise. Requires [`Self::attach_dom`] first.
+    ///
+    /// # Errors
+    /// Returns an error if event dispatch raises an uncaught exception.
+    pub fn dispatch_event(&mut self, node: NodeId, event_type: &str) -> Result<bool> {
+        let script = format!("__valor_dispatch({}, {})", node.0, js_string_literal(event_type));
+        Ok(self.eval(&script)? == "true")
     }
 
     /// Compile and run `source`, returning the result coerced to a string.

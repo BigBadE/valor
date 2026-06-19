@@ -8,9 +8,10 @@
 //! attribute writes — so script-driven changes flow into incremental relayout.
 
 use core::ffi::c_void;
-use rewrite_core::NodeId;
+use rewrite_core::{DomBroadcast, NodeId, Subscriptions};
 use rewrite_css::Styler;
-use rewrite_html::{DomTree, NodeData};
+use rewrite_html::{DomTree, DomUpdate, NodeData};
+use std::collections::HashMap;
 use std::sync::Arc;
 use v8::{
     Context, ContextScope, External, Function, FunctionCallbackArguments, Global, Isolate, Local,
@@ -21,12 +22,72 @@ use v8::{
 pub struct DomBindings {
     tree: Arc<DomTree>,
     styler: Arc<Styler>,
+    subscriptions: Arc<Subscriptions>,
 }
 
 impl DomBindings {
-    /// Create bindings over a page's DOM tree and styler.
-    pub fn new(tree: Arc<DomTree>, styler: Arc<Styler>) -> Self {
-        Self { tree, styler }
+    /// Create bindings over a page's DOM tree, styler, and subscription bus.
+    pub fn new(tree: Arc<DomTree>, styler: Arc<Styler>, subscriptions: Arc<Subscriptions>) -> Self {
+        Self {
+            tree,
+            styler,
+            subscriptions,
+        }
+    }
+
+    /// Document-order ancestor path from the document root down to `node`
+    /// (inclusive), as a space-joined id list. Used by JS event dispatch to walk
+    /// the capture/bubble path.
+    fn ancestors(&self, handle: i32) -> String {
+        let Some(start) = self.node_any(handle) else {
+            return String::new();
+        };
+        let mut chain = vec![start.0];
+        let mut current = self.tree.parent(start);
+        while let Some(parent) = current {
+            chain.push(parent.0);
+            current = self.tree.parent(parent);
+        }
+        chain.reverse();
+        chain
+            .into_iter()
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// Create a detached element with the given tag; returns its node handle.
+    fn create_element(&self, tag: &str) -> i32 {
+        let interned = self.tree.interner.get_or_intern(tag.to_ascii_lowercase());
+        let data = NodeData::Element {
+            tag: interned,
+            attributes: HashMap::new(),
+        };
+        let node = self.tree.apply_update(DomUpdate::CreateNode(data));
+        self.styler.style_node(node);
+        node.0 as i32
+    }
+
+    /// Append `child` to `parent`, re-cascade, and broadcast the structural
+    /// change so layout picks up the new node.
+    fn append_child(&self, parent: i32, child: i32) {
+        let (Some(parent), Some(child)) = (self.node(parent), self.node_any(child)) else {
+            return;
+        };
+        self.tree
+            .apply_update(DomUpdate::AppendChild { parent, child });
+        self.styler.restyle_node(child);
+        self.subscriptions
+            .notify_dom(DomBroadcast::CreateNode { node: child, parent });
+    }
+
+    /// Resolve a handle to any existing node (element or otherwise).
+    fn node_any(&self, handle: i32) -> Option<NodeId> {
+        if handle < 0 {
+            return None;
+        }
+        let node = NodeId(handle as u32);
+        (self.tree.get_node(node).is_some()).then_some(node)
     }
 
     /// Find the first element with the given `id` attribute, in document order.
@@ -269,6 +330,39 @@ fn cb_tag_name(
     set_string(scope, &mut ret, &result);
 }
 
+fn cb_ancestors(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let handle = arg_i32(scope, &args, 0);
+    let result = bindings(&args).map_or_else(String::new, |dom| dom.ancestors(handle));
+    set_string(scope, &mut ret, &result);
+}
+
+fn cb_create_element(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let tag = arg_str(scope, &args, 0);
+    let result = bindings(&args).map_or(-1, |dom| dom.create_element(&tag));
+    ret.set_int32(result);
+}
+
+fn cb_append_child(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let parent = arg_i32(scope, &args, 0);
+    let child = arg_i32(scope, &args, 1);
+    if let Some(dom) = bindings(&args) {
+        dom.append_child(parent, child);
+    }
+    ret.set_undefined();
+}
+
 /// Set a `ReturnValue` to a JS string (undefined if allocation fails).
 fn set_string(scope: &mut v8::PinScope<'_, '_>, ret: &mut ReturnValue, text: &str) {
     if let Some(value) = V8String::new(scope, text) {
@@ -318,6 +412,9 @@ pub(crate) fn install(
     register!("__valor_setClass", cb_set_class);
     register!("__valor_getClass", cb_get_class);
     register!("__valor_tagName", cb_tag_name);
+    register!("__valor_ancestors", cb_ancestors);
+    register!("__valor_createElement", cb_create_element);
+    register!("__valor_appendChild", cb_append_child);
 }
 
 /// JS prelude: builds `document` + an `Element` wrapper over the native surface.
@@ -363,16 +460,64 @@ pub(crate) const DOM_PRELUDE: &str = r#"
   });
   Element.prototype.getAttribute = function (n) { var v = __valor_getAttr(this.__id, n); return v === '' ? null : v; };
   Element.prototype.setAttribute = function (n, v) { __valor_setAttr(this.__id, n, String(v)); };
+  Element.prototype.appendChild = function (child) { __valor_appendChild(this.__id, child.__id); return child; };
 
   function wrap(id) { return id < 0 ? null : new Element(id); }
+
+  // --- Events: listeners + capture/bubble dispatch, all in JS ---------------
+  // id -> { type -> [ { fn, capture } ] }
+  var listeners = Object.create(null);
+  Element.prototype.addEventListener = function (type, fn, capture) {
+    var id = this.__id;
+    var byType = listeners[id] || (listeners[id] = Object.create(null));
+    (byType[type] || (byType[type] = [])).push({ fn: fn, capture: !!capture });
+  };
+  Element.prototype.removeEventListener = function (type, fn, capture) {
+    var byType = listeners[this.__id];
+    if (!byType || !byType[type]) return;
+    var want = !!capture;
+    byType[type] = byType[type].filter(function (l) { return !(l.fn === fn && l.capture === want); });
+  };
+  Element.prototype.dispatchEvent = function (ev) { return dispatch(this.__id, ev.type); };
+
+  function dispatch(targetId, type) {
+    var ids = __valor_ancestors(targetId).split(/\s+/).filter(Boolean).map(function (x) { return parseInt(x, 10); });
+    var stopped = false;
+    var event = {
+      type: type, target: wrap(targetId), currentTarget: null, defaultPrevented: false,
+      preventDefault: function () { this.defaultPrevented = true; },
+      stopPropagation: function () { stopped = true; }
+    };
+    function invoke(id, phase) {
+      var byType = listeners[id];
+      if (!byType || !byType[type]) return;
+      var list = byType[type].slice();
+      for (var i = 0; i < list.length && !stopped; i++) {
+        var wantCapture = phase === 'capture';
+        if (phase === 'target' || list[i].capture === wantCapture) {
+          event.currentTarget = wrap(id);
+          try { list[i].fn.call(event.currentTarget, event); } catch (e) {}
+        }
+      }
+    }
+    for (var i = 0; i < ids.length - 1 && !stopped; i++) invoke(ids[i], 'capture');
+    if (!stopped) invoke(targetId, 'target');
+    for (var j = ids.length - 2; j >= 0 && !stopped; j--) invoke(ids[j], 'bubble');
+    return !event.defaultPrevented;
+  }
+  globalThis.__valor_dispatch = dispatch;
 
   globalThis.document = {
     getElementById: function (id) { return wrap(__valor_getElementById(String(id))); },
     querySelector: function (s) { return wrap(__valor_querySelector(String(s))); },
     querySelectorAll: function (s) {
       return __valor_querySelectorAll(String(s)).split(/\s+/).filter(Boolean).map(function (x) { return wrap(parseInt(x, 10)); });
-    }
+    },
+    createElement: function (tag) { return wrap(__valor_createElement(String(tag))); }
   };
+  Object.defineProperty(globalThis.document, 'body', {
+    get: function () { return wrap(__valor_querySelector('body')); }
+  });
   globalThis.Element = Element;
 })();
 "#;
