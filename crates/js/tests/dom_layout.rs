@@ -311,3 +311,57 @@ fn js_create_and_append_grows_layout() {
         "created node flows after #a (y=30); got {made:?}"
     );
 }
+
+/// Read an element's node handle by id via the engine.
+fn node_id(engine: &mut JsEngine, dom_id: &str) -> NodeId {
+    let script = format!("String(document.getElementById('{dom_id}').__id)");
+    NodeId(engine.eval(&script).expect("eval id").parse::<u32>().expect("id"))
+}
+
+/// Full input loop: hit-test a point → dispatch the click to that node → the
+/// JS listener mutates the DOM → layout reflows. (Tier 3 ↔ Tier 2 join.)
+#[test]
+fn click_at_point_dispatches_and_reflows() {
+    let html = "<html><head><style>html,body{margin:0;padding:0} #btn{height:50px}</style></head>\
+        <body><div id=\"btn\"></div><div id=\"b\" style=\"height:10px\"></div></body></html>";
+    let browser = Browser::default();
+    let (collector, mut engine) = setup(html, &browser);
+
+    engine
+        .eval(
+            "var b = document.getElementById('b');\
+             document.getElementById('btn').addEventListener('click', function () { b.style.height = '90px'; });",
+        )
+        .expect("register");
+    let b = node_id(&mut engine, "b");
+    let btn = node_id(&mut engine, "btn");
+
+    // Hit-test a point inside #btn (which spans y 0..50, full width).
+    let target = collector.layout.lock().expect("lock").hit_test(10.0, 25.0);
+    assert_eq!(target, Some(btn), "hit-test resolves the button");
+
+    // Dispatch the synthesized click to the hit node; its listener grows #b.
+    engine.dispatch_event(target.expect("target"), "click").expect("dispatch");
+
+    let b_after = collector.layout.lock().expect("lock").get_node(b);
+    assert_eq!(b_after.height, Some(px(90)), "#b grew via click at point");
+}
+
+/// z-index orders overlapping hit-test candidates above document order: #high
+/// comes first in the document but has the larger z-index, so it wins the point.
+#[test]
+fn hit_test_respects_z_index() {
+    let html = "<html><head><style>html,body{margin:0;padding:0}\
+        #high,#low{position:absolute;top:0;left:0;width:100px;height:100px}\
+        #high{z-index:2} #low{z-index:1}</style></head>\
+        <body><div id=\"high\"></div><div id=\"low\"></div></body></html>";
+    let browser = Browser::default();
+    let (collector, mut engine) = setup(html, &browser);
+
+    let high = node_id(&mut engine, "high");
+
+    // Both boxes cover (50,50); document order alone would pick #low (later),
+    // but #high has the higher z-index.
+    let target = collector.layout.lock().expect("lock").hit_test(50.0, 50.0);
+    assert_eq!(target, Some(high), "higher z-index wins over document order");
+}

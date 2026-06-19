@@ -1,5 +1,6 @@
 //! Main renderer.
 
+use lightningcss::properties::position::ZIndex;
 use lightningcss::properties::{Property, PropertyId};
 use rewrite_core::{
     Axis, Database, DomBroadcast, Formula, NodeId, PropertyGroup, ResolveContext, StylerFactory,
@@ -131,14 +132,16 @@ impl LayoutState {
     }
 
     /// Hit-test a viewport point: return the topmost node whose computed box
-    /// contains `(x, y)`, in CSS pixels. "Topmost" is approximated as the last
-    /// node in document order that contains the point (later content paints over
-    /// earlier, and a descendant comes after its ancestor) — z-index stacking is
-    /// not yet modeled. Nodes without a resolved box, and removed nodes, are
-    /// skipped. Returns `None` when nothing contains the point.
+    /// contains `(x, y)`, in CSS pixels. "Topmost" is ordered by `z-index`
+    /// (higher wins), with document order as the tiebreaker (later content
+    /// paints over earlier, and a descendant comes after its ancestor). This is
+    /// an approximation — real CSS stacking contexts are not modeled. Nodes
+    /// without a resolved box, and removed nodes, are skipped. Returns `None`
+    /// when nothing contains the point.
     pub fn hit_test(&self, x: f32, y: f32) -> Option<NodeId> {
         let tree = self.styler.tree();
         let mut hit = None;
+        let mut best = (i32::MIN, 0u32); // (z-index, document index)
         for idx in 0..tree.nodes.count() as u32 {
             let node = NodeId(idx);
             if tree.is_removed(node) {
@@ -153,10 +156,23 @@ impl LayoutState {
             let (left, top) = (bx.to_f32(), by.to_f32());
             let (right, bottom) = ((bx + bw).to_f32(), (by + bh).to_f32());
             if x >= left && x < right && y >= top && y < bottom {
-                hit = Some(node);
+                let rank = (self.z_index(node), idx);
+                if rank >= best {
+                    best = rank;
+                    hit = Some(node);
+                }
             }
         }
         hit
+    }
+
+    /// The node's `z-index` as an integer (`auto` / unset → 0). Used to order
+    /// overlapping hit-test candidates.
+    fn z_index(&self, node: NodeId) -> i32 {
+        match self.db.get_property(node, &PropertyId::ZIndex) {
+            Some(Property::ZIndex(ZIndex::Integer(value))) => value,
+            _ => 0,
+        }
     }
 
     /// The active layout formulas for a node: width, height, x, y. These are the
