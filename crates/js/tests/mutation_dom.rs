@@ -264,6 +264,26 @@ fn hidden_property_hides_and_reflows() {
     assert_eq!(b_box.y, Some(px(0)), "#b reflowed up to y=0 after #a hidden; got {b_box:?}");
 }
 
+/// An auto-height container shrinks when one of its children is hidden.
+#[test]
+fn container_shrinks_when_child_hidden() {
+    let html = "<html><head><style>html,body{margin:0;padding:0}</style></head><body>\
+        <div id=\"wrap\"><div id=\"a\" style=\"height:30px\"></div>\
+        <div id=\"b\" style=\"height:20px\"></div></div></body></html>";
+    let browser = Browser::default();
+    let (collector, mut engine) = setup(html, &browser);
+    let wrap = node_by_dom_id(&mut engine, "wrap");
+
+    assert_eq!(collector.layout.lock().expect("lock").get_node(wrap).height, Some(px(50)), "baseline #wrap = 30+20");
+
+    engine
+        .eval("document.getElementById('a').hidden = true;")
+        .expect("hide");
+
+    let wrap_box = collector.layout.lock().expect("lock").get_node(wrap);
+    assert_eq!(wrap_box.height, Some(px(20)), "#wrap shrinks to 20 after #a hidden; got {wrap_box:?}");
+}
+
 /// `getBoundingClientRect()` returns the node's real laid-out geometry once a
 /// live-layout query is installed (the mechanism `js_host` uses in production).
 #[test]

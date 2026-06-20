@@ -106,15 +106,18 @@ fn block_child_height_query(styler: &dyn StylerAccess) -> Option<&'static Formul
     if styler.is_intrinsic() {
         return Some(inline_height!());
     }
-    // Inline elements are inline content.
-    if matches!(
-        super::DisplayType::of_element(styler),
-        Some(super::DisplayType::Inline)
-    ) {
-        return Some(inline_height!());
+    // `display:none` children contribute no height. Returning `None` here (rather
+    // than letting the height resolve to None via the child's separately-cached
+    // size entry) makes a `display` toggle reflow the container: the
+    // `DisplayType::of_element` read records the aggregate's dependency on this
+    // child's display, and skipping avoids reading the child's stale height entry.
+    match super::DisplayType::of_element(styler) {
+        None => None,
+        // Inline elements are inline content.
+        Some(super::DisplayType::Inline) => Some(inline_height!()),
+        // Block-level children use height with sibling margin collapse.
+        Some(_) => collapsed_margin_box_height(styler),
     }
-    // Block-level children use height with sibling margin collapse.
-    collapsed_margin_box_height(styler)
 }
 
 /// Height contribution of a block child, accounting for sibling margin collapse.
