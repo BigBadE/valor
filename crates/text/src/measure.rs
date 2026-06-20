@@ -75,7 +75,10 @@ pub fn measure_text(
 
     let (line_height, ascent, descent) = resolve_metrics(font_system, attrs, font_size);
 
-    let metrics = Metrics::new(font_size, line_height);
+    // cosmic-text asserts a non-zero line height; a degenerate font can report
+    // zero metrics even at a positive font-size. Shape with a positive height
+    // (advance widths are independent of it); the reported height stays exact.
+    let metrics = Metrics::new(font_size, line_height.max(1.0));
     let mut buffer = Buffer::new(font_system, metrics);
 
     buffer.set_size(font_system, None, None);
@@ -139,7 +142,9 @@ pub fn measure_text_wrapped(
 
     let glyph_height = ascent + descent;
 
-    let metrics = Metrics::new(font_size, line_height);
+    // See `measure_text`: clamp the shaping line height positive (cosmic-text
+    // asserts non-zero) without affecting reported metrics.
+    let metrics = Metrics::new(font_size, line_height.max(1.0));
     let mut buffer = Buffer::new(font_system, metrics);
 
     buffer.set_size(font_system, Some(max_width), None);
