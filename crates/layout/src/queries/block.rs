@@ -10,7 +10,9 @@
 
 use lightningcss::properties::PropertyId;
 use lightningcss::values::length::LengthPercentageOrAuto;
-use rewrite_core::{Axis, Formula, NodeId, SingleRelationship, StylerAccess, Subpixel};
+use rewrite_core::{
+    Axis, Formula, MultiRelationship, NodeId, SingleRelationship, StylerAccess, Subpixel,
+};
 
 /// Resolve callback type matching `ComputeFn`.
 type ResolveFn<'a> =
@@ -443,19 +445,73 @@ fn fused_block_offset_x(
     resolve(css_prop!(MarginLeft), node, styler).or(Some(Subpixel::ZERO))
 }
 
+/// Batch: each child's prefix sum of preceding siblings' vertical margin-box
+/// sizes — the value of `aggregate!(Sum, PrevSiblings, margin_box_size_query)`
+/// for every child, computed in one O(n) forward pass over the container's
+/// children instead of O(n) per child (O(n²) for a flat container of n blocks).
+static MARGIN_BOX_PREFIX_V: Formula = Formula::Imperative(margin_box_prefix_v);
+
+fn margin_box_prefix_v(
+    _node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Vec<(NodeId, Subpixel)>> {
+    let parent = styler.related(SingleRelationship::Parent);
+    // `related_iter(Children)` yields reverse-DOM order; reverse to DOM order so
+    // the forward prefix sum matches `Sum(PrevSiblings)` (preceding siblings).
+    let mut children = parent.related_iter(MultiRelationship::Children);
+    children.reverse();
+    let mut out = Vec::with_capacity(children.len());
+    let mut running = Subpixel::ZERO;
+    for child in &children {
+        out.push((child.node_id(), running));
+        if let Some(formula) = margin_box_size_query(child.as_ref(), Axis::Vertical)
+            && let Some(size) = resolve(formula, child.node_id(), child.as_ref())
+        {
+            running += size;
+        }
+    }
+    Some(out)
+}
+
+/// Batch: each child's running max of preceding siblings'
+/// `first_child_margin_top_query` — the value of
+/// `aggregate!(Max, PrevSiblings, first_child_margin_top_query)` for every
+/// child, in one O(n) pass. Tracks the max as an `Option` and emits `ZERO` when
+/// no preceding sibling contributed a value, matching the aggregate's
+/// `unwrap_or(ZERO)` at the call site (so negative margins are not clamped).
+static FIRST_CHILD_MT_PREFIX_MAX_V: Formula = Formula::Imperative(first_child_mt_prefix_max_v);
+
+fn first_child_mt_prefix_max_v(
+    _node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Vec<(NodeId, Subpixel)>> {
+    let parent = styler.related(SingleRelationship::Parent);
+    // Reverse-DOM → DOM order (see `margin_box_prefix_v`).
+    let mut children = parent.related_iter(MultiRelationship::Children);
+    children.reverse();
+    let mut out = Vec::with_capacity(children.len());
+    let mut running: Option<Subpixel> = None;
+    for child in &children {
+        out.push((child.node_id(), running.unwrap_or(Subpixel::ZERO)));
+        if let Some(formula) = first_child_margin_top_query(child.as_ref(), Axis::Vertical)
+            && let Some(value) = resolve(formula, child.node_id(), child.as_ref())
+        {
+            running = Some(running.map_or(value, |prev| prev.max(value)));
+        }
+    }
+    Some(out)
+}
+
 fn fused_block_offset_y(
     node: NodeId,
     styler: &dyn StylerAccess,
     resolve: &mut ResolveFn<'_>,
 ) -> Option<Subpixel> {
-    // Prefix sum of previous siblings' margin boxes (kept as one aggregate
-    // entry; its linearization is tracked separately).
-    let prefix = resolve(
-        aggregate!(Sum, PrevSiblings, margin_box_size_query, Axis::Vertical),
-        node,
-        styler,
-    )
-    .unwrap_or(Subpixel::ZERO);
+    // Prefix sum of previous siblings' margin boxes, memoized once per container
+    // (O(n) total) rather than re-summed per child.
+    let prefix = resolve(&MARGIN_BOX_PREFIX_V, node, styler).unwrap_or(Subpixel::ZERO);
 
     let prev = styler.related(SingleRelationship::PrevSibling);
     if prev.node_id() == node {
@@ -486,17 +542,8 @@ fn fused_block_offset_y(
     } else {
         // Parent collapses with its first child: subtract the absorbed
         // first-child margin-top so subsequent siblings don't double-count it.
-        let fc_max = resolve(
-            aggregate!(
-                Max,
-                PrevSiblings,
-                first_child_margin_top_query,
-                Axis::Vertical
-            ),
-            node,
-            styler,
-        )
-        .unwrap_or(Subpixel::ZERO);
+        let fc_max =
+            resolve(&FIRST_CHILD_MT_PREFIX_MAX_V, node, styler).unwrap_or(Subpixel::ZERO);
         Some(prefix - prev_mb - fc_max + collapsed)
     }
 }
