@@ -600,6 +600,23 @@ impl Styler {
         self.set_dynamic_state(node, FOCUS, on);
     }
 
+    /// Serialize a node's cascaded computed value for the CSS property `name`
+    /// (e.g. `display`, `background-color`) to a CSS string, backing
+    /// `getComputedStyle`. Returns `None` when `name` is unknown/custom or the
+    /// node has no stored value (the caller treats that as the empty string —
+    /// matching a property left at its initial value). Note: this is the
+    /// *cascaded* value, not a used value, so length-valued layout properties
+    /// (e.g. `width`) read as their specified form, not resolved pixels.
+    pub fn computed_property_css(&self, node: NodeId, name: &str) -> Option<String> {
+        use lightningcss::printer::PrinterOptions;
+        let prop_id = PropertyId::from(name).into_owned();
+        if matches!(prop_id, PropertyId::Custom(_)) {
+            return None;
+        }
+        let property = self.db.get_property(node, &prop_id)?;
+        property.value_to_css_string(PrinterOptions::default()).ok()
+    }
+
     /// Replace a node's inline `style` declaration with `css_text` and re-cascade.
     ///
     /// This is the `element.style.* = …` seam for scripting: it parses the full

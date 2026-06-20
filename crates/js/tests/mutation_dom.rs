@@ -274,6 +274,37 @@ fn get_bounding_client_rect_reports_geometry() {
     assert_eq!(offsets, "120x50", "offsetWidth/Height reflect the box");
 }
 
+/// `getComputedStyle` returns real cascaded *layout* values: UA `display`,
+/// JS-set inline styles, and the live nature of the returned object. (Paint
+/// properties like `color` aren't stored — the engine has no painting tier — so
+/// those read "", same as the old empty stub: no regression.)
+#[test]
+fn get_computed_style_reports_cascade() {
+    let html = "<html><head><style>html,body{margin:0;padding:0}</style></head>\
+        <body><div id=\"a\"></div><span id=\"s\"></span></body></html>";
+    let browser = Browser::default();
+    let (_collector, mut engine) = setup(html, &browser);
+
+    let result = engine
+        .eval(
+            "var a = document.getElementById('a');\
+             var disp = getComputedStyle(a).display;\
+             a.style.width = '50px'; a.style.display = 'none';\
+             var w = getComputedStyle(a).getPropertyValue('width');\
+             var after = getComputedStyle(a).display;\
+             var spanDisp = getComputedStyle(document.getElementById('s')).display;\
+             [disp, w, after, spanDisp].join('|')",
+        )
+        .expect("computed");
+    // <div> block (UA), inline width reflects as specified, the live object sees
+    // a later display:none write, <span> is inline (UA).
+    assert_eq!(
+        result,
+        "block|50px|none|inline",
+        "getComputedStyle reflects UA display, JS inline writes, and is live"
+    );
+}
+
 /// `innerHTML`/`outerHTML` getters serialize the live DOM (incl. JS mutations).
 #[test]
 fn inner_html_getter_serializes() {

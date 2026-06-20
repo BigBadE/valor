@@ -843,6 +843,14 @@ impl DomBindings {
         self.get_attr(handle, "class")
     }
 
+    /// `getComputedStyle(el)[name]` / `.getPropertyValue(name)`: the node's
+    /// cascaded computed value for the CSS property `name` (kebab-case), or "".
+    fn computed_style(&self, handle: i32, name: &str) -> String {
+        self.node(handle)
+            .and_then(|node| self.styler.computed_property_css(node, name))
+            .unwrap_or_default()
+    }
+
     /// Read the (lowercased) tag name.
     fn tag_name(&self, handle: i32) -> String {
         self.node(handle)

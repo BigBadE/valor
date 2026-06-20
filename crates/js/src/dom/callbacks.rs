@@ -475,6 +475,17 @@ fn cb_serialize(
     set_string(scope, &mut ret, &result);
 }
 
+fn cb_computed_style(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let handle = arg_i32(scope, &args, 0);
+    let name = arg_str(scope, &args, 1);
+    let result = bindings(&args).map_or_else(String::new, |dom| dom.computed_style(handle, &name));
+    set_string(scope, &mut ret, &result);
+}
+
 fn cb_set_timeout(
     scope: &mut v8::PinScope<'_, '_>,
     args: FunctionCallbackArguments,
@@ -654,6 +665,7 @@ pub(crate) fn install(
     register!("__valor_cloneNode", cb_clone_node);
     register!("__valor_rect", cb_rect);
     register!("__valor_serialize", cb_serialize);
+    register!("__valor_computedStyle", cb_computed_style);
     register!("__valor_setTimeout", cb_set_timeout);
     register!("__valor_setInterval", cb_set_interval);
     register!("__valor_clearTimeout", cb_clear_timeout);

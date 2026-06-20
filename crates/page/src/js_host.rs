@@ -379,12 +379,8 @@ const BOOTSTRAP_JS: &str = r#"
              addEventListener: function () {}, removeEventListener: function () {},
              dispatchEvent: function () { return false; } };
   };
-  W.getComputedStyle = function () {
-    return new Proxy({}, { get: function (t, p) {
-      if (p === 'getPropertyValue') return function () { return ''; };
-      return '';
-    } });
-  };
+  // getComputedStyle is the real, styler-backed implementation from the DOM
+  // prelude — do NOT define it here (this runs after and would clobber it).
   W.scrollTo = function () {}; W.scroll = function () {}; W.scrollBy = function () {};
   W.alert = function () {}; W.confirm = function () { return false; }; W.prompt = function () { return null; };
   W.open = function () { return null; }; W.close = function () {}; W.print = function () {};

@@ -478,6 +478,24 @@ pub(crate) const DOM_PRELUDE: &str = r#"
   Object.defineProperty(document, 'scrollingElement', { get: function () { return wrap(__valor_querySelector('html')); } });
   W.document = document;
 
+  // getComputedStyle: real cascaded values from the styler (kebab-cased keys),
+  // "" when a property has no stored value (i.e. left at its initial). Length-
+  // valued layout props read as specified, not resolved px (no used-value pass).
+  W.getComputedStyle = function (el) {
+    var id = (el && el.__id !== undefined) ? el.__id : -1;
+    function get(prop) { return id < 0 ? '' : __valor_computedStyle(id, kebab(String(prop))); }
+    return new Proxy({}, {
+      get: function (t, p) {
+        if (p === 'getPropertyValue') return function (prop) { return get(prop); };
+        if (p === 'getPropertyPriority') return function () { return ''; };
+        if (p === 'length') return 0;
+        if (p === 'item') return function () { return ''; };
+        if (typeof p !== 'string') return undefined;
+        return get(p);
+      }
+    });
+  };
+
   // Non-standard helper to advance keyboard focus (real Tab-key wiring belongs
   // to the input layer): returns the newly-focused element.
   W.__valor_focusNextElement = function (forward) { return wrap(__valor_focusNext(forward !== false)); };
