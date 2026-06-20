@@ -86,6 +86,19 @@ pub(crate) const DOM_PRELUDE: &str = r#"
   reflect('id', 'id'); reflect('src', 'src'); reflect('href', 'href'); reflect('type', 'type');
   reflect('value', 'value'); reflect('name', 'name'); reflect('alt', 'alt'); reflect('title', 'title');
   reflect('rel', 'rel'); reflect('htmlFor', 'for'); reflect('placeholder', 'placeholder'); reflect('role', 'role');
+  // Boolean attribute reflections: getter = presence, setter toggles. `hidden`
+  // drives the UA `[hidden]{display:none}` rule so toggling it hides/shows.
+  function reflectBool(prop, attr) {
+    // Set the canonical non-empty value (e.g. hidden="hidden"): the override
+    // layer treats "" as "removed", so an empty boolean attribute would read as
+    // absent. Presence is what the `[attr]` selectors and hasAttribute see.
+    def(prop,
+      function () { return __valor_hasAttr(this.__id, attr); },
+      function (v) { if (v) { __valor_setAttr(this.__id, attr, attr); } else { __valor_removeAttr(this.__id, attr); } });
+  }
+  reflectBool('hidden', 'hidden'); reflectBool('disabled', 'disabled'); reflectBool('checked', 'checked');
+  reflectBool('selected', 'selected'); reflectBool('readOnly', 'readonly'); reflectBool('required', 'required');
+  reflectBool('multiple', 'multiple'); reflectBool('autofocus', 'autofocus');
   def('className',
     function () { return __valor_getClass(this.__id); },
     function (v) { __valor_setClass(this.__id, String(v)); moRecord({ type: 'attributes', targetId: this.__id, attributeName: 'class' }); });

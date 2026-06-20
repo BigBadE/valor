@@ -613,8 +613,52 @@ impl Styler {
         if matches!(prop_id, PropertyId::Custom(_)) {
             return None;
         }
-        let property = self.db.get_property(node, &prop_id)?;
+        let property = self.computed_value(node, &prop_id, name)?;
         property.value_to_css_string(PrinterOptions::default()).ok()
+    }
+
+    /// The computed value of `prop_id` on `node`: the DB's resolved value for
+    /// layout properties, else the cascade winner recomputed from the node's
+    /// matched rules (for paint properties the layout DB does not store), else —
+    /// for an inherited property with no own declaration — the nearest
+    /// ancestor's value. Backs [`Self::computed_property_css`].
+    fn computed_value(
+        &self,
+        node: NodeId,
+        prop_id: &PropertyId<'static>,
+        name: &str,
+    ) -> Option<Property<'static>> {
+        if let Some(property) = self.db.get_property(node, prop_id) {
+            return Some(property);
+        }
+        // Paint properties aren't stored in the layout DB — recompute the
+        // single-property cascade winner from the node's matched rules.
+        if node.0 as usize >= self.matched_rules.count() {
+            return None;
+        }
+        if let Some(property) = self.cascade_winner(node, prop_id) {
+            return Some(property.clone());
+        }
+        if is_inherited_property(name) {
+            let mut cursor = self.tree.parent(node);
+            let mut guard = self.tree.nodes.count() + 1;
+            while let Some(ancestor) = cursor {
+                if let Some(property) = self.db.get_property(ancestor, prop_id) {
+                    return Some(property);
+                }
+                if (ancestor.0 as usize) < self.matched_rules.count()
+                    && let Some(property) = self.cascade_winner(ancestor, prop_id)
+                {
+                    return Some(property.clone());
+                }
+                if guard == 0 {
+                    break;
+                }
+                guard -= 1;
+                cursor = self.tree.parent(ancestor);
+            }
+        }
+        None
     }
 
     /// Replace a node's inline `style` declaration with `css_text` and re-cascade.
@@ -1086,4 +1130,44 @@ fn parse_inline_styles(node_id: NodeId, tree: &DomTree) -> Option<ParsedRule> {
             node_id,
             properties: decls.into(),
         })
+}
+
+/// Whether a CSS property inherits by default, so `getComputedStyle` resolves it
+/// from the nearest ancestor when a node has no own declaration. Covers the
+/// common inherited properties (CSS 2.1 + text/list/font modules).
+fn is_inherited_property(name: &str) -> bool {
+    matches!(
+        name,
+        "color"
+            | "cursor"
+            | "direction"
+            | "font"
+            | "font-family"
+            | "font-size"
+            | "font-style"
+            | "font-variant"
+            | "font-weight"
+            | "font-stretch"
+            | "letter-spacing"
+            | "line-height"
+            | "list-style"
+            | "list-style-image"
+            | "list-style-position"
+            | "list-style-type"
+            | "quotes"
+            | "tab-size"
+            | "text-align"
+            | "text-indent"
+            | "text-justify"
+            | "text-transform"
+            | "text-shadow"
+            | "visibility"
+            | "white-space"
+            | "word-break"
+            | "word-spacing"
+            | "caret-color"
+            | "hyphens"
+            | "orphans"
+            | "widows"
+    )
 }

@@ -236,6 +236,33 @@ fn injected_inline_script_runs_and_lays_out() {
     assert_eq!(made.y, Some(px(25)), "injected node flows after #a (y=25); got {made:?}");
 }
 
+/// Setting `element.hidden = true` reflects the attribute, matches the UA
+/// `[hidden]` rule, computes to `display:none`, and drops the element's box.
+#[test]
+fn hidden_property_hides_element() {
+    let html = "<html><head><style>html,body{margin:0;padding:0}</style></head><body>\
+        <div id=\"a\" style=\"height:30px\"></div>\
+        <div id=\"b\" style=\"height:20px\"></div></body></html>";
+    let browser = Browser::default();
+    let (collector, mut engine) = setup(html, &browser);
+    let a = node_by_dom_id(&mut engine, "a");
+
+    assert!(
+        collector.layout.lock().expect("lock").get_node(a).width.is_some(),
+        "baseline: #a has a box"
+    );
+
+    let display = engine
+        .eval("var a = document.getElementById('a'); a.hidden = true;\
+               [String(a.hidden), getComputedStyle(a).display].join('|')")
+        .expect("hide");
+    assert_eq!(display, "true|none", "hidden reflects and computes display:none");
+
+    // The hidden element loses its box (display:none → no layout box).
+    let a_box = collector.layout.lock().expect("lock").get_node(a);
+    assert_eq!(a_box.width, None, "#a has no box once hidden; got {a_box:?}");
+}
+
 /// `getBoundingClientRect()` returns the node's real laid-out geometry once a
 /// live-layout query is installed (the mechanism `js_host` uses in production).
 #[test]
@@ -274,14 +301,15 @@ fn get_bounding_client_rect_reports_geometry() {
     assert_eq!(offsets, "120x50", "offsetWidth/Height reflect the box");
 }
 
-/// `getComputedStyle` returns real cascaded *layout* values: UA `display`,
-/// JS-set inline styles, and the live nature of the returned object. (Paint
-/// properties like `color` aren't stored — the engine has no painting tier — so
-/// those read "", same as the old empty stub: no regression.)
+/// `getComputedStyle` returns real cascaded values: UA `display`, JS-set inline
+/// styles (layout + paint), inherited paint values from an ancestor, and the
+/// live nature of the returned object.
 #[test]
 fn get_computed_style_reports_cascade() {
-    let html = "<html><head><style>html,body{margin:0;padding:0}</style></head>\
-        <body><div id=\"a\"></div><span id=\"s\"></span></body></html>";
+    let html = "<html><head><style>html,body{margin:0;padding:0}\
+        .red{color:rgb(10,20,30)}</style></head>\
+        <body><div id=\"a\" class=\"red\"><span id=\"child\"></span></div>\
+        <span id=\"s\"></span></body></html>";
     let browser = Browser::default();
     let (_collector, mut engine) = setup(html, &browser);
 
@@ -289,19 +317,24 @@ fn get_computed_style_reports_cascade() {
         .eval(
             "var a = document.getElementById('a');\
              var disp = getComputedStyle(a).display;\
+             var color = getComputedStyle(a).color;\
+             var inherited = getComputedStyle(document.getElementById('child')).color;\
              a.style.width = '50px'; a.style.display = 'none';\
              var w = getComputedStyle(a).getPropertyValue('width');\
              var after = getComputedStyle(a).display;\
              var spanDisp = getComputedStyle(document.getElementById('s')).display;\
-             [disp, w, after, spanDisp].join('|')",
+             [disp, color, inherited, w, after, spanDisp].join('|')",
         )
         .expect("computed");
-    // <div> block (UA), inline width reflects as specified, the live object sees
-    // a later display:none write, <span> is inline (UA).
+    // <div> block (UA); own paint color via cascade; child inherits color;
+    // inline width reflects as specified; the live object sees a later
+    // display:none write; bare <span> is inline (UA).
+    // Color value is correct; lightningcss serializes it in hex form (#0a141e)
+    // rather than a browser's rgb(...) — cosmetic, the computed value matches.
     assert_eq!(
         result,
-        "block|50px|none|inline",
-        "getComputedStyle reflects UA display, JS inline writes, and is live"
+        "block|#0a141e|#0a141e|50px|none|inline",
+        "getComputedStyle reflects UA display, paint values (own + inherited), inline writes, and is live"
     );
 }
 

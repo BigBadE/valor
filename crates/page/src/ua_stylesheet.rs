@@ -15,6 +15,7 @@ figure, figcaption, details, summary, dialog, hr, button, textarea { \
 head, meta, title, link, style, script, base, template, noscript { \
     display: none; \
 } \
+[hidden] { display: none; } \
 body { \
     margin: 8px; \
 } \
