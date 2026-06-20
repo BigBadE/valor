@@ -126,6 +126,16 @@ pub fn get_font_metrics(
     attrs: &Attrs<'_>,
     font_size: f32,
 ) -> Option<FontMetricsData> {
+    // Zero (or negative) font-size — common via the `font-size: 0` whitespace
+    // hack — yields zero-area text. cosmic-text's `Buffer` asserts a non-zero
+    // line height, so short-circuit before constructing it.
+    if font_size <= 0.0 {
+        return Some(FontMetricsData {
+            ascent: 0.0,
+            descent: 0.0,
+            line_height: 0.0,
+        });
+    }
     // Use a large enough line_height so shaping is not constrained.
     let metrics = Metrics::new(font_size, font_size * 2.0);
     let mut buffer = Buffer::new(font_sys, metrics);

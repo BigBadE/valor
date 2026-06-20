@@ -26,8 +26,51 @@ pub fn resolve_length(value: &LengthValue, styler: &dyn StylerAccess) -> Subpixe
 /// (parent's) font-size, not the element's own. This function uses the
 /// parent's styler for font-relative units to avoid infinite recursion.
 pub fn resolve_length_for_font_size(value: &LengthValue, styler: &dyn StylerAccess) -> Subpixel {
+    use std::cell::Cell;
+
+    // `em`/`lh` on `font-size` resolve against the *parent's* font-size, which
+    // recursively resolves its own. The chain is normally finite (it reaches a
+    // node with an absolute font-size, ultimately the root), but a degenerate
+    // tree — the document node is its own parent, or a font-size that
+    // transitively refers back to itself — would recurse until the stack
+    // overflows. Bound the walk: at the root (no real parent) or past a generous
+    // depth, resolve font-relative units against the initial 16px, since no
+    // inherited font-size exists to scale against.
+    thread_local! {
+        static FS_DEPTH: Cell<u32> = const { Cell::new(0) };
+    }
+    struct DepthGuard;
+    impl Drop for DepthGuard {
+        fn drop(&mut self) {
+            FS_DEPTH.with(|cell| cell.set(cell.get() - 1));
+        }
+    }
+    let _guard = DepthGuard;
+    let depth = FS_DEPTH.with(|cell| {
+        let next = cell.get() + 1;
+        cell.set(next);
+        next
+    });
+
     let parent = styler.related(SingleRelationship::Parent);
+    if parent.node_id() == styler.node_id() || depth > 100 {
+        return resolve_font_size_without_parent(value, styler);
+    }
     resolve_length_with_context(value, styler, parent.as_ref())
+}
+
+/// Resolve a `font-size` length when there is no inherited font-size to scale
+/// against (the root element, or a degenerate self-referential chain): font-
+/// relative units fall back to the initial 16px; all other units resolve
+/// normally against this node (which never recurses into font-size).
+fn resolve_font_size_without_parent(value: &LengthValue, styler: &dyn StylerAccess) -> Subpixel {
+    const INITIAL_FONT_PX: f32 = 16.0;
+    match value {
+        LengthValue::Em(v) | LengthValue::Rem(v) | LengthValue::Lh(v) | LengthValue::Rlh(v) => {
+            Subpixel::from_f32(v * INITIAL_FONT_PX)
+        }
+        _ => resolve_length_with_context(value, styler, styler),
+    }
 }
 
 /// Core resolution: `styler` provides viewport info, `font_ctx` provides

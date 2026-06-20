@@ -62,6 +62,17 @@ pub fn measure_text(
     attrs: &Attrs<'_>,
     font_size: f32,
 ) -> TextMetrics {
+    // Zero (or negative) font-size yields zero-area text; cosmic-text's `Buffer`
+    // asserts a non-zero line height, so return empty metrics before shaping.
+    if font_size <= 0.0 {
+        return TextMetrics {
+            width: 0.0,
+            height: 0.0,
+            ascent: 0.0,
+            descent: 0.0,
+        };
+    }
+
     let (line_height, ascent, descent) = resolve_metrics(font_system, attrs, font_size);
 
     let metrics = Metrics::new(font_size, line_height);
@@ -111,6 +122,19 @@ pub fn measure_text_wrapped(
     font_size: f32,
     max_width: f32,
 ) -> WrappedTextMetrics {
+    // Zero (or negative) font-size yields zero-area text; cosmic-text's `Buffer`
+    // asserts a non-zero line height, so return empty metrics before shaping.
+    if font_size <= 0.0 {
+        return WrappedTextMetrics {
+            total_height: 0.0,
+            line_count: 0,
+            max_line_width: 0.0,
+            line_height: 0.0,
+            ascent: 0.0,
+            descent: 0.0,
+        };
+    }
+
     let (line_height, ascent, descent) = resolve_metrics(font_system, attrs, font_size);
 
     let glyph_height = ascent + descent;
