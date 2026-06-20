@@ -76,6 +76,12 @@ pub struct DomBindings {
     pending_scripts: RefCell<VecDeque<PendingScript>>,
     /// Optional live-layout geometry source backing `getBoundingClientRect`.
     rect_query: RefCell<Option<RectQuery>>,
+    /// Monotonic count of content-affecting DOM mutations (node create/insert/
+    /// remove, attribute/class/text writes). A quiescence watchdog reads this to
+    /// tell "still building the page" from "spinning in JS with the DOM settled",
+    /// so it can stop a runaway script as soon as the page goes quiet instead of
+    /// waiting out the hard deadline. `Arc` so the watchdog thread can share it.
+    activity: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl DomBindings {
@@ -91,7 +97,29 @@ impl DomBindings {
             base: RefCell::new(None),
             pending_scripts: RefCell::new(VecDeque::new()),
             rect_query: RefCell::new(None),
+            activity: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
+    }
+
+    /// A shared handle to the content-mutation counter (for a quiescence
+    /// watchdog). Reads observe every [`Self::touch`] from the JS thread.
+    pub(crate) fn activity_counter(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        self.activity.clone()
+    }
+
+    /// Record one content-affecting DOM mutation.
+    fn touch(&self) {
+        self.activity
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Apply any restyles queued during a JS task (see
+    /// [`rewrite_css::Styler::flush_pending_restyles`]). Called at task
+    /// boundaries (end of `eval` / event-loop turn) so an embedder reading layout
+    /// after JS — without going through a measuring native callback — still sees
+    /// current style. Coalescing still applies *within* a task.
+    pub(crate) fn flush_styles(&self) {
+        self.styler.flush_pending_restyles();
     }
 
     /// Set the page base URL used to resolve relative script / fetch targets.
@@ -111,6 +139,9 @@ impl DomBindings {
         let Some(node) = self.node_any(handle) else {
             return String::new();
         };
+        // Apply any queued re-cascades before measuring, so geometry reflects the
+        // latest style (coalesced restyle — see `Styler::flush_pending_restyles`).
+        self.styler.flush_pending_restyles();
         let borrow = self.rect_query.borrow();
         let Some(query) = borrow.as_ref() else {
             return String::new();
@@ -139,7 +170,9 @@ impl DomBindings {
     /// URLs against the page base first.
     fn queue_fetch(&self, url: String, resolver: Global<PromiseResolver>) {
         let url = self.resolve_url(&url).unwrap_or(url);
-        self.fetches.borrow_mut().push(PendingFetch { url, resolver });
+        self.fetches
+            .borrow_mut()
+            .push(PendingFetch { url, resolver });
     }
 
     /// Take one pending fetch to perform (driven by the event loop).
@@ -245,6 +278,21 @@ impl DomBindings {
         false
     }
 
+    /// Whether to cascade `node` now. Normally a node is styled only once it is
+    /// connected (detached subtrees are styled in one pass when their ancestor
+    /// attaches — see [`Styler::register_node`]). `VALOR_EAGER_STYLE` forces the
+    /// old eager behavior (style at every create/mutation) for A/B measurement.
+    fn should_restyle(&self, node: NodeId) -> bool {
+        self.eager_style() || self.is_connected(node)
+    }
+
+    /// Cached `VALOR_EAGER_STYLE` env check (diagnostic A/B toggle).
+    fn eager_style(&self) -> bool {
+        use std::sync::OnceLock;
+        static EAGER: OnceLock<bool> = OnceLock::new();
+        *EAGER.get_or_init(|| std::env::var_os("VALOR_EAGER_STYLE").is_some())
+    }
+
     /// First element matching `selector` (full selector syntax), or -1.
     fn query_selector(&self, selector: &str) -> i32 {
         self.matching_nodes(selector, true)
@@ -320,7 +368,16 @@ impl DomBindings {
             attributes: HashMap::new(),
         };
         let node = self.tree.apply_update(DomUpdate::CreateNode(data));
-        self.styler.style_node(node);
+        // Index the node but defer its cascade: a detached node's match is
+        // redone (with ancestor context) by the restyle when its subtree
+        // connects, so matching now would be thrown away. See
+        // `Styler::register_node`.
+        if self.eager_style() {
+            self.styler.style_node(node);
+        } else {
+            self.styler.register_node(node);
+        }
+        self.touch();
         node.0 as i32
     }
 
@@ -329,6 +386,7 @@ impl DomBindings {
         let node = self
             .tree
             .apply_update(DomUpdate::CreateNode(NodeData::Text(text.into())));
+        self.touch();
         node.0 as i32
     }
 
@@ -339,6 +397,7 @@ impl DomBindings {
         let node = self
             .tree
             .apply_update(DomUpdate::CreateNode(NodeData::Comment(text.into())));
+        self.touch();
         node.0 as i32
     }
 
@@ -360,8 +419,14 @@ impl DomBindings {
         let reference = self.node_any(reference).filter(|&r| r != child);
         let old_parent = self.tree.insert_before(parent, child, reference);
         // Re-match ancestor-dependent (combinator) selectors over the moved
-        // subtree, not just the node, so descendants pick up new context.
-        self.styler.restyle_subtree(child);
+        // subtree, not just the node, so descendants pick up new context — but
+        // only once it is actually connected to the document. A subtree built
+        // detached (the common framework pattern) is styled in one pass when an
+        // ancestor finally attaches, so styling each intermediate insert would
+        // just be redone. See `Styler::register_node`.
+        if self.should_restyle(child) {
+            self.styler.queue_restyle(child);
+        }
         match old_parent {
             Some(old_parent) if old_parent != parent => {
                 self.subscriptions.notify_dom(DomBroadcast::MoveNode {
@@ -371,10 +436,13 @@ impl DomBindings {
                 });
             }
             _ => {
-                self.subscriptions
-                    .notify_dom(DomBroadcast::CreateNode { node: child, parent });
+                self.subscriptions.notify_dom(DomBroadcast::CreateNode {
+                    node: child,
+                    parent,
+                });
             }
         }
+        self.touch();
         self.maybe_enqueue_script(child);
     }
 
@@ -385,8 +453,11 @@ impl DomBindings {
             return;
         };
         if self.tree.remove_child(parent, child) {
-            self.subscriptions
-                .notify_dom(DomBroadcast::RemoveNode { node: child, parent });
+            self.subscriptions.notify_dom(DomBroadcast::RemoveNode {
+                node: child,
+                parent,
+            });
+            self.touch();
         }
     }
 
@@ -434,7 +505,9 @@ impl DomBindings {
         let mut kids: Vec<NodeId> = self.tree.children(node).collect();
         kids.reverse(); // children() yields reverse-DOM order
         kids.into_iter()
-            .filter(|&kid| !elements_only || matches!(self.tree.get_node(kid), Some(NodeData::Element { .. })))
+            .filter(|&kid| {
+                !elements_only || matches!(self.tree.get_node(kid), Some(NodeData::Element { .. }))
+            })
             .map(|kid| kid.0.to_string())
             .collect::<Vec<_>>()
             .join(" ")
@@ -524,7 +597,10 @@ impl DomBindings {
 
     /// `node.nodeType`: 1 element, 3 text, 8 comment, 9 document, 0 unknown.
     fn node_type(&self, handle: i32) -> i32 {
-        match self.node_any(handle).and_then(|node| self.tree.get_node(node)) {
+        match self
+            .node_any(handle)
+            .and_then(|node| self.tree.get_node(node))
+        {
             Some(NodeData::Element { .. }) => 1,
             Some(NodeData::Text(_)) => 3,
             Some(NodeData::Comment(_)) => 8,
@@ -536,7 +612,10 @@ impl DomBindings {
     /// `node.nodeName`: uppercase tag for elements, `#text`/`#comment`/
     /// `#document` for the others.
     fn node_name(&self, handle: i32) -> String {
-        match self.node_any(handle).and_then(|node| self.tree.get_node(node)) {
+        match self
+            .node_any(handle)
+            .and_then(|node| self.tree.get_node(node))
+        {
             Some(NodeData::Element { tag, .. }) => self.tree.interner.resolve(tag).to_uppercase(),
             Some(NodeData::Text(_)) => "#text".to_owned(),
             Some(NodeData::Comment(_)) => "#comment".to_owned(),
@@ -548,7 +627,10 @@ impl DomBindings {
     /// `characterData.data` / text-node `nodeValue`: the raw text of a text or
     /// comment node ("" for elements).
     fn node_value(&self, handle: i32) -> String {
-        match self.node_any(handle).and_then(|node| self.tree.get_node(node)) {
+        match self
+            .node_any(handle)
+            .and_then(|node| self.tree.get_node(node))
+        {
             Some(NodeData::Text(text)) | Some(NodeData::Comment(text)) => text.to_string(),
             _ => String::new(),
         }
@@ -568,7 +650,10 @@ impl DomBindings {
     fn remove_attr(&self, handle: i32, name: &str) {
         if let Some(node) = self.node(handle) {
             self.tree.set_attribute(node, name, "");
-            self.styler.restyle_subtree(node);
+            self.touch();
+            if self.should_restyle(node) {
+                self.styler.queue_restyle(node);
+            }
         }
     }
 
@@ -638,21 +723,23 @@ impl DomBindings {
         };
         for child in self.tree.children(node).collect::<Vec<_>>() {
             self.tree.remove_node(child);
-            self.subscriptions
-                .notify_dom(DomBroadcast::RemoveNode { node: child, parent: node });
+            self.subscriptions.notify_dom(DomBroadcast::RemoveNode {
+                node: child,
+                parent: node,
+            });
         }
         let text_node = self
             .tree
             .apply_update(DomUpdate::CreateNode(NodeData::Text(text.into())));
-        self.tree
-            .apply_update(DomUpdate::AppendChild {
-                parent: node,
-                child: text_node,
-            });
+        self.tree.apply_update(DomUpdate::AppendChild {
+            parent: node,
+            child: text_node,
+        });
         self.subscriptions.notify_dom(DomBroadcast::CreateNode {
             node: text_node,
             parent: node,
         });
+        self.touch();
     }
 
     /// Concatenated text of a node's descendants (`textContent` getter).
@@ -690,16 +777,20 @@ impl DomBindings {
         // Clear existing children.
         for child in self.tree.children(target).collect::<Vec<_>>() {
             self.tree.remove_node(child);
-            self.subscriptions
-                .notify_dom(DomBroadcast::RemoveNode { node: child, parent: target });
+            self.subscriptions.notify_dom(DomBroadcast::RemoveNode {
+                node: child,
+                parent: target,
+            });
         }
 
         // Parse the fragment; newly-created nodes occupy [start, end).
         let start = self.tree.nodes.count() as u32;
         {
             let tree = self.tree.clone();
-            let mut parser =
-                HtmlParser::new(move |update| tree.apply_update(update), self.tree.interner.clone());
+            let mut parser = HtmlParser::new(
+                move |update| tree.apply_update(update),
+                self.tree.interner.clone(),
+            );
             parser.process(html);
             parser.finish();
         }
@@ -726,8 +817,13 @@ impl DomBindings {
         for &kid in &kids {
             self.announce_subtree(kid, target);
         }
-        // Re-match ancestor-dependent (combinator) selectors over the new subtree.
-        self.styler.restyle_subtree(target);
+        // One cascade over the new subtree — and only if it is connected (a
+        // detached target is styled when its ancestor attaches). `announce_subtree`
+        // only registered the nodes, so this is their single match pass.
+        if self.should_restyle(target) {
+            self.styler.queue_restyle(target);
+        }
+        self.touch();
     }
 
     /// Serialize a node to HTML (`innerHTML`/`outerHTML` getter). `outer`
@@ -797,7 +893,13 @@ impl DomBindings {
     /// Style every node in a freshly-attached subtree and broadcast each as a
     /// `CreateNode` so layout builds it (parents before children, DOM order).
     fn announce_subtree(&self, node: NodeId, parent: NodeId) {
-        self.styler.style_node(node);
+        // Register (index) only; the caller runs one `restyle_subtree` over the
+        // whole attached subtree, which is the actual match pass.
+        if self.eager_style() {
+            self.styler.style_node(node);
+        } else {
+            self.styler.register_node(node);
+        }
         self.subscriptions
             .notify_dom(DomBroadcast::CreateNode { node, parent });
         let mut kids: Vec<NodeId> = self.tree.children(node).collect();
@@ -811,14 +913,19 @@ impl DomBindings {
     fn set_style(&self, handle: i32, css_text: &str) {
         if let Some(node) = self.node(handle) {
             self.styler.set_inline_style(node, css_text);
+            self.touch();
         }
     }
 
-    /// Set an attribute and re-cascade the subtree.
+    /// Set an attribute and re-cascade the subtree (only if connected — a
+    /// detached node is styled when its ancestor attaches).
     fn set_attr(&self, handle: i32, name: &str, value: &str) {
         if let Some(node) = self.node(handle) {
             self.tree.set_attribute(node, name, value);
-            self.styler.restyle_subtree(node);
+            self.touch();
+            if self.should_restyle(node) {
+                self.styler.queue_restyle(node);
+            }
         }
     }
 
@@ -830,11 +937,15 @@ impl DomBindings {
             .unwrap_or_default()
     }
 
-    /// Replace the class list and re-cascade the subtree.
+    /// Replace the class list and re-cascade the subtree (only if connected — a
+    /// detached node is styled when its ancestor attaches).
     fn set_class(&self, handle: i32, class_list: &str) {
         if let Some(node) = self.node(handle) {
             self.tree.set_class(node, class_list);
-            self.styler.restyle_subtree(node);
+            self.touch();
+            if self.should_restyle(node) {
+                self.styler.queue_restyle(node);
+            }
         }
     }
 
@@ -846,6 +957,9 @@ impl DomBindings {
     /// `getComputedStyle(el)[name]` / `.getPropertyValue(name)`: the node's
     /// cascaded computed value for the CSS property `name` (kebab-case), or "".
     fn computed_style(&self, handle: i32, name: &str) -> String {
+        // Flush queued re-cascades so `getComputedStyle` reflects the latest
+        // style (coalesced restyle — see `Styler::flush_pending_restyles`).
+        self.styler.flush_pending_restyles();
         self.node(handle)
             .and_then(|node| self.styler.computed_property_css(node, name))
             .unwrap_or_default()
@@ -871,7 +985,9 @@ impl DomBindings {
 
     /// Schedule a repeating `setInterval` callback; returns its timer id.
     fn set_interval(&self, callback: Global<Function>, delay_ms: f64) -> u32 {
-        self.timers.borrow_mut().add(delay_ms, Some(delay_ms), callback)
+        self.timers
+            .borrow_mut()
+            .add(delay_ms, Some(delay_ms), callback)
     }
 
     /// Cancel a pending timer (`clearTimeout` / `clearInterval`).
@@ -974,8 +1090,20 @@ impl DomBindings {
 fn is_void_element(tag: &str) -> bool {
     matches!(
         tag,
-        "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input"
-            | "link" | "meta" | "param" | "source" | "track" | "wbr"
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
     )
 }
 

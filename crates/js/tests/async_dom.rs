@@ -16,7 +16,11 @@ fn engine_for(html: &str) -> (Browser, JsEngine) {
     page.load_html(stream::iter(vec![html.to_owned()]));
     let mut engine = JsEngine::new().expect("engine");
     engine
-        .attach_dom(page.tree.clone(), page.styler.clone(), page.subscriptions.clone())
+        .attach_dom(
+            page.tree.clone(),
+            page.styler.clone(),
+            page.subscriptions.clone(),
+        )
         .expect("attach_dom");
     // Keep tree/styler alive via the engine's Arc clones; drop the Page wrapper.
     std::mem::forget(page);
@@ -92,9 +96,14 @@ fn query_selector_full_syntax() {
 
     // Descendant selector: only the span inside .outer.
     let tag = engine
-        .eval("var el = document.querySelector('.outer .leaf'); el ? el.getAttribute('id') : 'null'")
+        .eval(
+            "var el = document.querySelector('.outer .leaf'); el ? el.getAttribute('id') : 'null'",
+        )
         .expect("eval");
-    assert_eq!(tag, "target", "descendant selector matched the nested .leaf");
+    assert_eq!(
+        tag, "target",
+        "descendant selector matched the nested .leaf"
+    );
 
     // Compound selector span.leaf matches both; querySelectorAll returns 2.
     let count = engine
@@ -112,7 +121,9 @@ fn text_content_get_set() {
 
     // Getter concatenates nested text in document order.
     assert_eq!(
-        engine.eval("document.getElementById('a').textContent").expect("eval"),
+        engine
+            .eval("document.getElementById('a').textContent")
+            .expect("eval"),
         "onetwo"
     );
 
@@ -138,7 +149,11 @@ fn set_interval_repeats_until_cleared() {
         )
         .expect("schedule");
     engine.run_event_loop().expect("loop");
-    assert_eq!(engine.eval("String(n)").expect("read"), "3", "fired 3x then stopped");
+    assert_eq!(
+        engine.eval("String(n)").expect("read"),
+        "3",
+        "fired 3x then stopped"
+    );
 }
 
 /// fetch() resolves to a Response whose text() yields the body (data: URL, so
@@ -183,31 +198,43 @@ fn focus_and_tab_order() {
     let (_browser, mut engine) = engine_for(html);
 
     assert_eq!(
-        engine.eval("document.activeElement ? 'some' : 'null'").expect("x"),
+        engine
+            .eval("document.activeElement ? 'some' : 'null'")
+            .expect("x"),
         "null",
         "nothing focused initially"
     );
 
-    engine.eval("document.getElementById('b').focus();").expect("focus");
+    engine
+        .eval("document.getElementById('b').focus();")
+        .expect("focus");
     assert_eq!(
-        engine.eval("document.activeElement.getAttribute('id')").expect("x"),
+        engine
+            .eval("document.activeElement.getAttribute('id')")
+            .expect("x"),
         "b"
     );
 
     // Tab forward from #b skips the non-focusable div and lands on <a>#d.
     assert_eq!(
-        engine.eval("__valor_focusNextElement(true).getAttribute('id')").expect("tab"),
+        engine
+            .eval("__valor_focusNextElement(true).getAttribute('id')")
+            .expect("tab"),
         "d"
     );
     // Tab forward again wraps to the first focusable (#a).
     assert_eq!(
-        engine.eval("__valor_focusNextElement(true).getAttribute('id')").expect("tab"),
+        engine
+            .eval("__valor_focusNextElement(true).getAttribute('id')")
+            .expect("tab"),
         "a"
     );
 
     engine.eval("document.activeElement.blur();").expect("blur");
     assert_eq!(
-        engine.eval("document.activeElement ? 'some' : 'null'").expect("x"),
+        engine
+            .eval("document.activeElement ? 'some' : 'null'")
+            .expect("x"),
         "null",
         "blur clears focus"
     );
@@ -229,23 +256,31 @@ fn inner_html_replaces_children() {
 
     // The two new <p> are matchable; the old <span> is gone.
     assert_eq!(
-        engine.eval("String(document.querySelectorAll('p.a').length)").expect("q"),
+        engine
+            .eval("String(document.querySelectorAll('p.a').length)")
+            .expect("q"),
         "2",
         "both parsed <p> are present"
     );
     assert_eq!(
-        engine.eval("String(document.querySelectorAll('span').length)").expect("q"),
+        engine
+            .eval("String(document.querySelectorAll('span').length)")
+            .expect("q"),
         "0",
         "old child removed"
     );
     // Concatenated text reflects the new children, in order.
     assert_eq!(
-        engine.eval("document.getElementById('host').textContent").expect("t"),
+        engine
+            .eval("document.getElementById('host').textContent")
+            .expect("t"),
         "xy"
     );
     // Orphan <body>/<html> from fragment parsing must NOT be matched.
     assert_eq!(
-        engine.eval("String(document.querySelectorAll('body').length)").expect("q"),
+        engine
+            .eval("String(document.querySelectorAll('body').length)")
+            .expect("q"),
         "1",
         "fragment parse leaves no extra connected <body>"
     );

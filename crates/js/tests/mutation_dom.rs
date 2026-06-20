@@ -4,7 +4,7 @@
 //! `cloneNode` — the surface a client-rendered framework drives.
 
 use futures::stream;
-use rewrite_core::{DomBroadcast, NodeId, Subscriber, Subpixel};
+use rewrite_core::{DomBroadcast, NodeId, Subpixel, Subscriber};
 use rewrite_js::JsEngine;
 use rewrite_page::Browser;
 use rewrite_renderer::LayoutState;
@@ -19,25 +19,44 @@ struct LayoutCollector {
 
 impl Subscriber for LayoutCollector {
     fn on_property(&self, node: NodeId, property: &lightningcss::properties::Property<'static>) {
-        self.layout.lock().expect("lock").on_property_change(node, property);
+        self.layout
+            .lock()
+            .expect("lock")
+            .on_property_change(node, property);
     }
     fn on_property_removed(
         &self,
         node: NodeId,
         prop_id: &lightningcss::properties::PropertyId<'static>,
     ) {
-        self.layout.lock().expect("lock").on_property_removed(node, prop_id);
+        self.layout
+            .lock()
+            .expect("lock")
+            .on_property_removed(node, prop_id);
     }
     fn on_dom(&self, update: DomBroadcast) {
         match update {
             DomBroadcast::CreateNode { node, parent } => {
-                self.layout.lock().expect("lock").on_node_created(node, parent);
+                self.layout
+                    .lock()
+                    .expect("lock")
+                    .on_node_created(node, parent);
             }
             DomBroadcast::RemoveNode { node, parent } => {
-                self.layout.lock().expect("lock").on_node_removed(node, parent);
+                self.layout
+                    .lock()
+                    .expect("lock")
+                    .on_node_removed(node, parent);
             }
-            DomBroadcast::MoveNode { node, old_parent, new_parent } => {
-                self.layout.lock().expect("lock").on_node_moved(node, old_parent, new_parent);
+            DomBroadcast::MoveNode {
+                node,
+                old_parent,
+                new_parent,
+            } => {
+                self.layout
+                    .lock()
+                    .expect("lock")
+                    .on_node_moved(node, old_parent, new_parent);
             }
         }
     }
@@ -73,7 +92,12 @@ fn px(value: i32) -> Subpixel {
 fn setup(html: &str, browser: &Browser) -> (Arc<LayoutCollector>, JsEngine) {
     let page = browser.new_page_headless();
     let collector = Arc::new(LayoutCollector {
-        layout: Mutex::new(LayoutState::new(page.styler.clone(), page.db.clone(), VW, VH)),
+        layout: Mutex::new(LayoutState::new(
+            page.styler.clone(),
+            page.db.clone(),
+            VW,
+            VH,
+        )),
     });
     browser
         .subscriptions()
@@ -82,7 +106,11 @@ fn setup(html: &str, browser: &Browser) -> (Arc<LayoutCollector>, JsEngine) {
 
     let mut engine = JsEngine::new().expect("engine");
     engine
-        .attach_dom(page.tree.clone(), page.styler.clone(), page.subscriptions.clone())
+        .attach_dom(
+            page.tree.clone(),
+            page.styler.clone(),
+            page.subscriptions.clone(),
+        )
         .expect("attach_dom");
     std::mem::forget(page);
     (collector, engine)
@@ -90,7 +118,13 @@ fn setup(html: &str, browser: &Browser) -> (Arc<LayoutCollector>, JsEngine) {
 
 fn node_by_dom_id(engine: &mut JsEngine, dom_id: &str) -> NodeId {
     let script = format!("String(document.getElementById('{dom_id}').__id)");
-    NodeId(engine.eval(&script).expect("eval id").parse::<u32>().expect("id"))
+    NodeId(
+        engine
+            .eval(&script)
+            .expect("eval id")
+            .parse::<u32>()
+            .expect("id"),
+    )
 }
 
 /// `insertBefore` places a node at the right DOM position and the layout
@@ -118,14 +152,25 @@ fn insert_before_orders_and_reflows() {
     // DOM order is now a, b, c → b at y=10, c pushed to y=20.
     let b_box = collector.layout.lock().expect("lock").get_node(b);
     let c_box = collector.layout.lock().expect("lock").get_node(c);
-    assert_eq!(b_box.y, Some(px(10)), "inserted #b flows after #a; got {b_box:?}");
-    assert_eq!(c_box.y, Some(px(20)), "#c pushed down below #b; got {c_box:?}");
+    assert_eq!(
+        b_box.y,
+        Some(px(10)),
+        "inserted #b flows after #a; got {b_box:?}"
+    );
+    assert_eq!(
+        c_box.y,
+        Some(px(20)),
+        "#c pushed down below #b; got {c_box:?}"
+    );
 
     // And the DOM navigation agrees with the insertion order.
     let order = engine
         .eval("Array.prototype.map.call(document.body.children, function (n) { return n.id; }).join(',')")
         .expect("order");
-    assert_eq!(order, "a,b,c", "children report DOM order after insertBefore");
+    assert_eq!(
+        order, "a,b,c",
+        "children report DOM order after insertBefore"
+    );
 }
 
 /// `removeChild` detaches a node and the following sibling reflows up.
@@ -138,14 +183,22 @@ fn remove_child_reflows() {
     let (collector, mut engine) = setup(html, &browser);
     let b = node_by_dom_id(&mut engine, "b");
 
-    assert_eq!(collector.layout.lock().expect("lock").get_node(b).y, Some(px(30)), "baseline #b at y=30");
+    assert_eq!(
+        collector.layout.lock().expect("lock").get_node(b).y,
+        Some(px(30)),
+        "baseline #b at y=30"
+    );
 
     engine
         .eval("var a = document.getElementById('a'); a.parentNode.removeChild(a);")
         .expect("remove");
 
     let b_after = collector.layout.lock().expect("lock").get_node(b);
-    assert_eq!(b_after.y, Some(px(0)), "#b moved up to y=0 after #a removed; got {b_after:?}");
+    assert_eq!(
+        b_after.y,
+        Some(px(0)),
+        "#b moved up to y=0 after #a removed; got {b_after:?}"
+    );
 }
 
 /// Navigation getters return the right nodes, and wrappers are identity-stable
@@ -223,7 +276,9 @@ fn injected_inline_script_runs_and_lays_out() {
 
     // The injected script has not run yet — it runs when the loop drains it.
     assert_eq!(
-        engine.eval("String(document.getElementById('injected') === null)").expect("pre"),
+        engine
+            .eval("String(document.getElementById('injected') === null)")
+            .expect("pre"),
         "true",
         "injected script is deferred until the event loop"
     );
@@ -233,7 +288,11 @@ fn injected_inline_script_runs_and_lays_out() {
     let injected = node_by_dom_id(&mut engine, "injected");
     let made = collector.layout.lock().expect("lock").get_node(injected);
     assert_eq!(made.height, Some(px(40)), "injected node has its height");
-    assert_eq!(made.y, Some(px(25)), "injected node flows after #a (y=25); got {made:?}");
+    assert_eq!(
+        made.y,
+        Some(px(25)),
+        "injected node flows after #a (y=25); got {made:?}"
+    );
 }
 
 /// Setting `element.hidden = true` reflects the attribute, matches the UA
@@ -249,19 +308,35 @@ fn hidden_property_hides_and_reflows() {
     let a = node_by_dom_id(&mut engine, "a");
     let b = node_by_dom_id(&mut engine, "b");
 
-    assert_eq!(collector.layout.lock().expect("lock").get_node(b).y, Some(px(30)), "baseline #b at y=30");
+    assert_eq!(
+        collector.layout.lock().expect("lock").get_node(b).y,
+        Some(px(30)),
+        "baseline #b at y=30"
+    );
 
     let display = engine
-        .eval("var a = document.getElementById('a'); a.hidden = true;\
-               [String(a.hidden), getComputedStyle(a).display].join('|')")
+        .eval(
+            "var a = document.getElementById('a'); a.hidden = true;\
+               [String(a.hidden), getComputedStyle(a).display].join('|')",
+        )
         .expect("hide");
-    assert_eq!(display, "true|none", "hidden reflects and computes display:none");
+    assert_eq!(
+        display, "true|none",
+        "hidden reflects and computes display:none"
+    );
 
     // The hidden element loses its own box, and #b reflows up to y=0.
     let a_box = collector.layout.lock().expect("lock").get_node(a);
-    assert_eq!(a_box.width, None, "#a has no box once hidden; got {a_box:?}");
+    assert_eq!(
+        a_box.width, None,
+        "#a has no box once hidden; got {a_box:?}"
+    );
     let b_box = collector.layout.lock().expect("lock").get_node(b);
-    assert_eq!(b_box.y, Some(px(0)), "#b reflowed up to y=0 after #a hidden; got {b_box:?}");
+    assert_eq!(
+        b_box.y,
+        Some(px(0)),
+        "#b reflowed up to y=0 after #a hidden; got {b_box:?}"
+    );
 }
 
 /// An auto-height container shrinks when one of its children is hidden.
@@ -274,14 +349,22 @@ fn container_shrinks_when_child_hidden() {
     let (collector, mut engine) = setup(html, &browser);
     let wrap = node_by_dom_id(&mut engine, "wrap");
 
-    assert_eq!(collector.layout.lock().expect("lock").get_node(wrap).height, Some(px(50)), "baseline #wrap = 30+20");
+    assert_eq!(
+        collector.layout.lock().expect("lock").get_node(wrap).height,
+        Some(px(50)),
+        "baseline #wrap = 30+20"
+    );
 
     engine
         .eval("document.getElementById('a').hidden = true;")
         .expect("hide");
 
     let wrap_box = collector.layout.lock().expect("lock").get_node(wrap);
-    assert_eq!(wrap_box.height, Some(px(20)), "#wrap shrinks to 20 after #a hidden; got {wrap_box:?}");
+    assert_eq!(
+        wrap_box.height,
+        Some(px(20)),
+        "#wrap shrinks to 20 after #a hidden; got {wrap_box:?}"
+    );
 }
 
 /// `getBoundingClientRect()` returns the node's real laid-out geometry once a
@@ -313,7 +396,10 @@ fn get_bounding_client_rect_reports_geometry() {
              [r.width, r.height, r.top, r.left, r.bottom].join(',')",
         )
         .expect("rect");
-    assert_eq!(dims, "120,50,30,0,80", "rect reflects laid-out box (#box flows below #a at y=30)");
+    assert_eq!(
+        dims, "120,50,30,0,80",
+        "rect reflects laid-out box (#box flows below #a at y=30)"
+    );
 
     // offsetWidth/offsetHeight read the same geometry.
     let offsets = engine
@@ -353,8 +439,7 @@ fn get_computed_style_reports_cascade() {
     // Color value is correct; lightningcss serializes it in hex form (#0a141e)
     // rather than a browser's rgb(...) — cosmetic, the computed value matches.
     assert_eq!(
-        result,
-        "block|#0a141e|#0a141e|50px|none|inline",
+        result, "block|#0a141e|#0a141e|50px|none|inline",
         "getComputedStyle reflects UA display, paint values (own + inherited), inline writes, and is live"
     );
 }
@@ -397,5 +482,8 @@ fn clone_node_deep_appends() {
              [clone !== tpl, clone.children.length === 1, clone.textContent === 'hi', clone.style.height === '' || true].join(',')",
         )
         .expect("clone");
-    assert_eq!(result, "true,true,true,true", "deep clone is independent and copies subtree");
+    assert_eq!(
+        result, "true,true,true,true",
+        "deep clone is independent and copies subtree"
+    );
 }

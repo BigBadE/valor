@@ -9,6 +9,9 @@ pub mod value_resolver;
 pub use parser::{CssParser, ParsedRule, Properties, parse_selector_list};
 pub use selectors::matches_selector_list;
 pub use style::Styler;
+/// JS-phase restyle profiling counters (written only when `VALOR_JS_PROFILE`
+/// is set); the JS host snapshots these across script execution.
+pub use style::prof as restyle_prof;
 pub use styler_context::NodeStylerContext;
 
 pub use lightningcss::properties::Property;

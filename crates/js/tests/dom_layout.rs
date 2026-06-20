@@ -7,7 +7,7 @@
 //! createElement/appendChild) drive real relayout.
 
 use futures::stream;
-use rewrite_core::{DomBroadcast, NodeId, Subscriber, Subpixel};
+use rewrite_core::{DomBroadcast, NodeId, Subpixel, Subscriber};
 use rewrite_js::JsEngine;
 use rewrite_page::Browser;
 use rewrite_renderer::{ComputedBox, LayoutState};
@@ -40,10 +40,16 @@ impl Subscriber for LayoutCollector {
     fn on_dom(&self, update: DomBroadcast) {
         match update {
             DomBroadcast::CreateNode { node, parent } => {
-                self.layout.lock().expect("lock").on_node_created(node, parent);
+                self.layout
+                    .lock()
+                    .expect("lock")
+                    .on_node_created(node, parent);
             }
             DomBroadcast::RemoveNode { node, parent } => {
-                self.layout.lock().expect("lock").on_node_removed(node, parent);
+                self.layout
+                    .lock()
+                    .expect("lock")
+                    .on_node_removed(node, parent);
             }
             DomBroadcast::MoveNode {
                 node,
@@ -111,7 +117,12 @@ fn js_style_mutation_reflows_sibling() {
     let browser = Browser::default();
     let page = browser.new_page_headless();
     let collector = Arc::new(LayoutCollector {
-        layout: Mutex::new(LayoutState::new(page.styler.clone(), page.db.clone(), VW, VH)),
+        layout: Mutex::new(LayoutState::new(
+            page.styler.clone(),
+            page.db.clone(),
+            VW,
+            VH,
+        )),
     });
     browser
         .subscriptions()
@@ -127,7 +138,11 @@ fn js_style_mutation_reflows_sibling() {
     // Run JS that grows #a to 100px via the inline-style binding.
     let mut engine = JsEngine::new().expect("engine");
     engine
-        .attach_dom(page.tree.clone(), page.styler.clone(), page.subscriptions.clone())
+        .attach_dom(
+            page.tree.clone(),
+            page.styler.clone(),
+            page.subscriptions.clone(),
+        )
         .expect("attach_dom");
     engine
         .eval("document.getElementById('a').style.height = '100px';")
@@ -154,7 +169,12 @@ fn js_classlist_add_applies_rule() {
     let browser = Browser::default();
     let page = browser.new_page_headless();
     let collector = Arc::new(LayoutCollector {
-        layout: Mutex::new(LayoutState::new(page.styler.clone(), page.db.clone(), VW, VH)),
+        layout: Mutex::new(LayoutState::new(
+            page.styler.clone(),
+            page.db.clone(),
+            VW,
+            VH,
+        )),
     });
     browser
         .subscriptions()
@@ -165,7 +185,11 @@ fn js_classlist_add_applies_rule() {
 
     let mut engine = JsEngine::new().expect("engine");
     engine
-        .attach_dom(page.tree.clone(), page.styler.clone(), page.subscriptions.clone())
+        .attach_dom(
+            page.tree.clone(),
+            page.styler.clone(),
+            page.subscriptions.clone(),
+        )
         .expect("attach_dom");
 
     // querySelector + classList.add should pull in `.tall { height: 80px }`.
@@ -187,7 +211,12 @@ fn js_classlist_add_applies_rule() {
 fn setup(html: &str, browser: &Browser) -> (Arc<LayoutCollector>, JsEngine) {
     let page = browser.new_page_headless();
     let collector = Arc::new(LayoutCollector {
-        layout: Mutex::new(LayoutState::new(page.styler.clone(), page.db.clone(), VW, VH)),
+        layout: Mutex::new(LayoutState::new(
+            page.styler.clone(),
+            page.db.clone(),
+            VW,
+            VH,
+        )),
     });
     browser
         .subscriptions()
@@ -196,7 +225,11 @@ fn setup(html: &str, browser: &Browser) -> (Arc<LayoutCollector>, JsEngine) {
 
     let mut engine = JsEngine::new().expect("engine");
     engine
-        .attach_dom(page.tree.clone(), page.styler.clone(), page.subscriptions.clone())
+        .attach_dom(
+            page.tree.clone(),
+            page.styler.clone(),
+            page.subscriptions.clone(),
+        )
         .expect("attach_dom");
     // Leak the page so its tree/styler outlive this helper (the engine holds
     // clones; the collector reads the same shared state).
@@ -315,7 +348,13 @@ fn js_create_and_append_grows_layout() {
 /// Read an element's node handle by id via the engine.
 fn node_id(engine: &mut JsEngine, dom_id: &str) -> NodeId {
     let script = format!("String(document.getElementById('{dom_id}').__id)");
-    NodeId(engine.eval(&script).expect("eval id").parse::<u32>().expect("id"))
+    NodeId(
+        engine
+            .eval(&script)
+            .expect("eval id")
+            .parse::<u32>()
+            .expect("id"),
+    )
 }
 
 /// Full input loop: hit-test a point → dispatch the click to that node → the
@@ -341,7 +380,9 @@ fn click_at_point_dispatches_and_reflows() {
     assert_eq!(target, Some(btn), "hit-test resolves the button");
 
     // Dispatch the synthesized click to the hit node; its listener grows #b.
-    engine.dispatch_event(target.expect("target"), "click").expect("dispatch");
+    engine
+        .dispatch_event(target.expect("target"), "click")
+        .expect("dispatch");
 
     let b_after = collector.layout.lock().expect("lock").get_node(b);
     assert_eq!(b_after.height, Some(px(90)), "#b grew via click at point");
@@ -362,7 +403,12 @@ fn hit_test_nested_z_index_is_scoped() {
     let browser = Browser::default();
     let page = browser.new_page_headless();
     let collector = Arc::new(LayoutCollector {
-        layout: Mutex::new(LayoutState::new(page.styler.clone(), page.db.clone(), VW, VH)),
+        layout: Mutex::new(LayoutState::new(
+            page.styler.clone(),
+            page.db.clone(),
+            VW,
+            VH,
+        )),
     });
     browser
         .subscriptions()
@@ -394,5 +440,9 @@ fn hit_test_respects_z_index() {
     // Both boxes cover (50,50); document order alone would pick #low (later),
     // but #high has the higher z-index.
     let target = collector.layout.lock().expect("lock").hit_test(50.0, 50.0);
-    assert_eq!(target, Some(high), "higher z-index wins over document order");
+    assert_eq!(
+        target,
+        Some(high),
+        "higher z-index wins over document order"
+    );
 }

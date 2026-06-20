@@ -81,12 +81,14 @@ fn matches_component(tree: &DomTree, node_id: NodeId, component: &Component<'_>)
         }
 
         Component::ID(id) => tree
-            .node_attribute(node_id, "id")
-            .is_some_and(|v| v.as_ref() == id.0.as_ref()),
+            .with_node_attribute(node_id, "id", |v| v == id.0.as_ref())
+            .unwrap_or(false),
 
         Component::Class(class) => tree
-            .node_attribute(node_id, "class")
-            .is_some_and(|v| v.split_whitespace().any(|c| c == class.0.as_ref())),
+            .with_node_attribute(node_id, "class", |v| {
+                v.split_whitespace().any(|c| c == class.0.as_ref())
+            })
+            .unwrap_or(false),
 
         Component::ExplicitUniversalType | Component::ExplicitAnyNamespace => true,
 
@@ -103,7 +105,7 @@ fn matches_component(tree: &DomTree, node_id: NodeId, component: &Component<'_>)
             } else {
                 local_name.0.as_ref()
             };
-            tree.node_attribute(node_id, name).is_some()
+            tree.has_node_attribute(node_id, name)
         }
 
         Component::AttributeInNoNamespace {
@@ -116,15 +118,10 @@ fn matches_component(tree: &DomTree, node_id: NodeId, component: &Component<'_>)
             if *never_matches {
                 return false;
             }
-            let Some(attr_value) = tree.node_attribute(node_id, local_name.0.as_ref()) else {
-                return false;
-            };
-            match_attr_value(
-                attr_value.as_ref(),
-                *operator,
-                value.0.as_ref(),
-                *case_sensitivity,
-            )
+            tree.with_node_attribute(node_id, local_name.0.as_ref(), |attr_value| {
+                match_attr_value(attr_value, *operator, value.0.as_ref(), *case_sensitivity)
+            })
+            .unwrap_or(false)
         }
 
         Component::AttributeOther(attr) => {
@@ -134,22 +131,22 @@ fn matches_component(tree: &DomTree, node_id: NodeId, component: &Component<'_>)
             } else {
                 &attr.local_name
             };
-            let Some(attr_value) = tree.node_attribute(node_id, local_name.0.as_ref()) else {
-                return matches!(attr.operation, ParsedAttrSelectorOperation::Exists);
-            };
-            match &attr.operation {
-                ParsedAttrSelectorOperation::Exists => true,
-                ParsedAttrSelectorOperation::WithValue {
-                    operator,
-                    expected_value,
-                    case_sensitivity,
-                } => match_attr_value(
-                    attr_value.as_ref(),
-                    *operator,
-                    expected_value.0.as_ref(),
-                    *case_sensitivity,
-                ),
-            }
+            tree.with_node_attribute(node_id, local_name.0.as_ref(), |attr_value| {
+                match &attr.operation {
+                    ParsedAttrSelectorOperation::Exists => true,
+                    ParsedAttrSelectorOperation::WithValue {
+                        operator,
+                        expected_value,
+                        case_sensitivity,
+                    } => match_attr_value(
+                        attr_value,
+                        *operator,
+                        expected_value.0.as_ref(),
+                        *case_sensitivity,
+                    ),
+                }
+            })
+            .unwrap_or_else(|| matches!(attr.operation, ParsedAttrSelectorOperation::Exists))
         }
 
         // Tree-structural pseudo-classes

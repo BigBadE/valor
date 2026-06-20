@@ -15,8 +15,8 @@ use rewrite_js::JsEngine;
 use rewrite_renderer::LayoutState;
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use url::Url;
 
@@ -34,25 +34,26 @@ struct LiveLayout {
     db: Arc<Database>,
     subscriptions: Arc<Subscriptions>,
     viewport: (u32, u32),
-    state: RefCell<Option<Arc<Mutex<LayoutState>>>>,
+    state: RefCell<Option<Arc<LayoutState>>>,
 }
 
 impl LiveLayout {
-    fn ensure(&self) -> Arc<Mutex<LayoutState>> {
+    fn ensure(&self) -> Arc<LayoutState> {
         if let Some(state) = self.state.borrow().as_ref() {
             return state.clone();
         }
-        let state = Arc::new(Mutex::new(LayoutState::new(
+        // `LayoutState` is fully `&self` (lock-free invalidation — see Phase 1),
+        // so the live view is shared as a bare `Arc` with no mutex: parallel
+        // restyle can invalidate it concurrently with zero contention.
+        let state = Arc::new(LayoutState::new(
             self.styler.clone(),
             self.db.clone(),
             self.viewport.0,
             self.viewport.1,
-        )));
+        ));
         // Lay out the DOM as it stands now, then start tracking mutations so
         // future reads stay correct without a full re-layout each call.
-        if let Ok(mut layout) = state.lock() {
-            layout.finalize();
-        }
+        state.finalize();
         self.subscriptions
             .add_subscriber(Box::new(LiveSubscriber(state.clone())));
         *self.state.borrow_mut() = Some(state.clone());
@@ -61,8 +62,7 @@ impl LiveLayout {
 
     fn rect(&self, node: NodeId) -> Option<[f32; 4]> {
         let state = self.ensure();
-        let layout = state.lock().ok()?;
-        let computed = layout.get_node(node);
+        let computed = state.get_node(node);
         let width = computed.width?; // no box → no rect (caller falls back to 0s)
         Some([
             computed.x.map_or(0.0, |v| v.to_f32()),
@@ -73,42 +73,38 @@ impl LiveLayout {
     }
 }
 
-/// Forwards subscription events into a [`LiveLayout`]'s `LayoutState` (locking
-/// the shared state), mirroring how an embedder's layout subscriber is driven.
-struct LiveSubscriber(Arc<Mutex<LayoutState>>);
+/// Forwards subscription events into a [`LiveLayout`]'s `LayoutState`. Holds a
+/// bare `Arc` (no mutex): every `LayoutState` method is `&self` and invalidation
+/// is lock-free, so concurrent notifies from a parallel restyle don't contend.
+struct LiveSubscriber(Arc<LayoutState>);
 
 impl Subscriber for LiveSubscriber {
     fn on_property(&self, node: NodeId, property: &Property<'static>) {
-        if let Ok(mut layout) = self.0.lock() {
-            layout.on_property_change(node, property);
-        }
+        self.0.on_property_change(node, property);
     }
     fn on_property_removed(&self, node: NodeId, prop_id: &PropertyId<'static>) {
-        if let Ok(mut layout) = self.0.lock() {
-            layout.on_property_removed(node, prop_id);
-        }
+        self.0.on_property_removed(node, prop_id);
     }
     fn on_dom(&self, update: DomBroadcast) {
-        if let Ok(mut layout) = self.0.lock() {
-            match update {
-                DomBroadcast::CreateNode { node, parent } => layout.on_node_created(node, parent),
-                DomBroadcast::RemoveNode { node, parent } => layout.on_node_removed(node, parent),
-                DomBroadcast::MoveNode { node, old_parent, new_parent } => {
-                    layout.on_node_moved(node, old_parent, new_parent);
-                }
+        match update {
+            DomBroadcast::CreateNode { node, parent } => self.0.on_node_created(node, parent),
+            DomBroadcast::RemoveNode { node, parent } => self.0.on_node_removed(node, parent),
+            DomBroadcast::MoveNode {
+                node,
+                old_parent,
+                new_parent,
+            } => {
+                self.0.on_node_moved(node, old_parent, new_parent);
             }
         }
     }
     fn on_finalize(&self) {
-        if let Ok(mut layout) = self.0.lock() {
-            layout.finalize();
-        }
+        self.0.finalize();
     }
 }
 
 /// A desktop-Chrome `User-Agent`, matching the one the network layer sends.
-const USER_AGENT: &str =
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 \
+const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 \
      (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
 /// Wall-clock ceiling for a page's whole JavaScript phase. Real-site bundles can
@@ -116,6 +112,19 @@ const USER_AGENT: &str =
 /// watchdog terminates V8 past this so one page can never hang the engine. Set
 /// well above an honest app's boot (sub-second for most) to avoid false cutoffs.
 const JS_DEADLINE: Duration = Duration::from_secs(10);
+
+/// How long the DOM may stay unchanged, *after the page has started building*,
+/// before the quiescence watchdog cuts a still-running script. Generous enough
+/// that a normal synchronous gap (a fetch round-trip, a chunk of compute between
+/// renders) doesn't trip it, but far below [`JS_DEADLINE`] so a genuine spin is
+/// reclaimed in ~1s instead of 10. Overridable via `VALOR_JS_IDLE_MS`.
+static JS_IDLE: std::sync::LazyLock<Duration> = std::sync::LazyLock::new(|| {
+    let ms = std::env::var("VALOR_JS_IDLE_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(700);
+    Duration::from_millis(ms)
+});
 
 /// Execute `scripts` in document order, then re-finalize layout.
 ///
@@ -127,10 +136,15 @@ pub(super) fn execute_scripts(page: &Page<'_>, scripts: Vec<ScriptSource>, base:
         return;
     }
 
+    let prof = Profiler::start();
+
     // Resolve every source to text (external scripts fetched concurrently, order
     // preserved). Fetch on the page's runtime — `run_load`'s own `block_on` has
     // already returned, so this is sequential, not nested.
+    let script_count = scripts.len();
     let texts = page.runtime.block_on(resolve_scripts(scripts));
+    prof.mark("fetch_scripts");
+    let total_bytes: usize = texts.iter().map(String::len).sum();
     debug_js(|| format!("{} script(s) to run", texts.len()));
     if texts.iter().all(|text| text.trim().is_empty()) {
         return;
@@ -151,6 +165,7 @@ pub(super) fn execute_scripts(page: &Page<'_>, scripts: Vec<ScriptSource>, base:
     }
     // Resolve relative `<script src>` / `fetch()` targets against the document.
     engine.set_base_url(base.cloned());
+    prof.mark("engine_init");
 
     // Back `getBoundingClientRect()` / `offsetWidth` with a live layout view so
     // measurement-driven components (carousels, virtualized lists, popovers) see
@@ -175,16 +190,39 @@ pub(super) fn execute_scripts(page: &Page<'_>, scripts: Vec<ScriptSource>, base:
     let start = Instant::now();
     let watchdog_handle = engine.isolate_handle();
     let interrupt = engine.interrupt_flag();
+    let interrupt_guard = engine.interrupt_flag();
+    let activity = engine.dom_activity();
     let finished = Arc::new(AtomicBool::new(false));
     let watchdog = {
         let finished = finished.clone();
         std::thread::spawn(move || {
             let deadline = Instant::now() + JS_DEADLINE;
+            // Quiescence: once the page has started building (activity > 0) and
+            // then the DOM stops changing for `JS_IDLE`, a still-running script
+            // is spinning on its own bookkeeping (a scheduler/animation/retry
+            // loop, or reconciliation that never commits) rather than producing
+            // content — cut it now instead of waiting out the hard deadline. The
+            // content built so far is already laid out below. Only arming after
+            // the first mutation keeps us from cutting a slow boot mid-parse
+            // (e.g. a large bundle that hasn't rendered its first node yet).
+            let mut last_count = activity.as_ref().map_or(0, |a| a.load(Ordering::Relaxed));
+            let mut last_change = Instant::now();
+            let mut armed = last_count > 0;
             loop {
                 if finished.load(Ordering::Relaxed) {
                     return;
                 }
-                if Instant::now() >= deadline {
+                let now = Instant::now();
+                if let Some(activity) = activity.as_ref() {
+                    let count = activity.load(Ordering::Relaxed);
+                    if count != last_count {
+                        last_count = count;
+                        last_change = now;
+                        armed = true;
+                    }
+                }
+                let quiescent = armed && now.duration_since(last_change) >= *JS_IDLE;
+                if now >= deadline || quiescent {
                     interrupt.store(true, Ordering::Relaxed);
                     watchdog_handle.terminate_execution();
                     std::thread::sleep(Duration::from_millis(5));
@@ -194,7 +232,9 @@ pub(super) fn execute_scripts(page: &Page<'_>, scripts: Vec<ScriptSource>, base:
             }
         })
     };
-    let timed_out = || start.elapsed() >= JS_DEADLINE;
+    // Stop launching scripts once either the watchdog tripped (quiescence or
+    // deadline, surfaced via the interrupt flag) or the hard ceiling is hit.
+    let timed_out = || interrupt_guard.load(Ordering::Relaxed) || start.elapsed() >= JS_DEADLINE;
 
     // Browser-global bootstrap (window/location/navigator/console/…). Run after
     // attach_dom so it can extend the `document`/`Element` surface the engine's
@@ -202,6 +242,11 @@ pub(super) fn execute_scripts(page: &Page<'_>, scripts: Vec<ScriptSource>, base:
     if let Err(err) = engine.eval(&bootstrap_js(base)) {
         debug_js(|| format!("bootstrap error: {err}"));
     }
+    prof.mark("bootstrap");
+
+    // Snapshot restyle counters so the delta across script execution + event
+    // loop isolates *JS-induced* re-cascade from parse-time styling.
+    let restyle_before = rewrite_css::restyle_prof::snapshot();
 
     for (idx, text) in texts.iter().enumerate() {
         // Stop launching new scripts once the budget is blown — no point feeding
@@ -216,11 +261,14 @@ pub(super) fn execute_scripts(page: &Page<'_>, scripts: Vec<ScriptSource>, base:
             debug_js(|| format!("script[{idx}] error: {err}"));
         }
     }
+    prof.mark("eval_scripts");
 
     // Fire DOMContentLoaded / load for handlers the scripts registered, then
     // drain timers / microtasks / settled fetches (and any injected scripts).
     let _ = engine.eval("globalThis.__valor_fire_lifecycle && __valor_fire_lifecycle();");
     let _ = engine.run_event_loop();
+    prof.mark("event_loop");
+    let restyle_after = rewrite_css::restyle_prof::snapshot();
 
     // Disarm the watchdog and clear any pending termination.
     finished.store(true, Ordering::Relaxed);
@@ -234,8 +282,84 @@ pub(super) fn execute_scripts(page: &Page<'_>, scripts: Vec<ScriptSource>, base:
     // out everything JS created or changed: a fresh finalize over the (mutated)
     // tree. DOM/property broadcasts already updated subscribers incrementally;
     // the flush + finalize guarantee newly-attached subtrees get boxes.
+    // Apply any restyles still queued from the last mutations (coalesced — see
+    // `Styler::flush_pending_restyles`), then resolve low-confidence rules and
+    // lay everything out.
+    page.styler.flush_pending_restyles();
     page.styler.flush();
     page.subscriptions.notify_finalize();
+    prof.mark("flush_finalize");
+
+    prof.report(script_count, total_bytes, restyle_before, restyle_after);
+}
+
+/// Phase-timer for the JS host, active only when `VALOR_JS_PROFILE` is set.
+/// Records the wall time of each named phase relative to the previous mark, and
+/// at the end prints a one-block breakdown including how much of the JS phase
+/// was spent in synchronous per-mutation re-cascade (the restyle delta).
+struct Profiler {
+    on: bool,
+    start: Instant,
+    last: std::cell::Cell<Instant>,
+    marks: std::cell::RefCell<Vec<(&'static str, Duration)>>,
+}
+
+impl Profiler {
+    fn start() -> Self {
+        let now = Instant::now();
+        Self {
+            on: std::env::var_os("VALOR_JS_PROFILE").is_some(),
+            start: now,
+            last: std::cell::Cell::new(now),
+            marks: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+
+    fn mark(&self, name: &'static str) {
+        if !self.on {
+            return;
+        }
+        let now = Instant::now();
+        self.marks
+            .borrow_mut()
+            .push((name, now.duration_since(self.last.get())));
+        self.last.set(now);
+    }
+
+    fn report(
+        &self,
+        scripts: usize,
+        bytes: usize,
+        before: (u64, u64, u64, u64),
+        after: (u64, u64, u64, u64),
+    ) {
+        if !self.on {
+            return;
+        }
+        let total = self.start.elapsed().as_secs_f64() * 1000.0;
+        let (ns0, nodes0, calls0, m0) = before;
+        let (ns1, nodes1, calls1, m1) = after;
+        let restyle_ms = (ns1.saturating_sub(ns0)) as f64 / 1e6;
+        let restyle_nodes = nodes1.saturating_sub(nodes0);
+        let restyle_calls = calls1.saturating_sub(calls0);
+        let match_attempts = m1.saturating_sub(m0);
+        eprintln!(
+            "[js-prof] {scripts} script(s), {} KiB total JS",
+            bytes / 1024
+        );
+        for (name, dur) in self.marks.borrow().iter() {
+            eprintln!(
+                "[js-prof]   {name:<16} {:>9.1}ms",
+                dur.as_secs_f64() * 1000.0
+            );
+        }
+        eprintln!("[js-prof]   {:<16} {total:>9.1}ms", "TOTAL");
+        eprintln!(
+            "[js-prof]   restyle (within eval_scripts+event_loop): {restyle_ms:.1}ms \
+             across {restyle_calls} call(s), {restyle_nodes} node-restyle(s), \
+             {match_attempts} selector match-attempt(s)"
+        );
+    }
 }
 
 /// Emit a JS-host diagnostic line when `VALOR_JS_DEBUG` is set in the
@@ -438,8 +562,11 @@ const BOOTSTRAP_JS: &str = r#"
     this.append = function (k, v) { this._p.push([String(k), String(v)]); };
     this.delete = function (k) { this._p = this._p.filter(function (e) { return e[0] !== k; }); };
     this.forEach = function (cb) { this._p.forEach(function (e) { cb(e[1], e[0]); }); };
-    this.keys = function () { return this._p.map(function (e) { return e[0]; }); };
-    this.values = function () { return this._p.map(function (e) { return e[1]; }); };
+    this.keys = function () { return this._p.map(function (e) { return e[0]; })[Symbol.iterator](); };
+    this.values = function () { return this._p.map(function (e) { return e[1]; })[Symbol.iterator](); };
+    this.entries = function () { return this._p.map(function (e) { return [e[0], e[1]]; })[Symbol.iterator](); };
+    this[Symbol.iterator] = function () { return this.entries(); };
+    this.sort = function () { this._p.sort(function (a, b) { return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0; }); };
     this.toString = function () { return this._p.map(function (e) { return encodeURIComponent(e[0]) + '=' + encodeURIComponent(e[1]); }).join('&'); };
   };
   W.URL = function (url, base) {
@@ -478,6 +605,10 @@ const BOOTSTRAP_JS: &str = r#"
     this.set = function (k, v) { this.delete(k); d.push([String(k), v]); };
     this.delete = function (k) { d = d.filter(function (e) { return e[0] !== k; }); };
     this.forEach = function (cb) { d.forEach(function (e) { cb(e[1], e[0]); }); };
+    this.keys = function () { return d.map(function (e) { return e[0]; })[Symbol.iterator](); };
+    this.values = function () { return d.map(function (e) { return e[1]; })[Symbol.iterator](); };
+    this.entries = function () { return d.map(function (e) { return [e[0], e[1]]; })[Symbol.iterator](); };
+    this[Symbol.iterator] = function () { return this.entries(); };
   };
   W.Headers = function (init) {
     var m = {}; if (init) { for (var k in init) m[String(k).toLowerCase()] = init[k]; }
@@ -487,6 +618,10 @@ const BOOTSTRAP_JS: &str = r#"
     this.append = function (k, v) { m[String(k).toLowerCase()] = v; };
     this.delete = function (k) { delete m[String(k).toLowerCase()]; };
     this.forEach = function (cb) { for (var k in m) cb(m[k], k); };
+    this.keys = function () { return Object.keys(m)[Symbol.iterator](); };
+    this.values = function () { return Object.keys(m).map(function (k) { return m[k]; })[Symbol.iterator](); };
+    this.entries = function () { return Object.keys(m).map(function (k) { return [k, m[k]]; })[Symbol.iterator](); };
+    this[Symbol.iterator] = function () { return this.entries(); };
   };
 
   // --- PerformanceObserver only (Mutation/Resize/Intersection are real, and

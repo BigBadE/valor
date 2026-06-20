@@ -45,8 +45,8 @@ use rewrite_core::{DomBroadcast, NodeId, Subscriber};
 use rewrite_css::Property;
 use rewrite_page::Browser;
 use rewrite_renderer::LayoutState;
+use std::sync::Arc;
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
@@ -55,30 +55,28 @@ use std::time::{Duration, Instant};
 // ---------------------------------------------------------------------------
 
 struct LayoutCollector {
-    layout: Mutex<LayoutState>,
+    // Bare `LayoutState` (no mutex): all methods are `&self` + lock-free
+    // invalidation, so a parallel restyle's notifies don't serialize here.
+    layout: LayoutState,
 }
 
 impl Subscriber for LayoutCollector {
     fn on_property(&self, node: NodeId, property: &Property<'static>) {
-        self.layout
-            .lock()
-            .expect("lock")
-            .on_property_change(node, property);
+        self.layout.on_property_change(node, property);
     }
     fn on_dom(&self, update: DomBroadcast) {
-        let mut layout = self.layout.lock().expect("lock");
         match update {
-            DomBroadcast::CreateNode { node, parent } => layout.on_node_created(node, parent),
-            DomBroadcast::RemoveNode { node, parent } => layout.on_node_removed(node, parent),
+            DomBroadcast::CreateNode { node, parent } => self.layout.on_node_created(node, parent),
+            DomBroadcast::RemoveNode { node, parent } => self.layout.on_node_removed(node, parent),
             DomBroadcast::MoveNode {
                 node,
                 old_parent,
                 new_parent,
-            } => layout.on_node_moved(node, old_parent, new_parent),
+            } => self.layout.on_node_moved(node, old_parent, new_parent),
         }
     }
     fn on_finalize(&self) {
-        self.layout.lock().expect("lock").finalize();
+        self.layout.finalize();
     }
 }
 
@@ -126,6 +124,9 @@ struct Metrics {
     renderable: usize,
     /// Renderable element nodes that came out with a resolved box (laid out).
     laid_out: usize,
+    /// Total visible text length (chars) across connected text nodes — a content
+    /// proxy comparable to Chrome's `document.body.innerText.length`.
+    text_len: usize,
 }
 
 impl Metrics {
@@ -149,8 +150,19 @@ const MIN_LAID_OUT_RATIO: f64 = 0.3;
 fn is_renderable_tag(tag: &str) -> bool {
     !matches!(
         tag,
-        "head" | "meta" | "title" | "link" | "style" | "script" | "base"
-            | "template" | "noscript" | "param" | "source" | "track" | "col"
+        "head"
+            | "meta"
+            | "title"
+            | "link"
+            | "style"
+            | "script"
+            | "base"
+            | "template"
+            | "noscript"
+            | "param"
+            | "source"
+            | "track"
+            | "col"
             | "colgroup"
     )
 }
@@ -219,12 +231,12 @@ fn load_site(url: &str) -> Outcome {
     let browser = Browser::default();
     let page = browser.new_page_headless();
     let collector = Arc::new(LayoutCollector {
-        layout: Mutex::new(LayoutState::new(
+        layout: LayoutState::new(
             page.styler.clone(),
             page.db.clone(),
             common::VIEWPORT_WIDTH,
             common::VIEWPORT_HEIGHT,
-        )),
+        ),
     });
     browser
         .subscriptions()
@@ -251,30 +263,56 @@ fn load_site(url: &str) -> Outcome {
     let node_count = page.tree.nodes.count() as u32;
     let mut renderable = 0usize;
     let mut laid_out = 0usize;
-    let mut no_box_tags: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut text_len = 0usize;
+    let mut no_box_tags: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
     {
-        let layout = collector.layout.lock().expect("lock");
+        let layout = &collector.layout;
         for n in 0..node_count {
             let id = NodeId(n);
-            let Some(rewrite_html::NodeData::Element { tag, .. }) = page.tree.get_node(id) else {
-                continue;
-            };
-            let tag = page.tree.interner.resolve(tag);
-            if !is_renderable_tag(tag) || !is_connected(&page.tree, id) || inside_svg(&page.tree, id) {
-                continue;
-            }
-            renderable += 1;
-            if layout.get_node(id).width.is_some() {
-                laid_out += 1;
-            } else if std::env::var_os("VALOR_SITE_DEBUG").is_some() {
-                *no_box_tags.entry(tag.to_owned()).or_default() += 1;
+            match page.tree.get_node(id) {
+                // Text counts as visible content only when its parent is a
+                // renderable element that actually laid out — excludes text in
+                // <script>/<style>/<head> and in display:none subtrees, so it is
+                // comparable to Chrome's `innerText.length` (not raw node text).
+                Some(rewrite_html::NodeData::Text(text)) => {
+                    if let Some(parent) = page.tree.parent(id)
+                        && let Some(rewrite_html::NodeData::Element { tag, .. }) =
+                            page.tree.get_node(parent)
+                        && is_renderable_tag(page.tree.interner.resolve(tag))
+                        && layout.get_node(parent).width.is_some()
+                    {
+                        text_len += text.split_whitespace().map(|w| w.len() + 1).sum::<usize>();
+                    }
+                    continue;
+                }
+                Some(rewrite_html::NodeData::Element { tag, .. }) => {
+                    let tag = page.tree.interner.resolve(tag);
+                    if !is_renderable_tag(tag)
+                        || !is_connected(&page.tree, id)
+                        || inside_svg(&page.tree, id)
+                    {
+                        continue;
+                    }
+                    renderable += 1;
+                    if layout.get_node(id).width.is_some() {
+                        laid_out += 1;
+                    } else if std::env::var_os("VALOR_SITE_DEBUG").is_some() {
+                        *no_box_tags.entry(tag.to_owned()).or_default() += 1;
+                    }
+                }
+                _ => continue,
             }
         }
     }
     if std::env::var_os("VALOR_SITE_DEBUG").is_some() {
         let mut tags: Vec<_> = no_box_tags.into_iter().collect();
         tags.sort_by(|a, b| b.1.cmp(&a.1));
-        let top: Vec<String> = tags.iter().take(12).map(|(t, c)| format!("{t}:{c}")).collect();
+        let top: Vec<String> = tags
+            .iter()
+            .take(12)
+            .map(|(t, c)| format!("{t}:{c}"))
+            .collect();
         eprintln!(
             "[site] {url}: renderable={renderable} laid_out={laid_out} \
              no-box-renderable-tags=[{}]",
@@ -288,6 +326,7 @@ fn load_site(url: &str) -> Outcome {
         nodes: node_count as usize,
         renderable,
         laid_out,
+        text_len,
     })
 }
 
@@ -472,10 +511,43 @@ fn bench_sites() {
         }
 
         if let (Some((rt, browser)), true) = (chrome.as_ref(), want_chrome) {
-            let g = measure_chrome_goto(rt, browser, url, timeout);
-            match g {
-                Some(ms) => println!("    └─ chrome goto: {ms:>7.1}ms"),
-                None => println!("    └─ chrome goto: (failed)"),
+            let valor = if let Outcome::Ok(m) = &result.outcome {
+                Some((
+                    m.total().as_secs_f64() * 1000.0,
+                    m.laid_out,
+                    m.renderable,
+                    m.text_len,
+                ))
+            } else {
+                None
+            };
+            match measure_chrome(rt, browser, url, timeout) {
+                Some(c) => {
+                    if let Some((v_ms, v_laid, v_rend, v_text)) = valor {
+                        // Speed: Valor total vs Chrome's *DOMContentLoaded* (the
+                        // fair gate — Valor fetches no images/fonts/ads so it
+                        // never reaches Chrome's `load`/`goto`). Both shown.
+                        println!(
+                            "    └─ vs chrome   speed: valor {v_ms:>7.0}ms  chrome DCL {:>7.0}ms ({:.2}x)  \
+                             [chrome load {:>7.0}ms, goto {:>7.0}ms]   \
+                             content: laid {v_laid}/{} vs {}   text {v_text} vs {} ({:.0}%)",
+                            c.dcl_ms,
+                            c.dcl_ms / v_ms.max(0.001),
+                            c.load_ms,
+                            c.goto_ms,
+                            v_rend,
+                            c.laid,
+                            c.text,
+                            pct(v_text, c.text.max(1) as usize),
+                        );
+                    } else {
+                        println!(
+                            "    └─ chrome goto: {:>7.1}ms (valor did not load)",
+                            c.goto_ms
+                        );
+                    }
+                }
+                None => println!("    └─ chrome: (failed)"),
             }
         }
     }
@@ -560,13 +632,30 @@ fn setup_chrome() -> Option<(tokio::runtime::Runtime, chrome::BrowserWithHandler
     }
 }
 
-/// Navigate Chrome to `url` and force a layout flush; return the wall time.
-fn measure_chrome_goto(
+/// Chrome's load result: `goto` wall time plus rendered-content metrics, so the
+/// benchmark can compare both speed and "how much came out" against Valor.
+struct ChromeResult {
+    /// `goto` (navigate + wait for `load` event) wall time in ms — includes ALL
+    /// subresources (images/fonts/ads/trackers), so not comparable to Valor.
+    goto_ms: f64,
+    /// Elements in `<body>` with a non-zero box (laid out / visible).
+    laid: u64,
+    /// Visible text length (`document.body.innerText.length`).
+    text: u64,
+    /// Chrome's own `domContentLoadedEventEnd` (ms from nav start) — the fair
+    /// comparison to Valor (HTML parse + sync JS + DCL, before images/load).
+    dcl_ms: f64,
+    /// Chrome's own `loadEventEnd` (ms from nav start) — full page load.
+    load_ms: f64,
+}
+
+/// Navigate Chrome to `url`, force a layout flush, and read content metrics.
+fn measure_chrome(
     rt: &tokio::runtime::Runtime,
     handle: &chrome::BrowserWithHandler,
     url: &str,
     timeout: Duration,
-) -> Option<f64> {
+) -> Option<ChromeResult> {
     rt.block_on(async {
         let fut = async {
             let page = handle.browser.new_page("about:blank").await.ok()?;
@@ -575,10 +664,53 @@ fn measure_chrome_goto(
             page.evaluate("void document.body.getBoundingClientRect();")
                 .await
                 .ok()?;
-            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let goto_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            // Count laid-out body elements + visible text, mirroring the Valor
+            // metrics (`laid_out`, `text_len`). Trim text to match Valor's
+            // whitespace-trimmed per-node count closely enough for a ratio.
+            let c = page
+                .evaluate(CHROME_CONTENT_JS)
+                .await
+                .ok()
+                .and_then(|r| r.value().cloned())
+                .and_then(|v| {
+                    let a = v.as_array()?;
+                    Some((
+                        a.first()?.as_u64()?,
+                        a.get(1)?.as_u64()?,
+                        a.get(2)?.as_f64()?,
+                        a.get(3)?.as_f64()?,
+                    ))
+                })
+                .unwrap_or((0, 0, 0.0, 0.0));
             let _ = page.close().await;
-            Some(ms)
+            Some(ChromeResult {
+                goto_ms,
+                laid: c.0,
+                text: c.1,
+                dcl_ms: c.2,
+                load_ms: c.3,
+            })
         };
         tokio::time::timeout(timeout, fut).await.ok().flatten()
     })
 }
+
+/// Returns `[laidOutBodyElements, visibleTextLength, domContentLoadedMs,
+/// loadEventMs]`. The two timings come from the page's own Navigation Timing
+/// (relative to navigation start), so they measure Chrome's parse→DCL and full
+/// load *independent of* the chromiumoxide `goto` wall time — DCL is the fair
+/// comparison to Valor's parse+style+layout+JS (Valor fetches no images/fonts/
+/// ads, so it never reaches a real `load`).
+const CHROME_CONTENT_JS: &str = r#"
+(() => {
+  const els = Array.from(document.querySelectorAll('body *'));
+  let laid = 0;
+  for (const e of els) { const r = e.getBoundingClientRect(); if (r.width > 0 && r.height > 0) laid++; }
+  const text = (document.body && document.body.innerText ? document.body.innerText : '').replace(/\s+/g, ' ').trim().length;
+  const nav = (performance.getEntriesByType('navigation') || [])[0] || {};
+  const dcl = Math.round(nav.domContentLoadedEventEnd || 0);
+  const load = Math.round(nav.loadEventEnd || 0);
+  return [laid, text, dcl, load];
+})()
+"#;

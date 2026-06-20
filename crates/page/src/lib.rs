@@ -221,7 +221,8 @@ impl<'br> Page<'br> {
                                     // `<script>` text (when a text node is
                                     // attached to a script without `src`), in
                                     // document order, so they execute in order.
-                                    if let Some(url) = external_script_url(&tree, child, base_cb.as_ref())
+                                    if let Some(url) =
+                                        external_script_url(&tree, child, base_cb.as_ref())
                                     {
                                         script_sources_cb
                                             .lock()
@@ -231,9 +232,10 @@ impl<'br> Page<'br> {
                                         if let Some(text) = tree.text_content(child) {
                                             let mut sources = script_sources_cb.lock().unwrap();
                                             match sources.last_mut() {
-                                                Some(ScriptSource::Inline { script_node, text: buf })
-                                                    if *script_node == parent =>
-                                                {
+                                                Some(ScriptSource::Inline {
+                                                    script_node,
+                                                    text: buf,
+                                                }) if *script_node == parent => {
                                                     buf.push_str(text);
                                                 }
                                                 _ => sources.push(ScriptSource::Inline {
@@ -319,9 +321,10 @@ impl<'br> Page<'br> {
 
                     let t4 = Instant::now();
 
-                    // Timing output for debugging (only if slow)
+                    // Timing output for debugging (slow loads, or always when
+                    // VALOR_LOAD_PROFILE is set — to attribute per-phase cost).
                     let total = t4 - t0;
-                    if total.as_secs() >= 1 {
+                    if total.as_secs() >= 1 || std::env::var_os("VALOR_LOAD_PROFILE").is_some() {
                         report_timing(t0, t1, t2, t3, t4);
                     }
 

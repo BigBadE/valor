@@ -16,12 +16,79 @@ use smallvec::SmallVec;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// Lightweight, process-global counters for attributing the cost of the JS
+/// phase: how much wall time (and how many node-restyles) the synchronous
+/// per-mutation re-cascade burns. Always-compiled but only written when
+/// `VALOR_JS_PROFILE` is set (so the non-profiling path pays nothing beyond a
+/// cached bool check). Read by the JS host, which snapshots the deltas across
+/// the script-execution region to isolate JS-induced restyle from parse-time.
+pub mod prof {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// Total nanoseconds spent inside re-cascade entry points.
+    pub static RESTYLE_NS: AtomicU64 = AtomicU64::new(0);
+    /// Total node-restyles performed (one per node visited).
+    pub static RESTYLE_NODES: AtomicU64 = AtomicU64::new(0);
+    /// Number of re-cascade entry-point calls (e.g. one per `setAttribute`).
+    pub static RESTYLE_CALLS: AtomicU64 = AtomicU64::new(0);
+    /// Total selector match() attempts across all restyles (candidate tests).
+    pub static MATCH_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+
+    /// Whether profiling counters should be written (cached env read).
+    pub fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VALOR_JS_PROFILE").is_some())
+    }
+
+    /// Current (nanos, nodes, calls, match_attempts) totals.
+    pub fn snapshot() -> (u64, u64, u64, u64) {
+        (
+            RESTYLE_NS.load(Ordering::Relaxed),
+            RESTYLE_NODES.load(Ordering::Relaxed),
+            RESTYLE_CALLS.load(Ordering::Relaxed),
+            MATCH_ATTEMPTS.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Record one re-cascade entry-point call covering `nodes` node-restyles.
+    pub fn record(elapsed_ns: u64, nodes: u64) {
+        RESTYLE_NS.fetch_add(elapsed_ns, Ordering::Relaxed);
+        RESTYLE_NODES.fetch_add(nodes, Ordering::Relaxed);
+        RESTYLE_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Minimum specificity to be considered "confident" - at least one class or id.
 const CONFIDENCE_THRESHOLD: Specificity = Specificity::new(0, 1, 0);
 
 /// Candidate-count above which a rule's matching loop is run on rayon. Below
 /// it, the rayon fork/join overhead outweighs the work, so we stay serial.
 const PARALLEL_MATCH_THRESHOLD: usize = 256;
+
+/// Node-set size above which `restyle_node_set` re-cascades in parallel. Now
+/// that `restyle_one` is ~allocation-free (per-thread [`RestyleScratch`] + the
+/// interned `BucketKey` so `node_bucket_keys` allocates nothing in steady
+/// state), parallel is a net win on large batches; below this the rayon
+/// fork/join overhead isn't worth it. Override with `VALOR_PAR_RESTYLE=<n>`.
+/// (The parallel speedup is modest — ~3-4% on real-site batches — because
+/// coalescing already shrank the work and per-node class matching is cheap; the
+/// larger wins here are the work reduction and the now-allocation-free re-match.)
+const PARALLEL_RESTYLE_THRESHOLD: usize = 512;
+
+/// Per-thread reusable scratch for `restyle_one`, so a parallel subtree restyle
+/// allocates ~nothing per node. The allocator (libmalloc) — not locks — was the
+/// parallel bottleneck: a sample showed ~2248 allocator samples vs ~189 lock,
+/// from ~5 short-lived `Vec`s allocated per node. Reusing them across nodes on a
+/// thread (via rayon `for_each_init`) removes that contention.
+#[derive(Default)]
+struct RestyleScratch {
+    candidates: Vec<usize>,
+    matched: Vec<usize>,
+    prop_ids: Vec<PropertyId<'static>>,
+    now_set: Vec<PropertyId<'static>>,
+    db_pids: Vec<PropertyId<'static>>,
+}
 
 /// Holds parsed CSS rules and applies them to the DOM.
 ///
@@ -73,6 +140,16 @@ pub struct Styler {
     tree: Arc<DomTree>,
     db: Arc<Database>,
     subscriptions: Arc<Subscriptions>,
+    /// Connected nodes queued for re-cascade, coalesced across a JS task instead
+    /// of re-cascading synchronously on every mutation. Frameworks commit to the
+    /// *connected* tree repeatedly (className then attrs then more children),
+    /// re-cascading overlapping subtrees each time — on cnn that was ~96k
+    /// node-restyles for ~31k nodes (3×). Queuing + flushing once (deduped, and
+    /// skipping any node an ancestor in the batch already covers) collapses that
+    /// to ~1× per node. Flushed before any layout/style read and at end of the
+    /// JS phase. `Mutex` because the styler is shared (`Arc`) with layout threads,
+    /// though only the single JS thread ever queues.
+    pending_restyle: std::sync::Mutex<Vec<NodeId>>,
 }
 
 impl Styler {
@@ -93,7 +170,69 @@ impl Styler {
             tree,
             db,
             subscriptions,
+            pending_restyle: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    /// Queue `node` for a coalesced re-cascade (see [`Self::flush_pending_restyles`]).
+    /// The JS DOM path calls this instead of [`Self::restyle_subtree`] for
+    /// connected mutations, so a burst of commits to the same nodes collapses to
+    /// one restyle pass at the next flush.
+    pub fn queue_restyle(&self, node: NodeId) {
+        self.pending_restyle
+            .lock()
+            .expect("pending_restyle lock")
+            .push(node);
+    }
+
+    /// Re-cascade everything queued since the last flush, deduplicated: each node
+    /// once, and skipping any node whose ancestor is also queued (restyling the
+    /// ancestor's subtree already covers it). Called before any layout/style read
+    /// and at the end of the JS phase, so reads always see current style.
+    pub fn flush_pending_restyles(&self) {
+        let mut queued = {
+            let mut guard = self.pending_restyle.lock().expect("pending_restyle lock");
+            if guard.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *guard)
+        };
+        // Dedup exact duplicates (same node mutated several times this batch).
+        queued.sort_unstable_by_key(|n| n.0);
+        queued.dedup();
+        let pending: rustc_hash::FxHashSet<NodeId> = queued.iter().copied().collect();
+        // Gather the union of all non-ancestor-covered queued subtrees into one
+        // node list, then re-cascade it in a SINGLE (parallelizable) pass — a
+        // whole JS task's mutations restyle together rather than as many small
+        // serial subtree calls that never reach the parallel threshold.
+        let mut all = Vec::new();
+        for &node in &queued {
+            if !self.has_pending_ancestor(node, &pending) {
+                self.collect_subtree_nodes(node, &mut all);
+            }
+        }
+        // Subtrees can overlap (a queued node under another non-covered root via
+        // a gap in the ancestor walk); dedup so each node restyles once.
+        all.sort_unstable_by_key(|n| n.0);
+        all.dedup();
+        self.restyle_node_set(&all);
+    }
+
+    /// Whether any ancestor of `node` is in `pending` (bounded walk to root).
+    fn has_pending_ancestor(&self, node: NodeId, pending: &rustc_hash::FxHashSet<NodeId>) -> bool {
+        let mut cursor = self.tree.parent(node);
+        let mut guard = self.tree.nodes.count() + 1;
+        while let Some(current) = cursor {
+            if pending.contains(&current) {
+                return true;
+            }
+            if guard == 0 {
+                break;
+            }
+            guard -= 1;
+            cursor = self.tree.parent(current);
+        }
+        false
     }
 
     /// Whether `node`'s layout may be forced yet: true once its `display` is
@@ -111,20 +250,34 @@ impl Styler {
         let NodeData::Element { tag, .. } = &self.tree.nodes[node.0 as usize] else {
             return keys;
         };
-        keys.push(BucketKey::Tag(
-            self.tree.interner.resolve(tag).to_ascii_lowercase(),
-        ));
-        // Class/id read through the override-aware accessor so a post-parse
-        // `set_class`/`set_attribute` surfaces the rules keyed by the new value
-        // (used by `candidate_rules` during incremental restyle).
-        if let Some(classes) = self.tree.node_attribute(node, "class") {
+        let interner = &self.tree.interner;
+        // Tag bucket: HTML tags are interned lowercased on creation, so the
+        // node's tag `Spur` is already the lowercased key — reuse it with no
+        // allocation. A rare mixed-case stored tag is lowercased + interned.
+        let tag_str = interner.resolve(tag);
+        let tag_key = if tag_str.bytes().any(|b| b.is_ascii_uppercase()) {
+            interner.get_or_intern(tag_str.to_ascii_lowercase())
+        } else {
+            *tag
+        };
+        keys.push(BucketKey::Tag(tag_key));
+        // Class/id keys: intern to the symbol. `get_or_intern` is allocation-free
+        // once the string is interned (the steady state on the hot restyle path —
+        // rules interned their classes at parse), and only allocates on a class's
+        // first-ever sighting. It must be intern, not `get`: nodes are indexed
+        // (`index_node_with_keys`) *before* author CSS is parsed, so a node has to
+        // be bucketed under every class it carries — not just ones already seen —
+        // for a later-added rule to find it via `node_index`. Read through the
+        // override-aware borrow so a post-parse `set_class` surfaces.
+        let tree = &self.tree;
+        tree.with_node_attribute(node, "class", |classes| {
             for c in classes.split_whitespace() {
-                keys.push(BucketKey::Class(c.to_string()));
+                keys.push(BucketKey::Class(interner.get_or_intern(c)));
             }
-        }
-        if let Some(id) = self.tree.node_attribute(node, "id") {
-            keys.push(BucketKey::Id(id.to_string()));
-        }
+        });
+        tree.with_node_attribute(node, "id", |id| {
+            keys.push(BucketKey::Id(interner.get_or_intern(id)));
+        });
         keys
     }
 
@@ -176,6 +329,25 @@ impl Styler {
         out
     }
 
+    /// Allocation-reusing variant of [`Self::candidate_rules`]: fills `out`
+    /// (cleared first) with the node's candidate rule indices. The hot restyle
+    /// path calls this with a per-thread buffer so a parallel subtree restyle
+    /// doesn't allocate a fresh `Vec` per node.
+    fn candidate_rules_into(&self, node: NodeId, out: &mut Vec<usize>) {
+        let keys = self.node_bucket_keys(node);
+        out.clear();
+        for key in &keys {
+            if let Some(bucket) = self.rule_index.get(key) {
+                out.extend(bucket.iter().copied());
+            }
+        }
+        for (_, &idx) in self.universal_rules.iter() {
+            out.push(idx);
+        }
+        out.sort_unstable();
+        out.dedup();
+    }
+
     /// Candidate nodes for a rule with the given per-selector keys: nodes
     /// carrying any of the keys (or all nodes if any selector is universal).
     fn candidate_nodes(&self, keys: &[Option<BucketKey>]) -> Vec<NodeId> {
@@ -215,7 +387,9 @@ impl Styler {
     pub fn add_rule(&self, rule: ParsedRule) {
         let rule_idx = self.rules.count();
         let keys = match &rule {
-            ParsedRule::Stylesheet { selectors, .. } => Some(selector_list_keys(selectors)),
+            ParsedRule::Stylesheet { selectors, .. } => {
+                Some(selector_list_keys(selectors, &self.tree.interner))
+            }
             ParsedRule::Inline { .. } => None,
         };
         self.rules.push(rule);
@@ -262,9 +436,31 @@ impl Styler {
         }
     }
 
+    /// Register a freshly-created node for styling *without* running the cascade:
+    /// allocate its `matched_rules` slot and add it to the node index, but defer
+    /// selector matching until the node is connected and a `restyle_subtree`
+    /// runs over it.
+    ///
+    /// The JS DOM-build path creates many nodes detached and attaches whole
+    /// subtrees at once. Matching at creation time is thrown away by the
+    /// re-match on attach (descendant/sibling combinators need the ancestor
+    /// context the node doesn't have yet), so doing it here is pure waste — on
+    /// real pages it doubled the per-node match count. Registering (index only)
+    /// keeps the node discoverable by later-added rules while letting the first
+    /// connected restyle do the one and only cascade. Mirrors how a browser
+    /// styles elements when they enter the document, not at creation.
+    pub fn register_node(&self, node_id: NodeId) {
+        while self.matched_rules.count() <= node_id.0 as usize {
+            self.matched_rules.push(boxcar::Vec::new());
+        }
+        let keys = self.node_bucket_keys(node_id);
+        self.index_node_with_keys(node_id, &keys);
+    }
+
     /// Apply matching rules to a newly added node, including its inline styles.
     /// Called during CreateNode — the node may not have a parent yet.
     pub fn style_node(&self, node_id: NodeId) {
+        let timer = prof::on().then(std::time::Instant::now);
         // Ensure storage exists for this node.
         while self.matched_rules.count() <= node_id.0 as usize {
             self.matched_rules.push(boxcar::Vec::new());
@@ -291,6 +487,9 @@ impl Styler {
             self.inline_rules.insert(rule_idx);
             self.current_inline_rule.insert(node_id, rule_idx);
             self.apply_rule(node_id, rule_idx);
+        }
+        if let Some(timer) = timer {
+            prof::record(timer.elapsed().as_nanos() as u64, 1);
         }
     }
 
@@ -325,7 +524,9 @@ impl Styler {
         // gives one — so an icon `<svg>` with no explicit size still gets a box
         // instead of collapsing. Author CSS (`width:…`) overrides (ZERO spec).
         if tag == "svg" {
-            for (i, (attr, fallback)) in [("width", "300"), ("height", "150")].into_iter().enumerate()
+            for (i, (attr, fallback)) in [("width", "300"), ("height", "150")]
+                .into_iter()
+                .enumerate()
             {
                 if !has[i]
                     && let Some(property) = dimension_property(attr, fallback)
@@ -563,12 +764,55 @@ impl Styler {
     /// (`.a .b`, `.a ~ .b`) mean a class change on one element can change which
     /// rules match its descendants and following siblings.
     pub fn restyle_subtree(&self, node: NodeId) {
+        let mut nodes = Vec::new();
+        self.collect_subtree_nodes(node, &mut nodes);
+        self.restyle_node_set(&nodes);
+    }
+
+    /// Append `node` and all its descendants to `out` (pre-order DFS).
+    fn collect_subtree_nodes(&self, node: NodeId, out: &mut Vec<NodeId>) {
         let mut stack = vec![node];
         while let Some(current) = stack.pop() {
-            self.restyle_one(current);
+            out.push(current);
             for child in self.db.dom_children(current) {
                 stack.push(child);
             }
+        }
+    }
+
+    /// Re-cascade a flat set of nodes, in parallel above a threshold. The unit of
+    /// parallel work is `restyle_one_into` with per-thread reused scratch, so the
+    /// re-match allocates ~nothing (the measured parallel bottleneck was the
+    /// allocator, not locks). This is what the coalesced JS flush feeds, so a
+    /// whole task's worth of mutations re-cascades in ONE parallel pass rather
+    /// than many small serial subtree calls (which never hit the threshold).
+    pub fn restyle_node_set(&self, nodes: &[NodeId]) {
+        let timer = prof::on().then(std::time::Instant::now);
+        let threshold = std::env::var("VALOR_PAR_RESTYLE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(PARALLEL_RESTYLE_THRESHOLD);
+        if nodes.len() >= threshold {
+            use rayon::prelude::*;
+            // Pre-grow matched-rules storage so no worker grows it mid-flight.
+            if let Some(max) = nodes.iter().map(|n| n.0 as usize).max() {
+                while self.matched_rules.count() <= max {
+                    self.matched_rules.push(boxcar::Vec::new());
+                }
+            }
+            nodes
+                .par_iter()
+                .for_each_init(RestyleScratch::default, |scratch, &n| {
+                    self.restyle_one_into(n, scratch);
+                });
+        } else {
+            let mut scratch = RestyleScratch::default();
+            for &n in nodes {
+                self.restyle_one_into(n, &mut scratch);
+            }
+        }
+        if let Some(timer) = timer {
+            prof::record(timer.elapsed().as_nanos() as u64, nodes.len() as u64);
         }
     }
 
@@ -692,11 +936,24 @@ impl Styler {
         }
         self.matched_rules[node.0 as usize].push(rule_idx);
 
+        let timer = prof::on().then(std::time::Instant::now);
         self.restyle_one(node);
+        if let Some(timer) = timer {
+            prof::record(timer.elapsed().as_nanos() as u64, 1);
+        }
     }
 
-    /// Re-style a single node: re-match, re-cascade, diff against the DB.
+    /// Re-style a single node: re-match, re-cascade, diff against the DB. Thin
+    /// wrapper that allocates a one-shot scratch; the hot/parallel path calls
+    /// [`Self::restyle_one_into`] with a reused per-thread scratch instead.
     fn restyle_one(&self, node: NodeId) {
+        let mut scratch = RestyleScratch::default();
+        self.restyle_one_into(node, &mut scratch);
+    }
+
+    /// Re-style a single node, reusing `s`'s buffers (cleared per call) so the
+    /// per-node `Vec` allocations don't dominate a parallel subtree restyle.
+    fn restyle_one_into(&self, node: NodeId, s: &mut RestyleScratch) {
         if !matches!(
             self.tree.nodes.get(node.0 as usize),
             Some(NodeData::Element { .. })
@@ -708,11 +965,20 @@ impl Styler {
         // stylesheet candidates that match now, then retain any previously
         // matched rule that *still* matches (covers ancestor-dependent matches)
         // plus this node's inline-style rule (which has no selector to match).
-        let mut matched: Vec<usize> = self
-            .candidate_rules(node)
-            .into_iter()
-            .filter(|&idx| self.rules[idx].matches(node, &self.tree))
-            .collect();
+        self.candidate_rules_into(node, &mut s.candidates);
+        if prof::on() {
+            prof::MATCH_ATTEMPTS.fetch_add(
+                s.candidates.len() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        s.matched.clear();
+        for i in 0..s.candidates.len() {
+            let idx = s.candidates[i];
+            if self.rules[idx].matches(node, &self.tree) {
+                s.matched.push(idx);
+            }
+        }
         self.ensure_matched_slot(node);
         let current_inline = self.current_inline_rule.get(&node).map(|cur| *cur);
         for (_, &idx) in self.matched_rules[node.0 as usize].iter() {
@@ -724,37 +990,40 @@ impl Styler {
             } else {
                 self.rules[idx].matches(node, &self.tree)
             };
-            if keep && !matched.contains(&idx) {
-                matched.push(idx);
+            if keep && !s.matched.contains(&idx) {
+                s.matched.push(idx);
             }
         }
 
         // Every property any matched rule sets.
-        let mut prop_ids: Vec<PropertyId<'static>> = Vec::new();
-        for &idx in &matched {
-            let props = self.rules[idx].properties();
+        s.prop_ids.clear();
+        for i in 0..s.matched.len() {
+            let props = self.rules[s.matched[i]].properties();
             for prop in props.normal.iter().chain(props.important.iter()) {
                 let pid = prop.property_id();
-                if !prop_ids.contains(&pid) {
-                    prop_ids.push(pid);
+                if !s.prop_ids.contains(&pid) {
+                    s.prop_ids.push(pid);
                 }
             }
         }
 
         // Notify the new winner for each; track which props are now set.
-        let mut now_set: Vec<PropertyId<'static>> = Vec::with_capacity(prop_ids.len());
-        for pid in &prop_ids {
-            if let Some(winner) = self.cascade_winner_over(&matched, pid) {
+        s.now_set.clear();
+        for i in 0..s.prop_ids.len() {
+            let pid = s.prop_ids[i].clone();
+            if let Some(winner) = self.cascade_winner_over(&s.matched, &pid) {
                 self.notify_if_changed(node, winner);
-                now_set.push(pid.clone());
+                s.now_set.push(pid);
             }
         }
 
         // Any property still in the DB but no longer won by a rule was set by a
         // rule that no longer matches: remove it (reads revert to the inherited
         // / initial value) and notify so layout that read it recomputes.
-        for pid in self.db.property_ids(node) {
-            if !now_set.contains(&pid) && self.db.remove_property(node, &pid) {
+        self.db.property_ids_into(node, &mut s.db_pids);
+        for i in 0..s.db_pids.len() {
+            let pid = s.db_pids[i].clone();
+            if !s.now_set.contains(&pid) && self.db.remove_property(node, &pid) {
                 self.subscriptions.notify_property_removed(node, &pid);
             }
         }

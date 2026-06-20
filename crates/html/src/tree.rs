@@ -217,7 +217,9 @@ impl DomTree {
             for key in attributes.keys() {
                 let name = self.interner.resolve(key).to_owned();
                 if !names.contains(&name)
-                    && self.node_attribute(node, &name).is_some_and(|value| !value.is_empty())
+                    && self
+                        .node_attribute(node, &name)
+                        .is_some_and(|value| !value.is_empty())
                 {
                     names.push(name);
                 }
@@ -238,6 +240,35 @@ impl DomTree {
             return None;
         };
         attributes.get(&key).cloned()
+    }
+
+    /// Borrow a node's attribute value without allocating: invoke `f` with the
+    /// value as `&str`, returning `None` if the attribute is absent.
+    ///
+    /// This is the allocation-free twin of [`Self::node_attribute`] (which clones
+    /// the value into a `Box<str>`). The selector matcher calls this on the order
+    /// of millions of times per styling pass — once per class/id/attribute
+    /// component per candidate rule per node — so the per-call heap clone
+    /// dominated CSS matching cost on real pages. Borrowing instead removes it.
+    pub fn with_node_attribute<R>(
+        &self,
+        node: NodeId,
+        key: &str,
+        f: impl FnOnce(&str) -> R,
+    ) -> Option<R> {
+        let key = self.interner.get(key)?;
+        if let Some(value) = self.attr_overrides.get(&(node, key)) {
+            return Some(f(&value));
+        }
+        let NodeData::Element { attributes, .. } = self.get_node(node)? else {
+            return None;
+        };
+        attributes.get(&key).map(|value| f(value))
+    }
+
+    /// Whether `node` has attribute `key` set (allocation-free).
+    pub fn has_node_attribute(&self, node: NodeId, key: &str) -> bool {
+        self.with_node_attribute(node, key, |_| ()).is_some()
     }
 
     pub fn apply_update(&self, update: DomUpdate) -> NodeId {

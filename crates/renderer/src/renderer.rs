@@ -8,7 +8,7 @@ use rewrite_core::{
 };
 use rewrite_css::{NodeStylerContext, Styler};
 use rewrite_layout::{offset_query, property_query, size_query};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Computed layout box values for a single node.
@@ -46,11 +46,18 @@ pub struct LayoutState {
     factory_vh: Arc<AtomicU32>,
     /// Nodes created during parsing, deferred until `finalize`, where the whole
     /// tree is pulled once. Deferring avoids resolving against partial sibling/
-    /// descendant info while styles are still streaming in.
-    deferred: Vec<(NodeId, NodeId)>,
+    /// descendant info while styles are still streaming in. Behind a `Mutex` so
+    /// every method can take `&self` (see below) — only locked on the cold
+    /// parse/finalize path, never during the parallel restyle hot path.
+    deferred: Mutex<Vec<(NodeId, NodeId)>>,
     /// Set once `finalize` has run. Until then, property changes are ignored
     /// (the initial pull at `finalize` resolves everything from final state).
-    finalized: bool,
+    /// Atomic so the invalidation path is `&self` and lock-free: the resolver's
+    /// `invalidate_inputs` is already lock-free, so making every `LayoutState`
+    /// method `&self` lets a subscriber hold `Arc<LayoutState>` (no mutex) and
+    /// invalidate concurrently from a parallel restyle. The genuinely-mutating
+    /// `resize` path stays `&mut` (window events, never concurrent with restyle).
+    finalized: AtomicBool,
 }
 
 impl LayoutState {
@@ -85,8 +92,8 @@ impl LayoutState {
             db,
             factory_vw,
             factory_vh,
-            deferred: Vec::new(),
-            finalized: false,
+            deferred: Mutex::new(Vec::new()),
+            finalized: AtomicBool::new(false),
         }
     }
 
@@ -111,8 +118,7 @@ impl LayoutState {
         // broadcast a `CreateNode`, so the cache wasn't grown for them); a read
         // that recurses into such a node would otherwise index an ungrown boxcar
         // slot and panic. Growth is `&self`-safe and a no-op once at capacity.
-        self.ctx
-            .ensure_capacity(self.styler.tree().nodes.count());
+        self.ctx.ensure_capacity(self.styler.tree().nodes.count());
         let vw = self.ctx.viewport_width;
         let vh = self.ctx.viewport_height;
         let query_ctx = make_ctx(&self.styler, &self.db, node, vw, vh);
@@ -305,7 +311,7 @@ impl LayoutState {
     /// touches exactly the formulas and measurements that the change moves —
     /// including reads hidden in query functions (display/position) and the
     /// value resolver (em/rem/%) — and stops the moment a change is absorbed.
-    pub fn on_property_change(&mut self, node: NodeId, property: &Property<'static>) {
+    pub fn on_property_change(&self, node: NodeId, property: &Property<'static>) {
         // Demand-driven invalidation: bump the resolver's revision and stamp the
         // changed input anchor(s). Nothing recomputes now — the next read
         // revalidates and recomputes only what actually moved.
@@ -335,7 +341,7 @@ impl LayoutState {
     ) -> Option<Vec<(NodeId, usize)>> {
         // During parsing nothing is resolved (every node is deferred); the
         // initial pull at `finalize` resolves the whole tree from final state.
-        if !self.finalized {
+        if !self.finalized.load(Ordering::Acquire) {
             return None;
         }
         // Fast gate: purely visual properties never feed a layout formula.
@@ -362,7 +368,7 @@ impl LayoutState {
     /// Handle a CSS property being *removed* from a node (incremental restyle
     /// dropped a rule). Invalidates the same anchors as a change, so the next
     /// read recomputes against the reverted (inherited / initial) value.
-    pub fn on_property_removed(&mut self, node: NodeId, prop_id: &PropertyId<'static>) {
+    pub fn on_property_removed(&self, node: NodeId, prop_id: &PropertyId<'static>) {
         if let Some(anchors) = self.layout_anchors_for_prop(node, prop_id) {
             self.ctx.invalidate_inputs(&anchors);
         }
@@ -447,8 +453,8 @@ impl LayoutState {
     /// node is simply deferred; `finalize` pulls the whole tree once. After
     /// finalize, a structural change bumps the parent's child-set anchor so the
     /// next read of child-set-dependent formulas revalidates.
-    pub fn on_node_created(&mut self, node: NodeId, parent: NodeId) {
-        if self.finalized {
+    pub fn on_node_created(&self, node: NodeId, parent: NodeId) {
+        if self.finalized.load(Ordering::Acquire) {
             // Pre-size the dense cache (single-threaded here) so a later parallel
             // pull can index the new node's slot.
             self.ctx.ensure_capacity(node.0 as usize + 1);
@@ -458,7 +464,10 @@ impl LayoutState {
             // deferring an immediate pull; reads go through `get_node`/`resolve`.
             return;
         }
-        self.deferred.push((node, parent));
+        self.deferred
+            .lock()
+            .expect("deferred lock")
+            .push((node, parent));
     }
 
     /// Handle a DOM node being removed from its parent — the structural-axis
@@ -468,8 +477,8 @@ impl LayoutState {
     /// invalidates the parent's child-set anchor so the next read of
     /// child-set-dependent formulas (sibling offsets, container sizes)
     /// revalidates without the removed node.
-    pub fn on_node_removed(&mut self, node: NodeId, parent: NodeId) {
-        if !self.finalized {
+    pub fn on_node_removed(&self, node: NodeId, parent: NodeId) {
+        if !self.finalized.load(Ordering::Acquire) {
             return;
         }
         // Clear the removed node's CSS properties from every sparse tree.
@@ -490,8 +499,8 @@ impl LayoutState {
     /// shrinks (the node left its child list) and `new_parent` grows (it gained
     /// the node). Purges the moved node's resolver cache so its size/offset
     /// re-resolve against the new containing block on next read.
-    pub fn on_node_moved(&mut self, node: NodeId, old_parent: NodeId, new_parent: NodeId) {
-        if !self.finalized {
+    pub fn on_node_moved(&self, node: NodeId, old_parent: NodeId, new_parent: NodeId) {
+        if !self.finalized.load(Ordering::Acquire) {
             return;
         }
         // Drop the moved node's stale cache (its offset/containing-block-dependent
@@ -508,8 +517,8 @@ impl LayoutState {
     /// Drain deferred nodes once parsing is complete: pull every node's layout
     /// formulas once. This is a pure demand-driven pass — each formula
     /// recursively pulls and memoizes its inputs; there is no eager push.
-    pub fn finalize(&mut self) {
-        let deferred = std::mem::take(&mut self.deferred);
+    pub fn finalize(&self) {
+        let deferred = std::mem::take(&mut *self.deferred.lock().expect("deferred lock"));
         // Pre-size the dense cache to cover every node id BEFORE the parallel
         // pull, so workers only ever index existing slots (growth is never
         // concurrent). Node ids are dense and a parent precedes its children, so
@@ -529,7 +538,7 @@ impl LayoutState {
         for (node, _) in &deferred {
             self.resolve_node(*node);
         }
-        self.finalized = true;
+        self.finalized.store(true, Ordering::Release);
     }
 
     /// Pull many nodes' layout boxes in parallel (rayon). Safe because the

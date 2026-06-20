@@ -67,7 +67,18 @@ pub(crate) const DOM_PRELUDE: &str = r#"
     if (!n) { n = new Element(id); wrapCache[id] = n; }
     return n;
   }
-  function idList(s) { return s.split(/\s+/).filter(Boolean).map(function (x) { return wrap(parseInt(x, 10)); }); }
+  // Make an array behave like a live NodeList/HTMLCollection: real code calls
+  // `.item(i)` / `.namedItem(name)` and iterates, and a plain Array lacks the
+  // former two — their absence throws "x.item is not a function".
+  function nodeList(arr) {
+    if (!arr.item) arr.item = function (i) { return this[i] == null ? null : this[i]; };
+    if (!arr.namedItem) arr.namedItem = function (n) {
+      for (var i = 0; i < this.length; i++) { var e = this[i]; if (e && (e.id === n || (e.getAttribute && e.getAttribute('name') === n))) return e; }
+      return null;
+    };
+    return arr;
+  }
+  function idList(s) { return nodeList(s.split(/\s+/).filter(Boolean).map(function (x) { return wrap(parseInt(x, 10)); })); }
   function toNode(x) { return (x && x.__id !== undefined) ? x : W.document.createTextNode(String(x)); }
 
   function def(name, getter, setter) { Object.defineProperty(Element.prototype, name, setter ? { get: getter, set: setter, configurable: true } : { get: getter, configurable: true }); }
@@ -171,8 +182,13 @@ pub(crate) const DOM_PRELUDE: &str = r#"
       replace: function (a, b) { var s = classes(id); var i = s.indexOf(a); if (i < 0) return false; s[i] = b; __valor_setClass(id, s.join(' ')); record(); return true; },
       item: function (i) { return classes(id)[i] || null; },
       get length() { return classes(id).length; },
+      get value() { return __valor_getClass(id); },
+      set value(v) { __valor_setClass(id, String(v)); record(); },
       toString: function () { return __valor_getClass(id); },
-      forEach: function (cb) { classes(id).forEach(cb); }
+      forEach: function (cb) { classes(id).forEach(cb); },
+      keys: function () { return classes(id).keys(); },
+      values: function () { return classes(id).values(); },
+      entries: function () { return classes(id).entries(); }
     };
   });
 
@@ -204,7 +220,7 @@ pub(crate) const DOM_PRELUDE: &str = r#"
   };
   Element.prototype.querySelectorAll = function (s) {
     var id = this.__id;
-    return __valor_querySelectorAll(String(s)).split(/\s+/).filter(Boolean).map(function (x) { return parseInt(x, 10); }).filter(function (c) { return c !== id && __valor_contains(id, c); }).map(wrap);
+    return nodeList(__valor_querySelectorAll(String(s)).split(/\s+/).filter(Boolean).map(function (x) { return parseInt(x, 10); }).filter(function (c) { return c !== id && __valor_contains(id, c); }).map(wrap));
   };
   Element.prototype.getElementsByTagName = function (t) { return this.querySelectorAll(String(t)); };
   Element.prototype.getElementsByClassName = function (c) { return this.querySelectorAll('.' + String(c).trim().split(/\s+/).join('.')); };
@@ -284,12 +300,111 @@ pub(crate) const DOM_PRELUDE: &str = r#"
   def('clientHeight', rectMetric(function (r) { return Math.round(r.height); }));
   def('scrollWidth', rectMetric(function (r) { return Math.round(r.width); }));
   def('scrollHeight', rectMetric(function (r) { return Math.round(r.height); }));
-  ['clientTop', 'clientLeft', 'scrollTop', 'scrollLeft'].forEach(function (p) { def(p, function () { return 0; }); });
+  ['clientTop', 'clientLeft'].forEach(function (p) { def(p, function () { return 0; }); });
+  // scrollTop/scrollLeft are read-write in the DOM: a getter-only def throws on
+  // `el.scrollTop = 0` (common scroll-reset). Accept and discard the write.
+  ['scrollTop', 'scrollLeft'].forEach(function (p) { def(p, function () { return 0; }, function () {}); });
+
+  // HTMLCollection-valued properties frameworks probe by `.length`: absent, they
+  // return `undefined` → "Cannot read properties of undefined (reading 'length')"
+  // (the single most frequent real-site throw). Back them with a live NodeList.
+  function childMatches(self, pred) { return nodeList(self.children.filter(pred)); }
+  function tagPred(tag) { return function (e) { return e && e.tagName === tag; }; }
+  def('options', function () { return childMatches(this, tagPred('OPTION')); });
+  def('selectedOptions', function () { return childMatches(this, function (e) { return e && e.tagName === 'OPTION' && e.selected; }); });
+  def('rows', function () { return nodeList(this.querySelectorAll('tr')); });
+  def('cells', function () { return childMatches(this, function (e) { return e && (e.tagName === 'TD' || e.tagName === 'TH'); }); });
+  def('tBodies', function () { return childMatches(this, tagPred('TBODY')); });
+  def('elements', function () { return nodeList(this.querySelectorAll('input,select,textarea,button')); });
+  def('labels', function () { return nodeList([]); });
+  def('files', function () { return nodeList([]); });
   def('offsetParent', function () { return wrap(__valor_querySelector('body')); });
   Element.prototype.focus = function () { __valor_focus(this.__id); };
   Element.prototype.blur = function () { __valor_blur(this.__id); };
   Element.prototype.click = function () { try { dispatch(this.__id, 'click'); } catch (e) {} };
   Element.prototype.getAttributeNode = function () { return null; };
+
+  // --- <canvas> (no raster backend: a no-op 2D context so feature-detecting
+  //     libs run instead of throwing "getContext is not a function") ----------
+  function noopCtx2d(canvas) {
+    var ctx = {
+      canvas: canvas, fillStyle: '#000', strokeStyle: '#000', lineWidth: 1, font: '10px sans-serif',
+      globalAlpha: 1, globalCompositeOperation: 'source-over', textAlign: 'start', textBaseline: 'alphabetic',
+      save: function () {}, restore: function () {}, scale: function () {}, rotate: function () {}, translate: function () {}, transform: function () {}, setTransform: function () {}, resetTransform: function () {},
+      beginPath: function () {}, closePath: function () {}, moveTo: function () {}, lineTo: function () {}, bezierCurveTo: function () {}, quadraticCurveTo: function () {}, arc: function () {}, arcTo: function () {}, ellipse: function () {}, rect: function () {},
+      fill: function () {}, stroke: function () {}, clip: function () {}, isPointInPath: function () { return false; },
+      fillRect: function () {}, strokeRect: function () {}, clearRect: function () {},
+      fillText: function () {}, strokeText: function () {}, measureText: function (t) { return { width: (String(t).length * 6) }; },
+      drawImage: function () {}, createLinearGradient: function () { return { addColorStop: function () {} }; }, createRadialGradient: function () { return { addColorStop: function () {} }; }, createPattern: function () { return null; },
+      getImageData: function (x, y, w, h) { return { data: new Uint8ClampedArray(Math.max(0, (w | 0) * (h | 0) * 4)), width: w | 0, height: h | 0 }; },
+      putImageData: function () {}, createImageData: function (w, h) { return { data: new Uint8ClampedArray(Math.max(0, (w | 0) * (h | 0) * 4)), width: w | 0, height: h | 0 }; },
+      setLineDash: function () {}, getLineDash: function () { return []; }, createImageBitmap: function () { return Promise.resolve({}); }
+    };
+    return ctx;
+  }
+  Element.prototype.getContext = function (kind) {
+    if (String(kind).indexOf('2d') === 0) { if (!this.__ctx2d) this.__ctx2d = noopCtx2d(this); return this.__ctx2d; }
+    return null; // webgl/webgpu unsupported headless — null lets libs fall back
+  };
+  Element.prototype.toDataURL = function () { return 'data:,'; };
+  Element.prototype.toBlob = function (cb) { if (typeof cb === 'function') setTimeout(function () { cb(new W.Blob([])); }, 0); };
+
+  // <style>/<link>.sheet — a minimal CSSStyleSheet so `'insertRule' in sheet`
+  // and `sheet.insertRule(...)` (CSS-in-JS libs) don't throw on `undefined`.
+  def('sheet', function () {
+    var tag = this.tagName;
+    if (tag !== 'STYLE' && tag !== 'LINK') return null;
+    if (!this.__sheet) {
+      var rules = [];
+      this.__sheet = {
+        type: 'text/css', href: null, title: null, disabled: false, ownerNode: this,
+        cssRules: rules, rules: rules, media: { mediaText: '', length: 0, item: function () { return null; } },
+        insertRule: function (rule, index) { var i = (index == null) ? rules.length : index; rules.splice(i, 0, { cssText: String(rule), type: 1 }); return i; },
+        deleteRule: function (index) { rules.splice(index, 1); },
+        addRule: function (sel, decl) { rules.push({ cssText: sel + '{' + (decl || '') + '}', type: 1 }); return -1; },
+        removeRule: function (index) { rules.splice(index || 0, 1); },
+        replace: function () { return Promise.resolve(this); }, replaceSync: function () {}
+      };
+    }
+    return this.__sheet;
+  });
+
+  // new Image()/Audio()/Option() — return real elements. Setting `.src` on an
+  // <img> schedules a `load` event so lazy-loaders / preloaders proceed instead
+  // of waiting forever on an onload that never fires (a common spin source).
+  W.Image = function (w, h) { var el = document.createElement('img'); if (w != null) el.width = w; if (h != null) el.height = h; return el; };
+  W.Audio = function (src) { var el = document.createElement('audio'); if (src != null) el.src = src; return el; };
+  W.Option = function (text, value, defaultSelected, selected) {
+    var el = document.createElement('option');
+    if (text != null) el.textContent = String(text);
+    if (value != null) el.setAttribute('value', String(value));
+    if (selected) el.setAttribute('selected', 'selected');
+    return el;
+  };
+  W.postMessage = function (data) {
+    setTimeout(function () { try { W.dispatchEvent({ type: 'message', data: data, origin: '', source: W, ports: [] }); } catch (e) {} }, 0);
+  };
+
+  // Override `src` (was a plain attribute reflection) so setting an <img>'s src
+  // schedules a `load` event — onload handlers and addEventListener('load') both
+  // fire, so preloaders/lazy-loaders advance instead of awaiting a load forever.
+  def('src',
+    function () { return __valor_getAttr(this.__id, 'src'); },
+    function (v) {
+      __valor_setAttr(this.__id, 'src', String(v));
+      if (this.tagName === 'IMG') {
+        var self = this;
+        setTimeout(function () {
+          self.__complete = true;
+          try { if (typeof self.onload === 'function') self.onload({ type: 'load', target: self }); } catch (e) {}
+          try { dispatch(self.__id, 'load'); } catch (e) {}
+        }, 0);
+      }
+    });
+  def('complete', function () { return this.__complete !== false; }, function (v) { this.__complete = !!v; });
+  def('currentSrc', function () { return __valor_getAttr(this.__id, 'src'); });
+  def('naturalWidth', function () { return 0; }, function () {});
+  def('naturalHeight', function () { return 0; }, function () {});
 
   // --- Events: listeners + capture/bubble dispatch ---------------------------
   var listeners = Object.create(null); // id -> { type -> [ { fn, capture } ] }
@@ -482,8 +597,20 @@ pub(crate) const DOM_PRELUDE: &str = r#"
     importNode: function (node, deep) { return wrap(__valor_cloneNode(node.__id, !!deep)); },
     adoptNode: function (node) { return node; },
     contains: function (node) { return node ? __valor_contains(0, node.__id) : false; },
-    createEvent: function () { var e = { initEvent: function (t, b, c) { this.type = t; this.bubbles = !!b; this.cancelable = !!c; }, preventDefault: function () { this.defaultPrevented = true; }, stopPropagation: function () {} }; return e; }
+    createEvent: function () {
+      var e = {
+        type: '', bubbles: false, cancelable: false, defaultPrevented: false, detail: null, target: null, currentTarget: null,
+        initEvent: function (t, b, c) { this.type = t; this.bubbles = !!b; this.cancelable = !!c; },
+        initCustomEvent: function (t, b, c, d) { this.type = t; this.bubbles = !!b; this.cancelable = !!c; this.detail = d; },
+        initUIEvent: function (t, b, c) { this.type = t; this.bubbles = !!b; this.cancelable = !!c; },
+        initMouseEvent: function (t, b, c) { this.type = t; this.bubbles = !!b; this.cancelable = !!c; },
+        preventDefault: function () { this.defaultPrevented = true; }, stopPropagation: function () {}, stopImmediatePropagation: function () {}
+      };
+      return e;
+    },
+    elementFromPoint: function () { return null; }, elementsFromPoint: function () { return nodeList([]); }
   };
+  Object.defineProperty(document, 'styleSheets', { get: function () { var a = nodeList([]); return a; } });
   Object.defineProperty(document, 'body', { get: function () { return wrap(__valor_querySelector('body')); } });
   Object.defineProperty(document, 'documentElement', { get: function () { return wrap(__valor_querySelector('html')); } });
   Object.defineProperty(document, 'head', { get: function () { return wrap(__valor_querySelector('head')); } });

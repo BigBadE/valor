@@ -47,7 +47,12 @@ pub(super) struct Timers {
 impl Timers {
     /// Schedule `callback` after `delay_ms`. `interval` is `Some` for a repeating
     /// timer. Returns the new timer id.
-    pub(super) fn add(&mut self, delay_ms: f64, interval: Option<f64>, callback: Global<Function>) -> u32 {
+    pub(super) fn add(
+        &mut self,
+        delay_ms: f64,
+        interval: Option<f64>,
+        callback: Global<Function>,
+    ) -> u32 {
         self.next_id = self.next_id.wrapping_add(1);
         let id = self.next_id;
         self.push(id, delay_ms, interval, callback);

@@ -19,8 +19,8 @@ use v8::{Context, ContextScope, CreateParams, Global, Isolate, Local, OwnedIsola
 
 mod dom;
 
-pub use dom::{DomBindings, RectQuery};
 use dom::PendingScript;
+pub use dom::{DomBindings, RectQuery};
 
 /// Render `text` as a double-quoted JavaScript string literal (escaping quotes,
 /// backslashes, and newlines) for safe interpolation into evaluated source.
@@ -163,6 +163,14 @@ impl JsEngine {
         self.interrupt.clone()
     }
 
+    /// A shared handle to the DOM content-mutation counter, for a quiescence
+    /// watchdog: when this stops advancing the page has stopped building, so a
+    /// still-running script is spinning and can be cut early. `None` until
+    /// [`Self::attach_dom`] has run. See [`DomBindings`].
+    pub fn dom_activity(&self) -> Option<Arc<std::sync::atomic::AtomicU64>> {
+        self.bindings.as_deref().map(DomBindings::activity_counter)
+    }
+
     /// Clear a pending termination requested via [`Self::isolate_handle`], so the
     /// isolate can run JS again. No-op if execution was not terminated.
     pub fn cancel_terminate(&mut self) {
@@ -179,7 +187,11 @@ impl JsEngine {
     /// # Errors
     /// Returns an error if event dispatch raises an uncaught exception.
     pub fn dispatch_event(&mut self, node: NodeId, event_type: &str) -> Result<bool> {
-        let script = format!("__valor_dispatch({}, {})", node.0, js_string_literal(event_type));
+        let script = format!(
+            "__valor_dispatch({}, {})",
+            node.0,
+            js_string_literal(event_type)
+        );
         Ok(self.eval(&script)? == "true")
     }
 
@@ -208,6 +220,10 @@ impl JsEngine {
         );
         // SAFETY: balances the matching `enter` above.
         unsafe { isolate_mut.exit() };
+        // Task boundary: flush restyles queued by timer/microtask callbacks.
+        if let Some(bindings) = self.bindings.as_deref() {
+            bindings.flush_styles();
+        }
         Ok(())
     }
 
@@ -354,6 +370,11 @@ impl JsEngine {
         let result = Self::eval_impl(isolate_mut, &self.context, source);
         // SAFETY: balances the matching `enter` above.
         unsafe { isolate_mut.exit() };
+        // Task boundary: apply any restyles the script queued, so a layout read
+        // right after `eval` sees current style. Coalescing held within the task.
+        if let Some(bindings) = self.bindings.as_deref() {
+            bindings.flush_styles();
+        }
         result
     }
 
@@ -377,8 +398,7 @@ impl JsEngine {
         };
         let try_catch = &mut try_catch;
 
-        let code =
-            v8::String::new(try_catch, source).ok_or_else(|| anyhow!("alloc v8 string"))?;
+        let code = v8::String::new(try_catch, source).ok_or_else(|| anyhow!("alloc v8 string"))?;
         let Some(script) = Script::compile(try_catch, code, None) else {
             let exc = try_catch.exception();
             let msg = exc.map_or_else(

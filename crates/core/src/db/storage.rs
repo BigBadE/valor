@@ -186,6 +186,18 @@ impl Database {
         ids
     }
 
+    /// Collect a node's set property ids into `out` (cleared first), reusing its
+    /// capacity. Allocation-free twin of [`Self::property_ids`] for the hot
+    /// restyle path, where a per-node `Vec` alloc dominated under parallelism.
+    pub fn property_ids_into(&self, node: NodeId, out: &mut Vec<PropertyId<'static>>) {
+        out.clear();
+        out.extend(self.text.property_ids(node));
+        out.extend(self.background.property_ids(node));
+        out.extend(self.box_model.property_ids(node));
+        out.extend(self.layout.property_ids(node));
+        out.extend(self.position.property_ids(node));
+    }
+
     /// Remove all properties for a node from every tree.
     pub fn clear_node(&self, node: NodeId) {
         self.text.remove_node(node);

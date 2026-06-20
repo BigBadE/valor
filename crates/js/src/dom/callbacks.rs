@@ -25,7 +25,11 @@ fn bindings(args: &FunctionCallbackArguments) -> Option<&'static DomBindings> {
 }
 
 /// Read callback argument `index` as a string ("" if missing/uncoercible).
-fn arg_str(scope: &mut v8::PinScope<'_, '_>, args: &FunctionCallbackArguments, index: i32) -> String {
+fn arg_str(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: &FunctionCallbackArguments,
+    index: i32,
+) -> String {
     args.get(index)
         .to_string(scope)
         .map_or_else(String::new, |value| value.to_rust_string_lossy(scope))
@@ -617,7 +621,9 @@ pub(crate) fn install(
             // SAFETY: the External merely carries the bindings pointer; it is
             // read back (and null-checked) in `bindings()` before any deref.
             let external = External::new(scope, bindings_ptr as *mut c_void);
-            if let Some(function) = Function::builder($callback).data(external.into()).build(scope)
+            if let Some(function) = Function::builder($callback)
+                .data(external.into())
+                .build(scope)
                 && let Some(key) = V8String::new(scope, $name)
             {
                 let _assigned: Option<bool> = global.set(scope, key.into(), function.into());

@@ -305,8 +305,9 @@ fn column_widths(slots: &Slots, resolve: &mut ResolveFn<'_>) -> Vec<Subpixel> {
     }
     // Spanning cells widen their columns only if content doesn't already fit.
     // Process narrower spans first so they settle before wider ones build on them.
-    let mut spanning: Vec<usize> =
-        (0..slots.cells.len()).filter(|&idx| slots.cells[idx].colspan > 1).collect();
+    let mut spanning: Vec<usize> = (0..slots.cells.len())
+        .filter(|&idx| slots.cells[idx].colspan > 1)
+        .collect();
     spanning.sort_by_key(|&idx| slots.cells[idx].colspan);
     for idx in spanning {
         let cell = &slots.cells[idx];
@@ -333,8 +334,9 @@ fn row_heights(slots: &Slots, resolve: &mut ResolveFn<'_>) -> Vec<Subpixel> {
             heights[cell.row] = heights[cell.row].max(height);
         }
     }
-    let mut spanning: Vec<usize> =
-        (0..slots.cells.len()).filter(|&idx| slots.cells[idx].rowspan > 1).collect();
+    let mut spanning: Vec<usize> = (0..slots.cells.len())
+        .filter(|&idx| slots.cells[idx].rowspan > 1)
+        .collect();
     spanning.sort_by_key(|&idx| slots.cells[idx].rowspan);
     for idx in spanning {
         let cell = &slots.cells[idx];
@@ -344,7 +346,10 @@ fn row_heights(slots: &Slots, resolve: &mut ResolveFn<'_>) -> Vec<Subpixel> {
             current += heights[row];
         }
         if pref > current {
-            distribute(pref - current, &mut heights[cell.row..cell.row + cell.rowspan]);
+            distribute(
+                pref - current,
+                &mut heights[cell.row..cell.row + cell.rowspan],
+            );
         }
     }
     heights
@@ -496,7 +501,10 @@ fn row_height_batch(
     let mut out = Vec::new();
     for row in children_in_order(parent.as_ref()) {
         if is_row(row.as_ref()) {
-            out.push((row.node_id(), row_height_of(&slots, &heights, row.node_id())));
+            out.push((
+                row.node_id(),
+                row_height_of(&slots, &heights, row.node_id()),
+            ));
         }
     }
     Some(out)

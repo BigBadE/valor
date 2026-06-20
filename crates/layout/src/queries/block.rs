@@ -557,8 +557,7 @@ fn fused_block_offset_y(
     } else {
         // Parent collapses with its first child: subtract the absorbed
         // first-child margin-top so subsequent siblings don't double-count it.
-        let fc_max =
-            resolve(&FIRST_CHILD_MT_PREFIX_MAX_V, node, styler).unwrap_or(Subpixel::ZERO);
+        let fc_max = resolve(&FIRST_CHILD_MT_PREFIX_MAX_V, node, styler).unwrap_or(Subpixel::ZERO);
         Some(prefix - prev_mb - fc_max + collapsed)
     }
 }
