@@ -464,6 +464,14 @@ fn margin_box_prefix_v(
     let mut running = Subpixel::ZERO;
     for child in &children {
         out.push((child.node_id(), running));
+        // A `display:none` child contributes no margin box. Check display here,
+        // in the batch, rather than relying on the child's (separately cached)
+        // size entry to return None: that read records THIS batch's dependency on
+        // the child's display, so toggling `display:none` reflows the siblings
+        // below — and `DisplayType::of` (intrinsic-aware) keeps text nodes in.
+        if super::DisplayType::of(child.as_ref()).is_none() {
+            continue;
+        }
         if let Some(formula) = margin_box_size_query(child.as_ref(), Axis::Vertical)
             && let Some(size) = resolve(formula, child.node_id(), child.as_ref())
         {
@@ -494,6 +502,11 @@ fn first_child_mt_prefix_max_v(
     let mut running: Option<Subpixel> = None;
     for child in &children {
         out.push((child.node_id(), running.unwrap_or(Subpixel::ZERO)));
+        // Skip `display:none` children (no box) — and record the batch's
+        // dependency on display so a toggle revalidates (see `margin_box_prefix_v`).
+        if super::DisplayType::of(child.as_ref()).is_none() {
+            continue;
+        }
         if let Some(formula) = first_child_margin_top_query(child.as_ref(), Axis::Vertical)
             && let Some(value) = resolve(formula, child.node_id(), child.as_ref())
         {
