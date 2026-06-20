@@ -367,12 +367,11 @@ fn last_child_margin_bottom_query(
     if !is_element_node(styler) {
         return None;
     }
-    // Check if this is the last element child by looking at next siblings.
-    use rewrite_core::MultiRelationship;
-    let next = styler.related_iter(MultiRelationship::NextSiblings);
-    let has_next_element = next.iter().any(|sib| is_element_node(sib.as_ref()));
-    if has_next_element {
-        return None; // Not the last element child
+    // Only the last element child participates in parent-child bottom collapse
+    // (O(1) via the prepend-to-head sibling chain — a per-child O(n) scan here
+    // made a flat container O(n²)).
+    if !styler.is_last_element_child() {
+        return None;
     }
     Some(css_prop!(MarginBottom))
 }

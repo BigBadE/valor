@@ -360,6 +360,17 @@ pub trait StylerAccess: Send + Sync {
     /// Get the text content of this node, if it is a text node.
     fn text_content(&self) -> Option<String>;
 
+    /// Whether this node is the last *element* child of its parent (no following
+    /// element sibling). Used by bottom margin-collapse. The default scans
+    /// following siblings (O(n)); DOM-backed stylers override it with an O(1)
+    /// check, since per-child callers otherwise make a container O(n²).
+    fn is_last_element_child(&self) -> bool {
+        !self
+            .related_iter(MultiRelationship::NextSiblings)
+            .iter()
+            .any(|sibling| sibling.get_css_property(&PropertyId::Display).is_some())
+    }
+
     /// Read a raw HTML attribute on this node (e.g. `colspan`, `rowspan`), if
     /// present. Table layout uses this for span attributes, which are HTML
     /// attributes rather than CSS properties. The default returns `None`, for

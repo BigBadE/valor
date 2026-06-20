@@ -347,6 +347,10 @@ impl StylerAccess for NodeStylerContext {
         self.styler.tree().node_attribute(self.node, name)
     }
 
+    fn is_last_element_child(&self) -> bool {
+        self.styler.tree().is_last_element_child(self.node)
+    }
+
     fn text_content(&self) -> Option<String> {
         let text = self.styler.tree().text_content(self.node)?;
         if text.trim().is_empty() {

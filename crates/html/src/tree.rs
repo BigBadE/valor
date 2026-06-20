@@ -308,6 +308,32 @@ impl DomTree {
         None
     }
 
+    /// Whether `node` is the DOM-*last* element child of its parent, in O(1)
+    /// amortized time. Equivalent to "has no following element sibling".
+    ///
+    /// Prepend-to-head storage means `first_child` is the DOM-last child, so the
+    /// last *element* child is the first element reached walking `next_sibling`
+    /// from `first_child`. Falls back to a forward scan when the
+    /// reparent/remove overlay is active (the raw pointers bypass it).
+    pub fn is_last_element_child(&self, node: NodeId) -> bool {
+        let Some(parent) = self.parent(node) else {
+            return true;
+        };
+        if self.structurally_mutated() {
+            return !self
+                .next_siblings(node)
+                .any(|id| matches!(self.get_node(id), Some(NodeData::Element { .. })));
+        }
+        let mut current = self.first_child(parent);
+        while let Some(id) = current {
+            if matches!(self.get_node(id), Some(NodeData::Element { .. })) {
+                return id == node;
+            }
+            current = self.next_sibling(id);
+        }
+        false
+    }
+
     /// Iterate over all children of a node.
     ///
     /// The reparent overlay is applied here (the child-listing chokepoint):
