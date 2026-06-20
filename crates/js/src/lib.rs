@@ -12,12 +12,15 @@ use rewrite_net::fetch_str;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Once;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::runtime::Runtime;
+use url::Url;
 use v8::{Context, ContextScope, CreateParams, Global, Isolate, Local, OwnedIsolate, Script};
 
 mod dom;
 
 pub use dom::DomBindings;
+use dom::PendingScript;
 
 /// Render `text` as a double-quoted JavaScript string literal (escaping quotes,
 /// backslashes, and newlines) for safe interpolation into evaluated source.
@@ -60,6 +63,11 @@ pub struct JsEngine {
     /// Runtime used to drive `fetch()` requests synchronously inside the event
     /// loop (the engine presents a blocking API to its single-threaded caller).
     runtime: Runtime,
+    /// Cooperative interrupt flag. A watchdog sets it to stop the event loop
+    /// promptly once a JS time budget is exceeded — `terminate_execution` only
+    /// aborts a *single* JS slice, but a runaway scheduler runs many slices, so
+    /// the loop must also bail on this flag rather than keep dispatching work.
+    interrupt: Arc<AtomicBool>,
 }
 
 impl JsEngine {
@@ -90,6 +98,7 @@ impl JsEngine {
             context,
             bindings: None,
             runtime,
+            interrupt: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -119,6 +128,39 @@ impl JsEngine {
         unsafe { isolate_mut.exit() };
 
         self.eval(dom::DOM_PRELUDE).map(drop)
+    }
+
+    /// Set the page base URL used to resolve relative `<script src>` and
+    /// `fetch()` targets. Requires [`Self::attach_dom`] first (no-op otherwise).
+    pub fn set_base_url(&mut self, base: Option<Url>) {
+        if let Some(bindings) = self.bindings.as_deref() {
+            bindings.set_base(base);
+        }
+    }
+
+    /// A thread-safe handle to this engine's isolate. Its
+    /// [`v8::IsolateHandle::terminate_execution`] can be called from a watchdog
+    /// thread to abort a runaway script (a real-site bundle can spin forever),
+    /// bounding total JS time so the engine degrades to "render what completed"
+    /// instead of hanging. Pair with [`Self::cancel_terminate`] afterward.
+    pub fn isolate_handle(&self) -> v8::IsolateHandle {
+        self.isolate.thread_safe_handle()
+    }
+
+    /// A shared interrupt flag for this engine's event loop. A watchdog sets it
+    /// (alongside [`v8::IsolateHandle::terminate_execution`]) to stop the loop
+    /// dispatching further timers / microtasks / injected scripts once a time
+    /// budget is exceeded — necessary because termination only aborts one slice.
+    pub fn interrupt_flag(&self) -> Arc<AtomicBool> {
+        self.interrupt.clone()
+    }
+
+    /// Clear a pending termination requested via [`Self::isolate_handle`], so the
+    /// isolate can run JS again. No-op if execution was not terminated.
+    pub fn cancel_terminate(&mut self) {
+        // SAFETY: the isolate is pinned and only re-entered for this call.
+        let isolate_mut = unsafe { self.isolate.as_mut().get_unchecked_mut() };
+        isolate_mut.cancel_terminate_execution();
     }
 
     /// Dispatch a DOM event of `event_type` to `node`, running registered
@@ -154,6 +196,7 @@ impl JsEngine {
             &self.context,
             self.bindings.as_deref(),
             &self.runtime,
+            &self.interrupt,
         );
         // SAFETY: balances the matching `enter` above.
         unsafe { isolate_mut.exit() };
@@ -165,10 +208,17 @@ impl JsEngine {
         context: &Global<Context>,
         bindings: Option<&DomBindings>,
         runtime: &Runtime,
+        interrupt: &AtomicBool,
     ) {
         // Bounds pathological self-rescheduling timer/fetch chains.
         let mut budget = 100_000u32;
         loop {
+            // 0. Bail immediately if the watchdog tripped the time budget — a
+            // runaway scheduler reschedules endlessly, so terminating one slice
+            // is not enough; the loop itself must stop dispatching.
+            if interrupt.load(Ordering::Relaxed) {
+                break;
+            }
             // 1. Drain microtasks (promise reactions) before the next macrotask.
             {
                 v8::scope!(let scope, isolate_mut);
@@ -184,7 +234,22 @@ impl JsEngine {
                 break;
             }
 
-            // 2. Fire the next-due timer, if any.
+            // 2. Run any newly-connected `<script>` (dynamic injection — the SPA
+            // main-bundle mechanism). Drained before timers so an injected
+            // bundle boots before the callbacks it schedules run.
+            if let Some(script) = bindings.take_script() {
+                budget -= 1;
+                let source = match script {
+                    PendingScript::Inline(text) => Some(text),
+                    PendingScript::External(url) => runtime.block_on(fetch_str(&url)).ok(),
+                };
+                if let Some(source) = source {
+                    Self::run_source(isolate_mut, context, &source);
+                }
+                continue;
+            }
+
+            // 3. Fire the next-due timer, if any.
             if let Some(due) = bindings.take_next_timer() {
                 budget -= 1;
                 v8::scope!(let scope, isolate_mut);
@@ -200,7 +265,7 @@ impl JsEngine {
                 continue;
             }
 
-            // 3. Otherwise settle a pending fetch (performed synchronously here).
+            // 4. Otherwise settle a pending fetch (performed synchronously here).
             if let Some(fetch) = bindings.take_fetch() {
                 budget -= 1;
                 let result = runtime.block_on(fetch_str(&fetch.url));
@@ -237,6 +302,35 @@ impl JsEngine {
                     let _settled = resolver.reject(scope, exception);
                 }
             }
+        }
+    }
+
+    /// Compile and run `source` inside the event loop (a dynamically-injected
+    /// `<script>`), discarding the result. A throw is contained — it must not
+    /// abort the loop, just as a real browser isolates a failing script — and is
+    /// surfaced only when `VALOR_JS_DEBUG` is set.
+    fn run_source(isolate_mut: &mut Isolate, context: &Global<Context>, source: &str) {
+        v8::scope!(let scope, isolate_mut);
+        let local_context: Local<Context> = Local::new(scope, context);
+        let scope = &mut ContextScope::new(scope, local_context);
+        let mut try_catch_storage = v8::TryCatch::new(scope);
+        let mut try_catch = {
+            let pinned = unsafe { Pin::new_unchecked(&mut try_catch_storage) };
+            pinned.init()
+        };
+        let try_catch = &mut try_catch;
+        if let Some(code) = v8::String::new(try_catch, source)
+            && let Some(script) = Script::compile(try_catch, code, None)
+        {
+            let _ran = script.run(try_catch);
+        }
+        if std::env::var_os("VALOR_JS_DEBUG").is_some()
+            && let Some(exception) = try_catch.exception()
+        {
+            eprintln!(
+                "[js] injected script error: {}",
+                exception.to_rust_string_lossy(try_catch)
+            );
         }
     }
 

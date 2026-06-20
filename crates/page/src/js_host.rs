@@ -9,6 +9,9 @@
 //! first missing global.
 
 use rewrite_js::JsEngine;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use url::Url;
 
 use super::{Page, ScriptSource};
@@ -17,6 +20,12 @@ use super::{Page, ScriptSource};
 const USER_AGENT: &str =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 \
      (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+
+/// Wall-clock ceiling for a page's whole JavaScript phase. Real-site bundles can
+/// busy-loop or spin in their own scheduler against APIs we only approximate; a
+/// watchdog terminates V8 past this so one page can never hang the engine. Set
+/// well above an honest app's boot (sub-second for most) to avoid false cutoffs.
+const JS_DEADLINE: Duration = Duration::from_secs(10);
 
 /// Execute `scripts` in document order, then re-finalize layout.
 ///
@@ -50,6 +59,40 @@ pub(super) fn execute_scripts(page: &Page<'_>, scripts: Vec<ScriptSource>, base:
     {
         return;
     }
+    // Resolve relative `<script src>` / `fetch()` targets against the document.
+    engine.set_base_url(base.cloned());
+
+    // Arm the runaway-script watchdog: a thread that, once the JS phase outlasts
+    // `JS_DEADLINE`, sets the engine's interrupt flag (to stop the event loop
+    // dispatching more work) AND keeps calling `terminate_execution` (to abort
+    // whatever JS slice is in flight — termination is one-shot, so a runaway
+    // scheduler that runs many slices needs both). Whatever DOM was built so far
+    // still gets laid out below; the page just stops executing further JS.
+    // `start` marks the JS-phase origin (after the network fetch above), so the
+    // budget bounds execution, not download time.
+    let start = Instant::now();
+    let watchdog_handle = engine.isolate_handle();
+    let interrupt = engine.interrupt_flag();
+    let finished = Arc::new(AtomicBool::new(false));
+    let watchdog = {
+        let finished = finished.clone();
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + JS_DEADLINE;
+            loop {
+                if finished.load(Ordering::Relaxed) {
+                    return;
+                }
+                if Instant::now() >= deadline {
+                    interrupt.store(true, Ordering::Relaxed);
+                    watchdog_handle.terminate_execution();
+                    std::thread::sleep(Duration::from_millis(5));
+                } else {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        })
+    };
+    let timed_out = || start.elapsed() >= JS_DEADLINE;
 
     // Browser-global bootstrap (window/location/navigator/console/…). Run after
     // attach_dom so it can extend the `document`/`Element` surface the engine's
@@ -59,6 +102,13 @@ pub(super) fn execute_scripts(page: &Page<'_>, scripts: Vec<ScriptSource>, base:
     }
 
     for (idx, text) in texts.iter().enumerate() {
+        // Stop launching new scripts once the budget is blown — no point feeding
+        // more source to an isolate the watchdog is busy terminating.
+        if timed_out() {
+            debug_js(|| format!("deadline before script[{idx}]; skipping rest"));
+            break;
+        }
+        debug_js(|| format!("eval script[{idx}] ({} bytes)", text.len()));
         // A throw in one script must not stop the others (matches the browser).
         if let Err(err) = engine.eval(text) {
             debug_js(|| format!("script[{idx}] error: {err}"));
@@ -66,9 +116,17 @@ pub(super) fn execute_scripts(page: &Page<'_>, scripts: Vec<ScriptSource>, base:
     }
 
     // Fire DOMContentLoaded / load for handlers the scripts registered, then
-    // drain timers / microtasks / settled fetches.
+    // drain timers / microtasks / settled fetches (and any injected scripts).
     let _ = engine.eval("globalThis.__valor_fire_lifecycle && __valor_fire_lifecycle();");
     let _ = engine.run_event_loop();
+
+    // Disarm the watchdog and clear any pending termination.
+    finished.store(true, Ordering::Relaxed);
+    let _ = watchdog.join();
+    engine.cancel_terminate();
+    if Instant::now().saturating_duration_since(start) >= JS_DEADLINE {
+        debug_js(|| "JS phase hit the deadline; terminated".to_owned());
+    }
 
     // Resolve any low-confidence rules now matched on JS-created nodes, then lay
     // out everything JS created or changed: a fresh finalize over the (mutated)
@@ -258,14 +316,8 @@ const BOOTSTRAP_JS: &str = r#"
   D.referrer = ''; D.URL = W.location.href; D.documentURI = W.location.href;
   D.domain = W.location.hostname; D.characterSet = 'UTF-8'; D.charset = 'UTF-8'; D.compatMode = 'CSS1Compat';
   D.hidden = false; D.visibilityState = 'visible';
-  D.documentElement = D.querySelector('html') || D.body;
-  D.head = D.querySelector('head');
-  D.createComment = function (t) { return { nodeType: 8, data: String(t), textContent: String(t) }; };
-  D.createElementNS = function (ns, tag) { return D.createElement(String(tag)); };
-  D.createDocumentFragment = function () { var f = D.createElement('div'); f.__fragment = true; return f; };
-  D.getElementsByTagName = function (t) { return D.querySelectorAll(String(t)); };
-  D.getElementsByClassName = function (c) { return D.querySelectorAll('.' + String(c)); };
-  D.getElementsByName = function (n) { return D.querySelectorAll('[name="' + String(n) + '"]'); };
+  // documentElement/head/createComment/createElementNS/createDocumentFragment/
+  // getElementsBy* are real, defined by the DOM prelude — don't override them.
   D.write = function () {}; D.writeln = function () {}; D.open = function () {}; D.close = function () {};
   D.execCommand = function () { return false; };
   D.hasFocus = function () { return true; };
@@ -339,14 +391,12 @@ const BOOTSTRAP_JS: &str = r#"
     this.forEach = function (cb) { for (var k in m) cb(m[k], k); };
   };
 
-  // --- Observers (construction succeeds; callbacks never fire) ---
-  function Observer() {
-    this.observe = function () {}; this.unobserve = function () {};
-    this.disconnect = function () {}; this.takeRecords = function () { return []; };
-  }
-  W.MutationObserver = Observer; W.ResizeObserver = Observer;
-  W.IntersectionObserver = Observer; W.PerformanceObserver = Observer;
-  W.IntersectionObserverEntry = function () {};
+  // --- PerformanceObserver only (Mutation/Resize/Intersection are real, and
+  //     defined by the DOM prelude — do NOT redefine them here or the stub
+  //     would clobber the working implementation). ---
+  W.PerformanceObserver = function () {
+    this.observe = function () {}; this.disconnect = function () {}; this.takeRecords = function () { return []; };
+  };
 
   // --- Encoding ---
   W.TextEncoder = function () {
@@ -358,8 +408,13 @@ const BOOTSTRAP_JS: &str = r#"
   };
 
   // --- performance / crypto ---
+  // `now()` MUST advance monotonically: real-world code busy-waits / time-slices
+  // on it (e.g. `while (performance.now() < deadline)`, React's scheduler), and a
+  // constant value makes those loops spin forever. Back it with the real clock.
+  var perfOrigin = Date.now();
   W.performance = {
-    now: function () { return 0; }, timeOrigin: 0, mark: function () {}, measure: function () {},
+    now: function () { return Date.now() - perfOrigin; }, timeOrigin: perfOrigin,
+    mark: function () {}, measure: function () {},
     clearMarks: function () {}, clearMeasures: function () {}, getEntriesByType: function () { return []; },
     getEntriesByName: function () { return []; }, getEntries: function () { return []; }, timing: {}, navigation: { type: 0 }
   };
@@ -368,13 +423,7 @@ const BOOTSTRAP_JS: &str = r#"
     randomUUID: function () { return '00000000-0000-4000-8000-000000000000'; }, subtle: {}
   };
 
-  // --- network / worker stubs ---
-  W.XMLHttpRequest = function () {
-    this.open = function () {}; this.send = function () {}; this.setRequestHeader = function () {};
-    this.abort = function () {}; this.addEventListener = function () {}; this.removeEventListener = function () {};
-    this.getAllResponseHeaders = function () { return ''; }; this.getResponseHeader = function () { return null; };
-    this.readyState = 0; this.status = 0; this.responseText = ''; this.response = '';
-  };
+  // --- network / worker stubs (XMLHttpRequest is real, from the DOM prelude) ---
   W.WebSocket = function () { this.send = function () {}; this.close = function () {}; this.addEventListener = function () {}; this.removeEventListener = function () {}; this.readyState = 3; };
   W.Worker = function () { this.postMessage = function () {}; this.terminate = function () {}; this.addEventListener = function () {}; };
   W.AbortController = function () { this.signal = { aborted: false, addEventListener: function () {}, removeEventListener: function () {} }; this.abort = function () { this.signal.aborted = true; }; };
@@ -382,9 +431,11 @@ const BOOTSTRAP_JS: &str = r#"
 
   // --- custom elements + DOM constructors (for instanceof / registration) ---
   W.customElements = { define: function () {}, get: function () {}, whenDefined: function () { return Promise.resolve(); }, upgrade: function () {} };
-  W.Node = function () {}; W.HTMLElement = function () {}; W.HTMLDivElement = function () {};
+  // Node/Element/HTMLElement/Text/CharacterData are the real wrapper constructor
+  // (set by the DOM prelude) so `instanceof` holds — don't overwrite them here.
+  W.HTMLDivElement = W.HTMLElement; W.HTMLSpanElement = W.HTMLElement;
   W.HTMLDocument = function () {}; W.Document = function () {}; W.DocumentFragment = function () {};
-  W.Text = function () {}; W.Comment = function () {}; W.Window = function () {}; W.EventTarget = function () {};
+  W.Comment = function () {}; W.Window = function () {}; W.EventTarget = function () {};
   W.DOMParser = function () { this.parseFromString = function () { return W.document; }; };
   W.XMLSerializer = function () { this.serializeToString = function () { return ''; }; };
   W.MessageChannel = function () { var port = { postMessage: function () {}, onmessage: null, addEventListener: function () {}, removeEventListener: function () {}, close: function () {}, start: function () {} }; this.port1 = port; this.port2 = port; };

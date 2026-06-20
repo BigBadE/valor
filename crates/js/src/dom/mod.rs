@@ -25,9 +25,10 @@ use core::cell::RefCell;
 use rewrite_core::{DomBroadcast, NodeId, Parser, Subscriptions};
 use rewrite_css::{Styler, matches_selector_list, parse_selector_list};
 use rewrite_html::{DomTree, DomUpdate, HtmlParser, NodeData};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use timers::{DueTimer, Timers};
+use url::Url;
 use v8::{Function, Global, PromiseResolver};
 
 /// A `fetch()` awaiting resolution by the event loop: the requested URL and the
@@ -35,6 +36,18 @@ use v8::{Function, Global, PromiseResolver};
 pub(crate) struct PendingFetch {
     pub(crate) url: String,
     pub(crate) resolver: Global<PromiseResolver>,
+}
+
+/// A `<script>` element connected to the document that must still execute,
+/// drained by the event loop (which has the V8 scope needed to evaluate it).
+/// Dynamically-injected scripts (`document.head.appendChild(scriptEl)`) are how
+/// SPAs load their main bundle, so honoring these is what lets a client-rendered
+/// app actually boot.
+pub(crate) enum PendingScript {
+    /// An inline script: its source text, ready to evaluate.
+    Inline(String),
+    /// An external script: an absolute URL to fetch, then evaluate.
+    External(String),
 }
 
 /// Host state shared with every native DOM callback (via an `External` pointer).
@@ -50,6 +63,11 @@ pub struct DomBindings {
     focused: RefCell<Option<NodeId>>,
     /// `fetch()` calls awaiting resolution, settled by `run_event_loop`.
     fetches: RefCell<Vec<PendingFetch>>,
+    /// The page's base URL, used to resolve relative `<script src>` / `fetch()`
+    /// targets against the document the scripts run in.
+    base: RefCell<Option<Url>>,
+    /// Connected `<script>` elements awaiting execution, in document order.
+    pending_scripts: RefCell<VecDeque<PendingScript>>,
 }
 
 impl DomBindings {
@@ -62,17 +80,83 @@ impl DomBindings {
             timers: RefCell::new(Timers::default()),
             focused: RefCell::new(None),
             fetches: RefCell::new(Vec::new()),
+            base: RefCell::new(None),
+            pending_scripts: RefCell::new(VecDeque::new()),
         }
     }
 
-    /// Queue a `fetch()` to be performed by the event loop.
+    /// Set the page base URL used to resolve relative script / fetch targets.
+    pub(crate) fn set_base(&self, base: Option<Url>) {
+        *self.base.borrow_mut() = base;
+    }
+
+    /// Resolve `url` against the page base, returning an absolute URL string.
+    /// Absolute inputs pass through unchanged; relative inputs join the base
+    /// (and are dropped — `None` — if there is no base to resolve against).
+    fn resolve_url(&self, url: &str) -> Option<String> {
+        if let Ok(absolute) = Url::parse(url) {
+            return Some(absolute.into());
+        }
+        self.base
+            .borrow()
+            .as_ref()
+            .and_then(|base| base.join(url).ok())
+            .map(Into::into)
+    }
+
+    /// Queue a `fetch()` to be performed by the event loop, resolving relative
+    /// URLs against the page base first.
     fn queue_fetch(&self, url: String, resolver: Global<PromiseResolver>) {
+        let url = self.resolve_url(&url).unwrap_or(url);
         self.fetches.borrow_mut().push(PendingFetch { url, resolver });
     }
 
     /// Take one pending fetch to perform (driven by the event loop).
     pub(crate) fn take_fetch(&self) -> Option<PendingFetch> {
         self.fetches.borrow_mut().pop()
+    }
+
+    /// Take the next script awaiting execution, in document order (FIFO).
+    pub(crate) fn take_script(&self) -> Option<PendingScript> {
+        self.pending_scripts.borrow_mut().pop_front()
+    }
+
+    /// If `node` is a connected `<script>` element, enqueue it for execution:
+    /// an external `src` becomes a fetch-then-eval, an inline body an eval. The
+    /// `type` must be absent or a JS MIME (module/`text/javascript`/blank);
+    /// data blocks (`application/json`, `text/template`, …) are ignored, as in a
+    /// real browser.
+    fn maybe_enqueue_script(&self, node: NodeId) {
+        if !self.is_element_named(node, "script") || !self.is_connected(node) {
+            return;
+        }
+        if let Some(kind) = self.tree.node_attribute(node, "type") {
+            let kind = kind.trim().to_ascii_lowercase();
+            let executable = kind.is_empty()
+                || kind == "module"
+                || kind == "text/javascript"
+                || kind == "application/javascript"
+                || kind == "text/ecmascript"
+                || kind == "application/ecmascript";
+            if !executable {
+                return;
+            }
+        }
+        if let Some(src) = self.tree.node_attribute(node, "src") {
+            if let Some(url) = self.resolve_url(src.trim()) {
+                self.pending_scripts
+                    .borrow_mut()
+                    .push_back(PendingScript::External(url));
+            }
+            return;
+        }
+        let mut text = String::new();
+        self.collect_text(node, &mut text);
+        if !text.trim().is_empty() {
+            self.pending_scripts
+                .borrow_mut()
+                .push_back(PendingScript::Inline(text));
+        }
     }
 
     // --- Node handle helpers -------------------------------------------------
@@ -116,10 +200,15 @@ impl DomBindings {
     /// match those, so they walk up to confirm a path to [`NodeId::ROOT`].
     fn is_connected(&self, node: NodeId) -> bool {
         let mut cursor = Some(node);
+        let mut guard = self.tree.nodes.count() + 1;
         while let Some(current) = cursor {
             if current == NodeId::ROOT {
                 return true;
             }
+            if guard == 0 {
+                break;
+            }
+            guard -= 1;
             cursor = self.tree.parent(current);
         }
         false
@@ -173,8 +262,13 @@ impl DomBindings {
         };
         let mut chain = vec![start.0];
         let mut current = self.tree.parent(start);
+        let mut guard = self.tree.nodes.count() + 1;
         while let Some(parent) = current {
             chain.push(parent.0);
+            if guard == 0 {
+                break;
+            }
+            guard -= 1;
             current = self.tree.parent(parent);
         }
         chain.reverse();
@@ -207,17 +301,318 @@ impl DomBindings {
         node.0 as i32
     }
 
-    /// Append `child` (any node) to `parent` (an element), re-cascade, and
-    /// broadcast the structural change so layout picks up the new node.
+    /// Create a detached comment node; returns its node handle. Frameworks use
+    /// comments as placeholder/anchor nodes (Suspense, fragment boundaries) and
+    /// navigate around them, so they must be real nodes in the tree.
+    fn create_comment(&self, text: &str) -> i32 {
+        let node = self
+            .tree
+            .apply_update(DomUpdate::CreateNode(NodeData::Comment(text.into())));
+        node.0 as i32
+    }
+
+    /// Append `child` (any node) to `parent` (an element) as its DOM-last child;
+    /// equivalent to `insertBefore(child, null)`.
     fn append_child(&self, parent: i32, child: i32) {
+        self.insert_before(parent, child, -1);
+    }
+
+    /// Insert `child` immediately before `reference` (a child of `parent`), or
+    /// append when `reference` is -1. Handles moves (an already-parented child is
+    /// unlinked first), re-cascades the subtree, broadcasts the structural change
+    /// so layout revalidates, and — if `child` is a `<script>` — enqueues it for
+    /// execution.
+    fn insert_before(&self, parent: i32, child: i32, reference: i32) {
         let (Some(parent), Some(child)) = (self.node(parent), self.node_any(child)) else {
             return;
         };
-        self.tree
-            .apply_update(DomUpdate::AppendChild { parent, child });
-        self.styler.restyle_node(child);
-        self.subscriptions
-            .notify_dom(DomBroadcast::CreateNode { node: child, parent });
+        let reference = self.node_any(reference).filter(|&r| r != child);
+        let old_parent = self.tree.insert_before(parent, child, reference);
+        // Re-match ancestor-dependent (combinator) selectors over the moved
+        // subtree, not just the node, so descendants pick up new context.
+        self.styler.restyle_subtree(child);
+        match old_parent {
+            Some(old_parent) if old_parent != parent => {
+                self.subscriptions.notify_dom(DomBroadcast::MoveNode {
+                    node: child,
+                    old_parent,
+                    new_parent: parent,
+                });
+            }
+            _ => {
+                self.subscriptions
+                    .notify_dom(DomBroadcast::CreateNode { node: child, parent });
+            }
+        }
+        self.maybe_enqueue_script(child);
+    }
+
+    /// Remove `child` from `parent` (`removeChild` / `node.remove()`); broadcasts
+    /// the removal so layout drops the subtree.
+    fn remove_child(&self, parent: i32, child: i32) {
+        let (Some(parent), Some(child)) = (self.node(parent), self.node_any(child)) else {
+            return;
+        };
+        if self.tree.remove_child(parent, child) {
+            self.subscriptions
+                .notify_dom(DomBroadcast::RemoveNode { node: child, parent });
+        }
+    }
+
+    /// Remove `node` from whatever parent it is attached to (`node.remove()`).
+    fn remove(&self, handle: i32) {
+        let Some(node) = self.node_any(handle) else {
+            return;
+        };
+        if let Some(parent) = self.tree.parent(node) {
+            self.remove_child(parent.0 as i32, handle);
+        }
+    }
+
+    /// Replace `old_child` with `new_child` under `parent` (`replaceChild`).
+    fn replace_child(&self, parent: i32, new_child: i32, old_child: i32) {
+        let (Some(parent_id), Some(_new_id), Some(old_id)) = (
+            self.node(parent),
+            self.node_any(new_child),
+            self.node_any(old_child),
+        ) else {
+            return;
+        };
+        if self.tree.parent(old_id) != Some(parent_id) {
+            return;
+        }
+        self.insert_before(parent, new_child, old_child);
+        self.remove_child(parent, old_child);
+    }
+
+    // --- Navigation ----------------------------------------------------------
+
+    /// `parentNode`: the effective parent handle, or -1.
+    fn parent_node(&self, handle: i32) -> i32 {
+        self.node_any(handle)
+            .and_then(|node| self.tree.parent(node))
+            .map_or(-1, |parent| parent.0 as i32)
+    }
+
+    /// Children of `node` in DOM order, space-joined. `elements_only` restricts
+    /// to element children (`children` vs `childNodes`).
+    fn child_handles(&self, handle: i32, elements_only: bool) -> String {
+        let Some(node) = self.node_any(handle) else {
+            return String::new();
+        };
+        let mut kids: Vec<NodeId> = self.tree.children(node).collect();
+        kids.reverse(); // children() yields reverse-DOM order
+        kids.into_iter()
+            .filter(|&kid| !elements_only || matches!(self.tree.get_node(kid), Some(NodeData::Element { .. })))
+            .map(|kid| kid.0.to_string())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// First/last child handle (`elements_only` selects `firstElementChild` etc.).
+    fn edge_child(&self, handle: i32, first: bool, elements_only: bool) -> i32 {
+        let list = self.child_handles(handle, elements_only);
+        let mut ids = list.split_whitespace();
+        let chosen = if first { ids.next() } else { ids.last() };
+        chosen.and_then(|id| id.parse::<i32>().ok()).unwrap_or(-1)
+    }
+
+    /// DOM-next or DOM-previous sibling handle (`elements_only` selects the
+    /// `*ElementSibling` variants), or -1. Routes through the tree's
+    /// allocation-free O(siblings) navigation (frameworks walk siblings per
+    /// child during reconciliation, so this must not allocate per call).
+    fn sibling(&self, handle: i32, next: bool, elements_only: bool) -> i32 {
+        let Some(node) = self.node_any(handle) else {
+            return -1;
+        };
+        let result = match (next, elements_only) {
+            (true, false) => self.tree.next_sibling_dom(node),
+            (true, true) => self.tree.next_element_sibling(node),
+            (false, false) => self.tree.prev_sibling_dom(node),
+            (false, true) => self.tree.prev_element_sibling(node),
+        };
+        result.map_or(-1, |id| id.0 as i32)
+    }
+
+    /// `node.contains(other)`: whether `other` is `node` or a descendant.
+    fn contains(&self, handle: i32, other: i32) -> bool {
+        let (Some(node), Some(other)) = (self.node_any(handle), self.node_any(other)) else {
+            return false;
+        };
+        let mut cursor = Some(other);
+        let mut guard = self.tree.nodes.count() + 1;
+        while let Some(current) = cursor {
+            if current == node {
+                return true;
+            }
+            if guard == 0 {
+                break;
+            }
+            guard -= 1;
+            cursor = self.tree.parent(current);
+        }
+        false
+    }
+
+    /// `element.matches(selector)`.
+    fn matches(&self, handle: i32, selector: &str) -> bool {
+        let Some(node) = self.node(handle) else {
+            return false;
+        };
+        let Some(list) = parse_selector_list(selector) else {
+            return false;
+        };
+        matches_selector_list(&self.tree, node, &list)
+    }
+
+    /// `element.closest(selector)`: nearest self-or-ancestor element matching
+    /// `selector`, or -1.
+    fn closest(&self, handle: i32, selector: &str) -> i32 {
+        let Some(node) = self.node(handle) else {
+            return -1;
+        };
+        let Some(list) = parse_selector_list(selector) else {
+            return -1;
+        };
+        let mut cursor = Some(node);
+        let mut guard = self.tree.nodes.count() + 1;
+        while let Some(current) = cursor {
+            if matches!(self.tree.get_node(current), Some(NodeData::Element { .. }))
+                && matches_selector_list(&self.tree, current, &list)
+            {
+                return current.0 as i32;
+            }
+            if guard == 0 {
+                break;
+            }
+            guard -= 1;
+            cursor = self.tree.parent(current);
+        }
+        -1
+    }
+
+    /// `node.nodeType`: 1 element, 3 text, 8 comment, 9 document, 0 unknown.
+    fn node_type(&self, handle: i32) -> i32 {
+        match self.node_any(handle).and_then(|node| self.tree.get_node(node)) {
+            Some(NodeData::Element { .. }) => 1,
+            Some(NodeData::Text(_)) => 3,
+            Some(NodeData::Comment(_)) => 8,
+            Some(NodeData::Document) => 9,
+            None => 0,
+        }
+    }
+
+    /// `node.nodeName`: uppercase tag for elements, `#text`/`#comment`/
+    /// `#document` for the others.
+    fn node_name(&self, handle: i32) -> String {
+        match self.node_any(handle).and_then(|node| self.tree.get_node(node)) {
+            Some(NodeData::Element { tag, .. }) => self.tree.interner.resolve(tag).to_uppercase(),
+            Some(NodeData::Text(_)) => "#text".to_owned(),
+            Some(NodeData::Comment(_)) => "#comment".to_owned(),
+            Some(NodeData::Document) => "#document".to_owned(),
+            None => String::new(),
+        }
+    }
+
+    /// `characterData.data` / text-node `nodeValue`: the raw text of a text or
+    /// comment node ("" for elements).
+    fn node_value(&self, handle: i32) -> String {
+        match self.node_any(handle).and_then(|node| self.tree.get_node(node)) {
+            Some(NodeData::Text(text)) | Some(NodeData::Comment(text)) => text.to_string(),
+            _ => String::new(),
+        }
+    }
+
+    // --- Attribute extras ----------------------------------------------------
+
+    /// `element.hasAttribute(name)`.
+    fn has_attr(&self, handle: i32, name: &str) -> bool {
+        self.node(handle)
+            .and_then(|node| self.tree.node_attribute(node, name))
+            .is_some()
+    }
+
+    /// `element.removeAttribute(name)`: model removal as setting the override to
+    /// empty (the overlay shadows the parsed value), then re-cascade.
+    fn remove_attr(&self, handle: i32, name: &str) {
+        if let Some(node) = self.node(handle) {
+            self.tree.set_attribute(node, name, "");
+            self.styler.restyle_subtree(node);
+        }
+    }
+
+    /// Space-joined attribute names present on `element` (drives `attributes`
+    /// and `dataset` enumeration). Parsed attributes plus any post-parse
+    /// overrides, de-duplicated, skipping overrides cleared to "".
+    fn attr_names(&self, handle: i32) -> String {
+        let Some(node) = self.node(handle) else {
+            return String::new();
+        };
+        let mut names: Vec<String> = Vec::new();
+        if let Some(NodeData::Element { attributes, .. }) = self.tree.get_node(node) {
+            for key in attributes.keys() {
+                names.push(self.tree.interner.resolve(key).to_owned());
+            }
+        }
+        // Include / honor post-parse overrides (added or cleared attributes).
+        let mut result: Vec<String> = Vec::new();
+        for name in names {
+            if self.tree.node_attribute(node, &name).is_some_and(|v| !v.is_empty())
+                && !result.contains(&name)
+            {
+                result.push(name);
+            }
+        }
+        result.join(" ")
+    }
+
+    /// `node.cloneNode(deep)`: deep- or shallow-copy `node`, returning a detached
+    /// clone's handle (-1 on failure).
+    fn clone_node(&self, handle: i32, deep: bool) -> i32 {
+        self.node_any(handle)
+            .and_then(|node| self.clone_subtree(node, deep))
+            .map_or(-1, |node| node.0 as i32)
+    }
+
+    /// Recursively copy `node` (its data + attribute overrides), optionally its
+    /// descendants, into fresh detached nodes. Returns the clone's id.
+    fn clone_subtree(&self, node: NodeId, deep: bool) -> Option<NodeId> {
+        let data = match self.tree.get_node(node)? {
+            NodeData::Element { tag, attributes } => NodeData::Element {
+                tag: *tag,
+                attributes: attributes.clone(),
+            },
+            NodeData::Text(text) => NodeData::Text(text.clone()),
+            NodeData::Comment(text) => NodeData::Comment(text.clone()),
+            NodeData::Document => return None,
+        };
+        let clone = self.tree.apply_update(DomUpdate::CreateNode(data));
+        // Carry over post-parse attribute overrides (setAttribute/className).
+        if let Some(NodeData::Element { attributes, .. }) = self.tree.get_node(node) {
+            let names: Vec<String> = attributes
+                .keys()
+                .map(|key| self.tree.interner.resolve(key).to_owned())
+                .collect();
+            for name in names {
+                if let Some(value) = self.tree.node_attribute(node, &name) {
+                    self.tree.set_attribute(clone, &name, &value);
+                }
+            }
+        }
+        self.styler.style_node(clone);
+        if deep {
+            let mut kids: Vec<NodeId> = self.tree.children(node).collect();
+            kids.reverse(); // DOM order
+            for kid in kids {
+                if let Some(child_clone) = self.clone_subtree(kid, true) {
+                    self.tree.apply_update(DomUpdate::AppendChild {
+                        parent: clone,
+                        child: child_clone,
+                    });
+                }
+            }
+        }
+        Some(clone)
     }
 
     /// Replace a node's children with a single text node (`textContent = …`).

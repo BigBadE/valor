@@ -208,6 +208,15 @@ fn cb_create_text_node(
     ret.set_int32(bindings(&args).map_or(-1, |dom| dom.create_text_node(&text)));
 }
 
+fn cb_create_comment(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let text = arg_str(scope, &args, 0);
+    ret.set_int32(bindings(&args).map_or(-1, |dom| dom.create_comment(&text)));
+}
+
 fn cb_append_child(
     scope: &mut v8::PinScope<'_, '_>,
     args: FunctionCallbackArguments,
@@ -219,6 +228,230 @@ fn cb_append_child(
         dom.append_child(parent, child);
     }
     ret.set_undefined();
+}
+
+fn cb_insert_before(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let parent = arg_i32(scope, &args, 0);
+    let child = arg_i32(scope, &args, 1);
+    let reference = arg_i32(scope, &args, 2);
+    if let Some(dom) = bindings(&args) {
+        dom.insert_before(parent, child, reference);
+    }
+    ret.set_undefined();
+}
+
+fn cb_remove_child(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let parent = arg_i32(scope, &args, 0);
+    let child = arg_i32(scope, &args, 1);
+    if let Some(dom) = bindings(&args) {
+        dom.remove_child(parent, child);
+    }
+    ret.set_undefined();
+}
+
+fn cb_remove(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let handle = arg_i32(scope, &args, 0);
+    if let Some(dom) = bindings(&args) {
+        dom.remove(handle);
+    }
+    ret.set_undefined();
+}
+
+fn cb_replace_child(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let parent = arg_i32(scope, &args, 0);
+    let new_child = arg_i32(scope, &args, 1);
+    let old_child = arg_i32(scope, &args, 2);
+    if let Some(dom) = bindings(&args) {
+        dom.replace_child(parent, new_child, old_child);
+    }
+    ret.set_undefined();
+}
+
+fn cb_parent_node(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let handle = arg_i32(scope, &args, 0);
+    ret.set_int32(bindings(&args).map_or(-1, |dom| dom.parent_node(handle)));
+}
+
+fn cb_children(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let handle = arg_i32(scope, &args, 0);
+    let result = bindings(&args).map_or_else(String::new, |dom| dom.child_handles(handle, true));
+    set_string(scope, &mut ret, &result);
+}
+
+fn cb_child_nodes(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let handle = arg_i32(scope, &args, 0);
+    let result = bindings(&args).map_or_else(String::new, |dom| dom.child_handles(handle, false));
+    set_string(scope, &mut ret, &result);
+}
+
+fn cb_first_child(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let handle = arg_i32(scope, &args, 0);
+    let elements_only = args.get(1).boolean_value(scope);
+    ret.set_int32(bindings(&args).map_or(-1, |dom| dom.edge_child(handle, true, elements_only)));
+}
+
+fn cb_last_child(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let handle = arg_i32(scope, &args, 0);
+    let elements_only = args.get(1).boolean_value(scope);
+    ret.set_int32(bindings(&args).map_or(-1, |dom| dom.edge_child(handle, false, elements_only)));
+}
+
+fn cb_next_sibling(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let handle = arg_i32(scope, &args, 0);
+    let elements_only = args.get(1).boolean_value(scope);
+    ret.set_int32(bindings(&args).map_or(-1, |dom| dom.sibling(handle, true, elements_only)));
+}
+
+fn cb_prev_sibling(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let handle = arg_i32(scope, &args, 0);
+    let elements_only = args.get(1).boolean_value(scope);
+    ret.set_int32(bindings(&args).map_or(-1, |dom| dom.sibling(handle, false, elements_only)));
+}
+
+fn cb_contains(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let handle = arg_i32(scope, &args, 0);
+    let other = arg_i32(scope, &args, 1);
+    ret.set_bool(bindings(&args).is_some_and(|dom| dom.contains(handle, other)));
+}
+
+fn cb_matches(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let handle = arg_i32(scope, &args, 0);
+    let selector = arg_str(scope, &args, 1);
+    ret.set_bool(bindings(&args).is_some_and(|dom| dom.matches(handle, &selector)));
+}
+
+fn cb_closest(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let handle = arg_i32(scope, &args, 0);
+    let selector = arg_str(scope, &args, 1);
+    ret.set_int32(bindings(&args).map_or(-1, |dom| dom.closest(handle, &selector)));
+}
+
+fn cb_node_type(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let handle = arg_i32(scope, &args, 0);
+    ret.set_int32(bindings(&args).map_or(0, |dom| dom.node_type(handle)));
+}
+
+fn cb_node_name(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let handle = arg_i32(scope, &args, 0);
+    let result = bindings(&args).map_or_else(String::new, |dom| dom.node_name(handle));
+    set_string(scope, &mut ret, &result);
+}
+
+fn cb_node_value(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let handle = arg_i32(scope, &args, 0);
+    let result = bindings(&args).map_or_else(String::new, |dom| dom.node_value(handle));
+    set_string(scope, &mut ret, &result);
+}
+
+fn cb_has_attr(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let handle = arg_i32(scope, &args, 0);
+    let name = arg_str(scope, &args, 1);
+    ret.set_bool(bindings(&args).is_some_and(|dom| dom.has_attr(handle, &name)));
+}
+
+fn cb_remove_attr(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let handle = arg_i32(scope, &args, 0);
+    let name = arg_str(scope, &args, 1);
+    if let Some(dom) = bindings(&args) {
+        dom.remove_attr(handle, &name);
+    }
+    ret.set_undefined();
+}
+
+fn cb_attr_names(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let handle = arg_i32(scope, &args, 0);
+    let result = bindings(&args).map_or_else(String::new, |dom| dom.attr_names(handle));
+    set_string(scope, &mut ret, &result);
+}
+
+fn cb_clone_node(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let handle = arg_i32(scope, &args, 0);
+    let deep = args.get(1).boolean_value(scope);
+    ret.set_int32(bindings(&args).map_or(-1, |dom| dom.clone_node(handle, deep)));
 }
 
 fn cb_set_timeout(
@@ -355,8 +588,7 @@ pub(crate) fn install(
             if let Some(function) = Function::builder($callback).data(external.into()).build(scope)
                 && let Some(key) = V8String::new(scope, $name)
             {
-                let assigned: Option<bool> = global.set(scope, key.into(), function.into());
-                drop(assigned);
+                let _assigned: Option<bool> = global.set(scope, key.into(), function.into());
             }
         }};
     }
@@ -376,7 +608,29 @@ pub(crate) fn install(
     register!("__valor_ancestors", cb_ancestors);
     register!("__valor_createElement", cb_create_element);
     register!("__valor_createTextNode", cb_create_text_node);
+    register!("__valor_createComment", cb_create_comment);
     register!("__valor_appendChild", cb_append_child);
+    register!("__valor_insertBefore", cb_insert_before);
+    register!("__valor_removeChild", cb_remove_child);
+    register!("__valor_remove", cb_remove);
+    register!("__valor_replaceChild", cb_replace_child);
+    register!("__valor_parentNode", cb_parent_node);
+    register!("__valor_children", cb_children);
+    register!("__valor_childNodes", cb_child_nodes);
+    register!("__valor_firstChild", cb_first_child);
+    register!("__valor_lastChild", cb_last_child);
+    register!("__valor_nextSibling", cb_next_sibling);
+    register!("__valor_prevSibling", cb_prev_sibling);
+    register!("__valor_contains", cb_contains);
+    register!("__valor_matches", cb_matches);
+    register!("__valor_closest", cb_closest);
+    register!("__valor_nodeType", cb_node_type);
+    register!("__valor_nodeName", cb_node_name);
+    register!("__valor_nodeValue", cb_node_value);
+    register!("__valor_hasAttr", cb_has_attr);
+    register!("__valor_removeAttr", cb_remove_attr);
+    register!("__valor_attrNames", cb_attr_names);
+    register!("__valor_cloneNode", cb_clone_node);
     register!("__valor_setTimeout", cb_set_timeout);
     register!("__valor_setInterval", cb_set_interval);
     register!("__valor_clearTimeout", cb_clear_timeout);

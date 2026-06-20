@@ -233,6 +233,118 @@ impl DomTree {
         }
     }
 
+    /// Physically unlink `node` from its current parent's sibling chain,
+    /// splicing it out of the singly-linked child list and returning its old
+    /// parent (if any). The relationship slot stays in `relationships` (boxcar
+    /// is append-only); only the atomic pointers are rewritten. This is the
+    /// shared primitive behind the ordered structural mutations
+    /// ([`DomTree::insert_before`]/[`DomTree::remove_child`]) — unlike the
+    /// tombstone/reparent overlays it mutates the real list, so it must only run
+    /// once parsing is complete and the tree is no longer concurrently appended.
+    pub fn unlink(&self, node: NodeId) -> Option<NodeId> {
+        let parent = self.original_parent(node)?;
+        let node_next = self.relationships[node.0 as usize]
+            .next_sibling
+            .load(Ordering::Acquire);
+        let parent_rel = &self.relationships[parent.0 as usize];
+        if parent_rel.first_child.load(Ordering::Acquire) == node.0 {
+            // `node` heads the list (it is the DOM-last child): the new head is
+            // whatever it pointed at (its DOM-previous sibling).
+            parent_rel.first_child.store(node_next, Ordering::Release);
+        } else {
+            // Otherwise find the predecessor whose `next` points at `node` and
+            // splice `node` out of the chain. Bounded against a malformed chain.
+            let mut cursor = parent_rel.first_child.load(Ordering::Acquire);
+            let mut guard = self.nodes.count() + 1;
+            while cursor != NO_NODE && guard != 0 {
+                guard -= 1;
+                let cursor_rel = &self.relationships[cursor as usize];
+                let next = cursor_rel.next_sibling.load(Ordering::Acquire);
+                if next == node.0 {
+                    cursor_rel.next_sibling.store(node_next, Ordering::Release);
+                    break;
+                }
+                cursor = next;
+            }
+        }
+        let node_rel = &self.relationships[node.0 as usize];
+        node_rel.next_sibling.store(NO_NODE, Ordering::Release);
+        node_rel.parent.store(NO_NODE, Ordering::Release);
+        Some(parent)
+    }
+
+    /// Insert `child` immediately before `reference` in `parent`'s child list
+    /// (DOM order); `reference == None` appends as the DOM-last child. `child`
+    /// is first unlinked from any current parent (so this doubles as a move) and
+    /// un-tombstoned. Returns `child`'s previous parent, if it had one.
+    ///
+    /// The splice exploits the prepend-to-head storage: `next_sibling` points to
+    /// the DOM-*previous* sibling, so placing `child` DOM-before `reference` is
+    /// simply `child.next = reference.next; reference.next = child` — an O(1)
+    /// singly-linked-list insertion that needs no list reversal.
+    pub fn insert_before(
+        &self,
+        parent: NodeId,
+        child: NodeId,
+        reference: Option<NodeId>,
+    ) -> Option<NodeId> {
+        // Reject a hierarchy cycle (DOM `HierarchyRequestError`): a node may not
+        // be inserted into itself or its own descendant, which would make it its
+        // own ancestor and send every parent-chain walk (is-connected, ancestors,
+        // selector matching) into an unkillable native infinite loop. V8's
+        // execution-termination watchdog can interrupt JS but NOT native Rust, so
+        // this must be prevented at the source.
+        if parent == child || self.is_ancestor(child, parent) {
+            return None;
+        }
+        let old_parent = self.unlink(child);
+        self.removed.remove(&child);
+        match reference {
+            None => {
+                self.apply_update(DomUpdate::AppendChild { parent, child });
+            }
+            Some(reference) => {
+                let child_rel = &self.relationships[child.0 as usize];
+                child_rel.parent.store(parent.0, Ordering::Release);
+                let ref_next = self.relationships[reference.0 as usize]
+                    .next_sibling
+                    .swap(child.0, Ordering::AcqRel);
+                self.relationships[child.0 as usize]
+                    .next_sibling
+                    .store(ref_next, Ordering::Release);
+            }
+        }
+        old_parent
+    }
+
+    /// Whether `ancestor` is `node` or one of its ancestors, walking the parent
+    /// chain. Bounded by the node count so a pre-existing cycle can't spin.
+    pub fn is_ancestor(&self, ancestor: NodeId, node: NodeId) -> bool {
+        let mut cursor = Some(node);
+        let mut guard = self.nodes.count() + 1;
+        while let Some(current) = cursor {
+            if current == ancestor {
+                return true;
+            }
+            if guard == 0 {
+                break;
+            }
+            guard -= 1;
+            cursor = self.parent(current);
+        }
+        false
+    }
+
+    /// Remove `child` from `parent` (DOM `removeChild`), physically unlinking it.
+    /// No-op (returns `false`) if `child` is not currently a child of `parent`.
+    pub fn remove_child(&self, parent: NodeId, child: NodeId) -> bool {
+        if self.parent(child) != Some(parent) {
+            return false;
+        }
+        self.unlink(child);
+        true
+    }
+
     /// Get the parent of a node, if it has one. Honors the reparent overlay
     /// (the single parent-lookup chokepoint), so a moved node reports its new
     /// parent everywhere at once — layout, sibling navigation, selector matching.
@@ -359,7 +471,67 @@ impl DomTree {
             // skips the per-node removed/reparent DashMap probes and is a pure
             // linked-list walk.
             filtered: self.structurally_mutated(),
+            // Safety bound: a malformed sibling chain (e.g. a cycle introduced by
+            // an out-of-spec JS `insertBefore`) must never spin forever in native
+            // code and hang the whole engine. No valid child list can exceed the
+            // node count, so stop there.
+            guard: self.nodes.count() + 1,
         }
+    }
+
+    /// The immediate DOM-*next* sibling of `node` (any node type), or `None`.
+    ///
+    /// Prepend-to-head storage makes raw `next_sibling` point DOM-*backward*, so
+    /// the DOM-next sibling is the node whose raw `next` is `node` — found by an
+    /// allocation-free walk of the parent's raw chain. Falls back to the
+    /// overlay-aware [`DomTree::next_siblings`] when a remove/reparent overlay is
+    /// active (the raw pointers bypass it). O(siblings), no allocation on the
+    /// splice path — important because frameworks walk siblings per child.
+    pub fn next_sibling_dom(&self, node: NodeId) -> Option<NodeId> {
+        if self.structurally_mutated() {
+            return self.next_siblings(node).next();
+        }
+        let parent = self.parent(node)?;
+        let mut current = self.first_child(parent);
+        let mut guard = self.nodes.count() + 1;
+        while let Some(candidate) = current {
+            if self.next_sibling(candidate) == Some(node) {
+                return Some(candidate);
+            }
+            if guard == 0 {
+                break;
+            }
+            guard -= 1;
+            current = self.next_sibling(candidate);
+        }
+        None
+    }
+
+    /// The immediate DOM-*previous* sibling of `node` (any node type), or `None`.
+    /// O(1): raw `next_sibling` already points at the DOM-previous sibling.
+    pub fn prev_sibling_dom(&self, node: NodeId) -> Option<NodeId> {
+        if self.structurally_mutated() {
+            return self.prev_siblings(node).next();
+        }
+        self.next_sibling(node)
+    }
+
+    /// The nearest DOM-*next* *element* sibling of `node`, or `None`. Allocation-
+    /// free raw walk on the splice path; overlay-aware fallback otherwise.
+    pub fn next_element_sibling(&self, node: NodeId) -> Option<NodeId> {
+        if self.structurally_mutated() {
+            return self
+                .next_siblings(node)
+                .find(|&id| matches!(self.get_node(id), Some(NodeData::Element { .. })));
+        }
+        let mut current = self.next_sibling_dom(node);
+        while let Some(id) = current {
+            if matches!(self.get_node(id), Some(NodeData::Element { .. })) {
+                return Some(id);
+            }
+            current = self.next_sibling_dom(id);
+        }
+        None
     }
 
     /// Get the index of a node among its siblings (0-based, DOM order).
@@ -447,12 +619,20 @@ pub struct ChildrenIter<'a> {
     /// Whether any removal/reparent has occurred (snapshot). When false, `next`
     /// skips the overlay probes — a pure linked-list walk.
     filtered: bool,
+    /// Remaining iteration budget — a backstop against a malformed (cyclic)
+    /// sibling chain. Decremented per yielded/skipped node; at 0 the iterator
+    /// ends rather than spinning forever.
+    guard: usize,
 }
 
 impl Iterator for ChildrenIter<'_> {
     type Item = NodeId;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if self.guard == 0 {
+            return None;
+        }
+        self.guard -= 1;
         // Reparented-in nodes lead (they are the newest children — DOM-last —
         // and `children()` yields reverse-DOM order, last-appended first).
         if self.in_index < self.reparented_in.len() {
@@ -483,6 +663,12 @@ impl Iterator for ChildrenIter<'_> {
             if !self.tree.is_removed(node) && !self.tree.reparent.contains_key(&node) {
                 return Some(node);
             }
+            // A skipped node still consumes the cycle-backstop budget so a chain
+            // of all-skipped nodes can't spin forever.
+            if self.guard == 0 {
+                return None;
+            }
+            self.guard -= 1;
         }
     }
 }
