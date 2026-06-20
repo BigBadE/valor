@@ -37,4 +37,5 @@ abbr, cite, code, kbd, samp, var, q, mark, label { \
 } \
 br, input, select { display: inline; } \
 img { display: inline-block; } \
+svg { display: inline-block; } \
 ";

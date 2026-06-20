@@ -304,17 +304,34 @@ impl Styler {
         let NodeData::Element { tag, .. } = &self.tree.nodes[node_id.0 as usize] else {
             return;
         };
+        let tag = self.tree.interner.resolve(tag);
         if !matches!(
-            self.tree.interner.resolve(tag),
-            "img" | "canvas" | "video" | "embed" | "iframe" | "object"
+            tag,
+            "img" | "canvas" | "video" | "embed" | "iframe" | "object" | "svg"
         ) {
             return;
         }
-        for attr in ["width", "height"] {
+        let mut has = [false, false];
+        for (i, attr) in ["width", "height"].into_iter().enumerate() {
             if let Some(raw) = self.tree.node_attribute(node_id, attr)
                 && let Some(property) = dimension_property(attr, &raw)
             {
                 self.db.set_property(node_id, property, Specificity::ZERO);
+                has[i] = true;
+            }
+        }
+        // `<svg>` is a replaced element with a spec default intrinsic size of
+        // 300×150 (CSS Images / SVG sizing) when neither attribute nor `viewBox`
+        // gives one — so an icon `<svg>` with no explicit size still gets a box
+        // instead of collapsing. Author CSS (`width:…`) overrides (ZERO spec).
+        if tag == "svg" {
+            for (i, (attr, fallback)) in [("width", "300"), ("height", "150")].into_iter().enumerate()
+            {
+                if !has[i]
+                    && let Some(property) = dimension_property(attr, fallback)
+                {
+                    self.db.set_property(node_id, property, Specificity::ZERO);
+                }
             }
         }
     }

@@ -119,10 +119,12 @@ struct Metrics {
     process: Duration,
     /// Total DOM nodes built.
     nodes: usize,
-    /// Element nodes in the tree (excludes text/comment nodes).
-    elements: usize,
-    /// Element nodes that came out with a resolved box width (i.e. actually
-    /// laid out). The success signal: a real page lays out most of its elements.
+    /// Connected, *renderable* element nodes — excludes non-rendered scaffolding
+    /// (`<head>`/`<script>`/`<style>`/`<meta>`/`<link>`/…) and SVG-internal
+    /// elements (`<path>`/`<stop>`/gradients), none of which produce a CSS box in
+    /// any browser. This is the honest denominator for "did the page render".
+    renderable: usize,
+    /// Renderable element nodes that came out with a resolved box (laid out).
     laid_out: usize,
 }
 
@@ -130,18 +132,51 @@ impl Metrics {
     fn total(&self) -> Duration {
         self.fetch + self.process
     }
-    /// A page "loaded" if it laid out a meaningful fraction of its elements. A
-    /// ratio (rather than an absolute count) so a genuinely small page still
-    /// counts, while undecoded bytes or a near-empty bot wall — which parse to
-    /// few elements *and* lay almost none out — read as blank. Non-rendered
-    /// elements (`<head>`, `<script>`, `display:none`) keep the ratio below 1.
+    /// A page "loaded" if it laid out a meaningful fraction of its *renderable*
+    /// elements. Ratio-based so a genuinely small page still counts; a near-empty
+    /// bot wall / undecoded bytes (few renderable elements, almost none laid out)
+    /// reads as blank.
     fn is_success(&self) -> bool {
-        self.laid_out >= 1 && self.laid_out as f64 >= self.elements as f64 * MIN_LAID_OUT_RATIO
+        self.laid_out >= 1 && self.laid_out as f64 >= self.renderable as f64 * MIN_LAID_OUT_RATIO
     }
 }
 
-/// Fraction of element nodes that must lay out to a box for a "loaded" verdict.
+/// Fraction of renderable element nodes that must lay out for a "loaded" verdict.
 const MIN_LAID_OUT_RATIO: f64 = 0.3;
+
+/// Whether `tag` is a renderable element type (i.e. one that can produce a box).
+/// Excludes metadata/scripting elements the UA stylesheet sets to `display:none`.
+fn is_renderable_tag(tag: &str) -> bool {
+    !matches!(
+        tag,
+        "head" | "meta" | "title" | "link" | "style" | "script" | "base"
+            | "template" | "noscript" | "param" | "source" | "track" | "col"
+            | "colgroup"
+    )
+}
+
+/// Whether `node` is SVG content (has an `<svg>` ancestor). The `<svg>` root
+/// itself is a replaced element with a box, but its descendants (`<path>`,
+/// `<stop>`, gradients, …) are painted by SVG, not CSS-laid-out — so they must
+/// not count against the render ratio.
+fn inside_svg(tree: &rewrite_html::DomTree, node: NodeId) -> bool {
+    let mut cursor = tree.parent(node);
+    let mut guard = tree.nodes.count() + 1;
+    while let Some(current) = cursor {
+        if matches!(
+            tree.get_node(current),
+            Some(rewrite_html::NodeData::Element { tag, .. }) if tree.interner.resolve(tag) == "svg"
+        ) {
+            return true;
+        }
+        if guard == 0 {
+            break;
+        }
+        guard -= 1;
+        cursor = tree.parent(current);
+    }
+    false
+}
 
 struct SiteResult {
     url: String,
@@ -151,6 +186,24 @@ struct SiteResult {
 // ---------------------------------------------------------------------------
 // Loading one site (runs on a worker thread for crash + hang isolation)
 // ---------------------------------------------------------------------------
+
+/// Whether `node` has a parent-chain path to the document root (so it actually
+/// participates in the rendered document, vs a detached/orphan JS-built node).
+fn is_connected(tree: &rewrite_html::DomTree, node: NodeId) -> bool {
+    let mut cursor = Some(node);
+    let mut guard = tree.nodes.count() + 1;
+    while let Some(current) = cursor {
+        if current == NodeId::ROOT {
+            return true;
+        }
+        if guard == 0 {
+            break;
+        }
+        guard -= 1;
+        cursor = tree.parent(current);
+    }
+    false
+}
 
 /// Load a single site end to end and return its metrics. Runs on its own thread
 /// (see [`run_site_isolated`]); a panic here unwinds that thread only.
@@ -193,32 +246,47 @@ fn load_site(url: &str) -> Outcome {
     page.load_document(html, base);
     let process = t_proc.elapsed();
 
-    // 3. Judge the result: count nodes and how many laid out to a real box.
+    // 3. Judge the result: count *renderable* (connected, box-producing) elements
+    //    and how many laid out to a real box.
     let node_count = page.tree.nodes.count() as u32;
-    let mut elements = 0usize;
+    let mut renderable = 0usize;
     let mut laid_out = 0usize;
+    let mut no_box_tags: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     {
         let layout = collector.layout.lock().expect("lock");
         for n in 0..node_count {
             let id = NodeId(n);
-            let is_element = matches!(
-                page.tree.get_node(id),
-                Some(rewrite_html::NodeData::Element { .. })
-            );
-            if is_element {
-                elements += 1;
-                if layout.get_node(id).width.is_some() {
-                    laid_out += 1;
-                }
+            let Some(rewrite_html::NodeData::Element { tag, .. }) = page.tree.get_node(id) else {
+                continue;
+            };
+            let tag = page.tree.interner.resolve(tag);
+            if !is_renderable_tag(tag) || !is_connected(&page.tree, id) || inside_svg(&page.tree, id) {
+                continue;
+            }
+            renderable += 1;
+            if layout.get_node(id).width.is_some() {
+                laid_out += 1;
+            } else if std::env::var_os("VALOR_SITE_DEBUG").is_some() {
+                *no_box_tags.entry(tag.to_owned()).or_default() += 1;
             }
         }
+    }
+    if std::env::var_os("VALOR_SITE_DEBUG").is_some() {
+        let mut tags: Vec<_> = no_box_tags.into_iter().collect();
+        tags.sort_by(|a, b| b.1.cmp(&a.1));
+        let top: Vec<String> = tags.iter().take(12).map(|(t, c)| format!("{t}:{c}")).collect();
+        eprintln!(
+            "[site] {url}: renderable={renderable} laid_out={laid_out} \
+             no-box-renderable-tags=[{}]",
+            top.join(" ")
+        );
     }
 
     Outcome::Ok(Metrics {
         fetch,
         process,
         nodes: node_count as usize,
-        elements,
+        renderable,
         laid_out,
     })
 }
@@ -345,7 +413,7 @@ fn bench_sites() {
 
     println!(
         "{:<40} {:>8} {:>9} {:>9} {:>9} {:>10} {}",
-        "url", "fetch", "process", "total", "nodes", "laid-out", "result"
+        "url", "fetch", "process", "total", "nodes", "laid/rend", "result"
     );
     println!("{}", "-".repeat(110));
 
@@ -376,7 +444,7 @@ fn bench_sites() {
                     m.process.as_secs_f64() * 1000.0,
                     m.total().as_secs_f64() * 1000.0,
                     m.nodes,
-                    m.laid_out,
+                    format!("{}/{}", m.laid_out, m.renderable),
                     verdict,
                 );
             }
