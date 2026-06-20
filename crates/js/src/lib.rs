@@ -19,7 +19,7 @@ use v8::{Context, ContextScope, CreateParams, Global, Isolate, Local, OwnedIsola
 
 mod dom;
 
-pub use dom::DomBindings;
+pub use dom::{DomBindings, RectQuery};
 use dom::PendingScript;
 
 /// Render `text` as a double-quoted JavaScript string literal (escaping quotes,
@@ -135,6 +135,14 @@ impl JsEngine {
     pub fn set_base_url(&mut self, base: Option<Url>) {
         if let Some(bindings) = self.bindings.as_deref() {
             bindings.set_base(base);
+        }
+    }
+
+    /// Install the live-layout geometry source backing `getBoundingClientRect`.
+    /// Requires [`Self::attach_dom`] first (no-op otherwise).
+    pub fn set_rect_query(&mut self, query: RectQuery) {
+        if let Some(bindings) = self.bindings.as_deref() {
+            bindings.set_rect_query(query);
         }
     }
 

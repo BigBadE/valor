@@ -454,6 +454,27 @@ fn cb_clone_node(
     ret.set_int32(bindings(&args).map_or(-1, |dom| dom.clone_node(handle, deep)));
 }
 
+fn cb_rect(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let handle = arg_i32(scope, &args, 0);
+    let result = bindings(&args).map_or_else(String::new, |dom| dom.rect(handle));
+    set_string(scope, &mut ret, &result);
+}
+
+fn cb_serialize(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments,
+    mut ret: ReturnValue,
+) {
+    let handle = arg_i32(scope, &args, 0);
+    let outer = args.get(1).boolean_value(scope);
+    let result = bindings(&args).map_or_else(String::new, |dom| dom.serialize(handle, outer));
+    set_string(scope, &mut ret, &result);
+}
+
 fn cb_set_timeout(
     scope: &mut v8::PinScope<'_, '_>,
     args: FunctionCallbackArguments,
@@ -631,6 +652,8 @@ pub(crate) fn install(
     register!("__valor_removeAttr", cb_remove_attr);
     register!("__valor_attrNames", cb_attr_names);
     register!("__valor_cloneNode", cb_clone_node);
+    register!("__valor_rect", cb_rect);
+    register!("__valor_serialize", cb_serialize);
     register!("__valor_setTimeout", cb_set_timeout);
     register!("__valor_setInterval", cb_set_interval);
     register!("__valor_clearTimeout", cb_clear_timeout);

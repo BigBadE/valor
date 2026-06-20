@@ -38,6 +38,12 @@ pub(crate) struct PendingFetch {
     pub(crate) resolver: Global<PromiseResolver>,
 }
 
+/// A callback that resolves a node's border-box geometry `[x, y, width,
+/// height]` (CSS px) from a live layout view, or `None` if it has no box. The
+/// host installs one so `getBoundingClientRect()` returns real coordinates
+/// instead of zeros — without the `js` crate depending on the renderer.
+pub type RectQuery = Box<dyn Fn(NodeId) -> Option<[f32; 4]>>;
+
 /// A `<script>` element connected to the document that must still execute,
 /// drained by the event loop (which has the V8 scope needed to evaluate it).
 /// Dynamically-injected scripts (`document.head.appendChild(scriptEl)`) are how
@@ -68,6 +74,8 @@ pub struct DomBindings {
     base: RefCell<Option<Url>>,
     /// Connected `<script>` elements awaiting execution, in document order.
     pending_scripts: RefCell<VecDeque<PendingScript>>,
+    /// Optional live-layout geometry source backing `getBoundingClientRect`.
+    rect_query: RefCell<Option<RectQuery>>,
 }
 
 impl DomBindings {
@@ -82,12 +90,35 @@ impl DomBindings {
             fetches: RefCell::new(Vec::new()),
             base: RefCell::new(None),
             pending_scripts: RefCell::new(VecDeque::new()),
+            rect_query: RefCell::new(None),
         }
     }
 
     /// Set the page base URL used to resolve relative script / fetch targets.
     pub(crate) fn set_base(&self, base: Option<Url>) {
         *self.base.borrow_mut() = base;
+    }
+
+    /// Install the live-layout geometry source backing `getBoundingClientRect`.
+    pub(crate) fn set_rect_query(&self, query: RectQuery) {
+        *self.rect_query.borrow_mut() = Some(query);
+    }
+
+    /// Resolve `handle`'s border-box `[x, y, width, height]` via the installed
+    /// geometry source, formatted as a space-joined string for the JS side
+    /// (empty when no source is installed or the node has no box).
+    fn rect(&self, handle: i32) -> String {
+        let Some(node) = self.node_any(handle) else {
+            return String::new();
+        };
+        let borrow = self.rect_query.borrow();
+        let Some(query) = borrow.as_ref() else {
+            return String::new();
+        };
+        match query(node) {
+            Some([x, y, w, h]) => format!("{x} {y} {w} {h}"),
+            None => String::new(),
+        }
     }
 
     /// Resolve `url` against the page base, returning an absolute URL string.
@@ -548,22 +579,7 @@ impl DomBindings {
         let Some(node) = self.node(handle) else {
             return String::new();
         };
-        let mut names: Vec<String> = Vec::new();
-        if let Some(NodeData::Element { attributes, .. }) = self.tree.get_node(node) {
-            for key in attributes.keys() {
-                names.push(self.tree.interner.resolve(key).to_owned());
-            }
-        }
-        // Include / honor post-parse overrides (added or cleared attributes).
-        let mut result: Vec<String> = Vec::new();
-        for name in names {
-            if self.tree.node_attribute(node, &name).is_some_and(|v| !v.is_empty())
-                && !result.contains(&name)
-            {
-                result.push(name);
-            }
-        }
-        result.join(" ")
+        self.tree.attribute_names(node).join(" ")
     }
 
     /// `node.cloneNode(deep)`: deep- or shallow-copy `node`, returning a detached
@@ -712,6 +728,64 @@ impl DomBindings {
         }
         // Re-match ancestor-dependent (combinator) selectors over the new subtree.
         self.styler.restyle_subtree(target);
+    }
+
+    /// Serialize a node to HTML (`innerHTML`/`outerHTML` getter). `outer`
+    /// includes the node's own tag; otherwise only its children are serialized.
+    fn serialize(&self, handle: i32, outer: bool) -> String {
+        let mut out = String::new();
+        if let Some(node) = self.node_any(handle) {
+            if outer {
+                self.serialize_node(node, &mut out);
+            } else {
+                let mut kids: Vec<NodeId> = self.tree.children(node).collect();
+                kids.reverse(); // DOM order
+                for kid in kids {
+                    self.serialize_node(kid, &mut out);
+                }
+            }
+        }
+        out
+    }
+
+    /// Append the HTML serialization of `node` (and its subtree) to `out`.
+    fn serialize_node(&self, node: NodeId, out: &mut String) {
+        match self.tree.get_node(node) {
+            Some(NodeData::Element { tag, .. }) => {
+                let name = self.tree.interner.resolve(tag).to_owned();
+                out.push('<');
+                out.push_str(&name);
+                for attr_name in self.tree.attribute_names(node) {
+                    if let Some(value) = self.tree.node_attribute(node, &attr_name) {
+                        out.push(' ');
+                        out.push_str(&attr_name);
+                        out.push_str("=\"");
+                        escape_into(&value, true, out);
+                        out.push('"');
+                    }
+                }
+                out.push('>');
+                // Void elements have no closing tag or children.
+                if is_void_element(&name) {
+                    return;
+                }
+                let mut kids: Vec<NodeId> = self.tree.children(node).collect();
+                kids.reverse();
+                for kid in kids {
+                    self.serialize_node(kid, out);
+                }
+                out.push_str("</");
+                out.push_str(&name);
+                out.push('>');
+            }
+            Some(NodeData::Text(text)) => escape_into(text, false, out),
+            Some(NodeData::Comment(text)) => {
+                out.push_str("<!--");
+                out.push_str(text);
+                out.push_str("-->");
+            }
+            Some(NodeData::Document) | None => {}
+        }
     }
 
     /// Whether `node` is an element whose (lowercased) tag equals `name`.
@@ -884,5 +958,29 @@ impl DomBindings {
             Some(NodeData::Element { tag, .. })
                 if matches!(self.tree.interner.resolve(tag),
                     "a" | "button" | "input" | "select" | "textarea"))
+    }
+}
+
+/// Whether `tag` is a void (self-closing) HTML element — no closing tag or
+/// children when serialized.
+fn is_void_element(tag: &str) -> bool {
+    matches!(
+        tag,
+        "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input"
+            | "link" | "meta" | "param" | "source" | "track" | "wbr"
+    )
+}
+
+/// Append `text` to `out`, escaping the HTML-significant characters. In
+/// attribute context (`attr`), `"` is escaped; in text context, `<`/`>` are.
+fn escape_into(text: &str, attr: bool, out: &mut String) {
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' if !attr => out.push_str("&lt;"),
+            '>' if !attr => out.push_str("&gt;"),
+            '"' if attr => out.push_str("&quot;"),
+            _ => out.push(ch),
+        }
     }
 }

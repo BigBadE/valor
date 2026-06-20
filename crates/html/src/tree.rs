@@ -198,6 +198,34 @@ impl DomTree {
         self.set_attribute(node, "class", class_list);
     }
 
+    /// All attribute names currently present on `node` (current, non-empty
+    /// values), merging post-parse overrides (JS `setAttribute`/`className` —
+    /// the only source for JS-created elements, whose parsed attribute map is
+    /// empty) with the parsed attributes. Overrides cleared to "" (i.e.
+    /// `removeAttribute`) are excluded.
+    pub fn attribute_names(&self, node: NodeId) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for entry in self.attr_overrides.iter() {
+            if entry.key().0 == node && !entry.value().is_empty() {
+                let name = self.interner.resolve(&entry.key().1).to_owned();
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+        if let Some(NodeData::Element { attributes, .. }) = self.get_node(node) {
+            for key in attributes.keys() {
+                let name = self.interner.resolve(key).to_owned();
+                if !names.contains(&name)
+                    && self.node_attribute(node, &name).is_some_and(|value| !value.is_empty())
+                {
+                    names.push(name);
+                }
+            }
+        }
+        names
+    }
+
     /// Read an attribute for a node, consulting the post-parse override layer
     /// first and falling back to the parsed `NodeData::Element` attributes.
     /// Returns `None` for non-element nodes or absent attributes.

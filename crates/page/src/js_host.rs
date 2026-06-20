@@ -8,13 +8,103 @@
 //! scripts reference, so a framework can initialize without throwing on the
 //! first missing global.
 
+use lightningcss::properties::{Property, PropertyId};
+use rewrite_core::{Database, DomBroadcast, NodeId, Subscriber, Subscriptions};
+use rewrite_css::Styler;
 use rewrite_js::JsEngine;
-use std::sync::Arc;
+use rewrite_renderer::LayoutState;
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use url::Url;
 
 use super::{Page, ScriptSource};
+
+/// A live layout view used to answer `getBoundingClientRect()` during JS.
+///
+/// Created lazily on the first geometry query (so a page that never measures
+/// pays nothing): it lays out the current DOM once, then subscribes so later
+/// mutations invalidate it incrementally and subsequent reads re-resolve only
+/// what moved. Separate from whatever layout subscriber the embedder attaches
+/// for painting — the JS host can't assume one exists during load.
+struct LiveLayout {
+    styler: Arc<Styler>,
+    db: Arc<Database>,
+    subscriptions: Arc<Subscriptions>,
+    viewport: (u32, u32),
+    state: RefCell<Option<Arc<Mutex<LayoutState>>>>,
+}
+
+impl LiveLayout {
+    fn ensure(&self) -> Arc<Mutex<LayoutState>> {
+        if let Some(state) = self.state.borrow().as_ref() {
+            return state.clone();
+        }
+        let state = Arc::new(Mutex::new(LayoutState::new(
+            self.styler.clone(),
+            self.db.clone(),
+            self.viewport.0,
+            self.viewport.1,
+        )));
+        // Lay out the DOM as it stands now, then start tracking mutations so
+        // future reads stay correct without a full re-layout each call.
+        if let Ok(mut layout) = state.lock() {
+            layout.finalize();
+        }
+        self.subscriptions
+            .add_subscriber(Box::new(LiveSubscriber(state.clone())));
+        *self.state.borrow_mut() = Some(state.clone());
+        state
+    }
+
+    fn rect(&self, node: NodeId) -> Option<[f32; 4]> {
+        let state = self.ensure();
+        let layout = state.lock().ok()?;
+        let computed = layout.get_node(node);
+        let width = computed.width?; // no box → no rect (caller falls back to 0s)
+        Some([
+            computed.x.map_or(0.0, |v| v.to_f32()),
+            computed.y.map_or(0.0, |v| v.to_f32()),
+            width.to_f32(),
+            computed.height.map_or(0.0, |v| v.to_f32()),
+        ])
+    }
+}
+
+/// Forwards subscription events into a [`LiveLayout`]'s `LayoutState` (locking
+/// the shared state), mirroring how an embedder's layout subscriber is driven.
+struct LiveSubscriber(Arc<Mutex<LayoutState>>);
+
+impl Subscriber for LiveSubscriber {
+    fn on_property(&self, node: NodeId, property: &Property<'static>) {
+        if let Ok(mut layout) = self.0.lock() {
+            layout.on_property_change(node, property);
+        }
+    }
+    fn on_property_removed(&self, node: NodeId, prop_id: &PropertyId<'static>) {
+        if let Ok(mut layout) = self.0.lock() {
+            layout.on_property_removed(node, prop_id);
+        }
+    }
+    fn on_dom(&self, update: DomBroadcast) {
+        if let Ok(mut layout) = self.0.lock() {
+            match update {
+                DomBroadcast::CreateNode { node, parent } => layout.on_node_created(node, parent),
+                DomBroadcast::RemoveNode { node, parent } => layout.on_node_removed(node, parent),
+                DomBroadcast::MoveNode { node, old_parent, new_parent } => {
+                    layout.on_node_moved(node, old_parent, new_parent);
+                }
+            }
+        }
+    }
+    fn on_finalize(&self) {
+        if let Ok(mut layout) = self.0.lock() {
+            layout.finalize();
+        }
+    }
+}
 
 /// A desktop-Chrome `User-Agent`, matching the one the network layer sends.
 const USER_AGENT: &str =
@@ -61,6 +151,18 @@ pub(super) fn execute_scripts(page: &Page<'_>, scripts: Vec<ScriptSource>, base:
     }
     // Resolve relative `<script src>` / `fetch()` targets against the document.
     engine.set_base_url(base.cloned());
+
+    // Back `getBoundingClientRect()` / `offsetWidth` with a live layout view so
+    // measurement-driven components (carousels, virtualized lists, popovers) see
+    // real geometry instead of zeros. Lazily built on first use.
+    let live = Rc::new(LiveLayout {
+        styler: page.styler.clone(),
+        db: page.db.clone(),
+        subscriptions: page.subscriptions.clone(),
+        viewport: page.viewport,
+        state: RefCell::new(None),
+    });
+    engine.set_rect_query(Box::new(move |node| live.rect(node)));
 
     // Arm the runaway-script watchdog: a thread that, once the JS phase outlasts
     // `JS_DEADLINE`, sets the engine's interrupt flag (to stop the event loop

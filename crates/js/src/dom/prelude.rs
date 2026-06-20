@@ -113,8 +113,10 @@ pub(crate) const DOM_PRELUDE: &str = r#"
 
   // innerHTML: setter parses a fragment and replaces children. (Getter —
   // serialization — is not implemented; returns "".)
-  def('innerHTML', function () { return ''; }, function (v) { __valor_setInnerHtml(this.__id, String(v)); moRecord({ type: 'childList', targetId: this.__id }); });
-  def('outerHTML', function () { return ''; });
+  def('innerHTML',
+    function () { return __valor_serialize(this.__id, false); },
+    function (v) { __valor_setInnerHtml(this.__id, String(v)); moRecord({ type: 'childList', targetId: this.__id }); });
+  def('outerHTML', function () { return __valor_serialize(this.__id, true); });
 
   // --- Attribute methods -----------------------------------------------------
   Element.prototype.getAttribute = function (n) { var v = __valor_getAttr(this.__id, String(n)); return (v === '' && !__valor_hasAttr(this.__id, String(n))) ? null : v; };
@@ -247,12 +249,29 @@ pub(crate) const DOM_PRELUDE: &str = r#"
     for (var i = 0; i < kids.length; i++) parent.insertBefore(kids[i], ref);
   };
 
-  // --- Geometry (no live layout during JS; non-throwing zero/box stubs) -------
-  Element.prototype.getBoundingClientRect = function () { return zeroRect(); };
-  Element.prototype.getClientRects = function () { return [zeroRect()]; };
+  // --- Geometry (backed by a live layout query when the host installs one;
+  //     falls back to zeros so it never throws) --------------------------------
+  function rectOf(id) {
+    var s = __valor_rect(id);
+    if (!s) return null;
+    var p = s.split(' ');
+    var x = parseFloat(p[0]) || 0, y = parseFloat(p[1]) || 0, w = parseFloat(p[2]) || 0, h = parseFloat(p[3]) || 0;
+    return { x: x, y: y, left: x, top: y, right: x + w, bottom: y + h, width: w, height: h, toJSON: function () { return this; } };
+  }
+  Element.prototype.getBoundingClientRect = function () { return rectOf(this.__id) || zeroRect(); };
+  Element.prototype.getClientRects = function () { var r = rectOf(this.__id); return r ? [r] : []; };
   Element.prototype.scrollIntoView = function () {};
   Element.prototype.scroll = function () {}; Element.prototype.scrollTo = function () {}; Element.prototype.scrollBy = function () {};
-  ['offsetWidth', 'offsetHeight', 'offsetTop', 'offsetLeft', 'clientWidth', 'clientHeight', 'clientTop', 'clientLeft', 'scrollWidth', 'scrollHeight', 'scrollTop', 'scrollLeft'].forEach(function (p) { def(p, function () { return 0; }); });
+  function rectMetric(pick) { return function () { var r = rectOf(this.__id); return r ? pick(r) : 0; }; }
+  def('offsetWidth', rectMetric(function (r) { return Math.round(r.width); }));
+  def('offsetHeight', rectMetric(function (r) { return Math.round(r.height); }));
+  def('offsetTop', rectMetric(function (r) { return Math.round(r.top); }));
+  def('offsetLeft', rectMetric(function (r) { return Math.round(r.left); }));
+  def('clientWidth', rectMetric(function (r) { return Math.round(r.width); }));
+  def('clientHeight', rectMetric(function (r) { return Math.round(r.height); }));
+  def('scrollWidth', rectMetric(function (r) { return Math.round(r.width); }));
+  def('scrollHeight', rectMetric(function (r) { return Math.round(r.height); }));
+  ['clientTop', 'clientLeft', 'scrollTop', 'scrollLeft'].forEach(function (p) { def(p, function () { return 0; }); });
   def('offsetParent', function () { return wrap(__valor_querySelector('body')); });
   Element.prototype.focus = function () { __valor_focus(this.__id); };
   Element.prototype.blur = function () { __valor_blur(this.__id); };

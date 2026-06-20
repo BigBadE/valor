@@ -236,6 +236,67 @@ fn injected_inline_script_runs_and_lays_out() {
     assert_eq!(made.y, Some(px(25)), "injected node flows after #a (y=25); got {made:?}");
 }
 
+/// `getBoundingClientRect()` returns the node's real laid-out geometry once a
+/// live-layout query is installed (the mechanism `js_host` uses in production).
+#[test]
+fn get_bounding_client_rect_reports_geometry() {
+    let html = "<html><head><style>html,body{margin:0;padding:0}</style></head>\
+        <body><div id=\"a\" style=\"height:30px\"></div>\
+        <div id=\"box\" style=\"width:120px;height:50px\"></div></body></html>";
+    let browser = Browser::default();
+    let (collector, mut engine) = setup(html, &browser);
+
+    // Install a geometry source backed by the same layout the collector holds.
+    let layout = collector.clone();
+    engine.set_rect_query(Box::new(move |node| {
+        let computed = layout.layout.lock().expect("lock").get_node(node);
+        let width = computed.width?;
+        Some([
+            computed.x.map_or(0.0, |v| v.to_f32()),
+            computed.y.map_or(0.0, |v| v.to_f32()),
+            width.to_f32(),
+            computed.height.map_or(0.0, |v| v.to_f32()),
+        ])
+    }));
+
+    let dims = engine
+        .eval(
+            "var r = document.getElementById('box').getBoundingClientRect();\
+             [r.width, r.height, r.top, r.left, r.bottom].join(',')",
+        )
+        .expect("rect");
+    assert_eq!(dims, "120,50,30,0,80", "rect reflects laid-out box (#box flows below #a at y=30)");
+
+    // offsetWidth/offsetHeight read the same geometry.
+    let offsets = engine
+        .eval("var b = document.getElementById('box'); b.offsetWidth + 'x' + b.offsetHeight")
+        .expect("offsets");
+    assert_eq!(offsets, "120x50", "offsetWidth/Height reflect the box");
+}
+
+/// `innerHTML`/`outerHTML` getters serialize the live DOM (incl. JS mutations).
+#[test]
+fn inner_html_getter_serializes() {
+    let html = "<html><head></head><body><div id=\"host\"></div></body></html>";
+    let browser = Browser::default();
+    let (_collector, mut engine) = setup(html, &browser);
+
+    let result = engine
+        .eval(
+            "var h = document.getElementById('host');\
+             var a = document.createElement('span'); a.className = 'x'; a.textContent = 'hi & bye';\
+             h.appendChild(a);\
+             var b = document.createElement('br'); h.appendChild(b);\
+             [h.innerHTML, h.outerHTML].join('||')",
+        )
+        .expect("serialize");
+    assert_eq!(
+        result,
+        "<span class=\"x\">hi &amp; bye</span><br>||<div id=\"host\"><span class=\"x\">hi &amp; bye</span><br></div>",
+        "innerHTML serializes children (escaped, void <br> unclosed); outerHTML includes the host"
+    );
+}
+
 /// `cloneNode(true)` deep-copies a subtree; the clone is independent and lays out.
 #[test]
 fn clone_node_deep_appends() {
