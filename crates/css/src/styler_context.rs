@@ -118,17 +118,10 @@ impl StylerAccess for NodeStylerContext {
                 ))
             }
             SingleRelationship::PrevSibling => {
-                // Find the closest previous element sibling (skip text nodes).
+                // Closest previous element sibling (skip text nodes), O(1)
+                // amortized via the prepend-to-head `next_sibling` chain.
                 let tree = self.styler.tree();
-                let prev_id = tree
-                    .prev_siblings(self.node)
-                    .find(|&id| {
-                        matches!(
-                            tree.get_node(id),
-                            Some(rewrite_html::NodeData::Element { .. })
-                        )
-                    })
-                    .unwrap_or(self.node);
+                let prev_id = tree.prev_element_sibling(self.node).unwrap_or(self.node);
                 Box::new(NodeStylerContext::new(
                     self.styler.clone(),
                     self.db.clone(),

@@ -284,6 +284,30 @@ impl DomTree {
         }
     }
 
+    /// The nearest DOM-previous *element* sibling, in O(1) amortized time.
+    ///
+    /// The child list is stored prepend-to-head, so the raw `next_sibling`
+    /// pointer points toward DOM-*earlier* siblings — walking it to the first
+    /// element yields the same node as `prev_siblings().find(element)` but
+    /// without scanning the whole child list (the latter is O(n), making
+    /// per-child callers O(n²)). Falls back to that scan when the
+    /// reparent/remove overlay is active, since the raw pointers bypass it.
+    pub fn prev_element_sibling(&self, node: NodeId) -> Option<NodeId> {
+        if self.structurally_mutated() {
+            return self
+                .prev_siblings(node)
+                .find(|&id| matches!(self.get_node(id), Some(NodeData::Element { .. })));
+        }
+        let mut current = self.next_sibling(node);
+        while let Some(id) = current {
+            if matches!(self.get_node(id), Some(NodeData::Element { .. })) {
+                return Some(id);
+            }
+            current = self.next_sibling(id);
+        }
+        None
+    }
+
     /// Iterate over all children of a node.
     ///
     /// The reparent overlay is applied here (the child-listing chokepoint):
