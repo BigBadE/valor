@@ -216,24 +216,39 @@ fn match_attr_value(
         }
     };
 
+    // Byte-wise variant for prefix/suffix/dash matching. Slicing `attr_value` by
+    // `expected.len()` (a byte count) on the `&str` panics when the split lands
+    // inside a multi-byte UTF-8 char (e.g. Cyrillic/CJK attribute values). UTF-8
+    // is self-synchronizing, so byte-level prefix/suffix comparison against a
+    // valid-UTF-8 `expected` is equivalent and never panics.
+    let cmp_bytes = |a: &[u8], b: &[u8]| {
+        if case_insensitive {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    };
+    let attr_bytes = attr_value.as_bytes();
+    let exp_bytes = expected.as_bytes();
+
     match operator {
         AttrSelectorOperator::Equal => cmp(attr_value, expected),
         AttrSelectorOperator::Includes => attr_value.split_whitespace().any(|w| cmp(w, expected)),
         AttrSelectorOperator::DashMatch => {
             cmp(attr_value, expected)
-                || (attr_value.len() > expected.len()
-                    && cmp(&attr_value[..expected.len()], expected)
-                    && attr_value.as_bytes().get(expected.len()) == Some(&b'-'))
+                || (attr_bytes.len() > exp_bytes.len()
+                    && cmp_bytes(&attr_bytes[..exp_bytes.len()], exp_bytes)
+                    && attr_bytes.get(exp_bytes.len()) == Some(&b'-'))
         }
         AttrSelectorOperator::Prefix => {
-            !expected.is_empty()
-                && attr_value.len() >= expected.len()
-                && cmp(&attr_value[..expected.len()], expected)
+            !exp_bytes.is_empty()
+                && attr_bytes.len() >= exp_bytes.len()
+                && cmp_bytes(&attr_bytes[..exp_bytes.len()], exp_bytes)
         }
         AttrSelectorOperator::Suffix => {
-            !expected.is_empty()
-                && attr_value.len() >= expected.len()
-                && cmp(&attr_value[attr_value.len() - expected.len()..], expected)
+            !exp_bytes.is_empty()
+                && attr_bytes.len() >= exp_bytes.len()
+                && cmp_bytes(&attr_bytes[attr_bytes.len() - exp_bytes.len()..], exp_bytes)
         }
         AttrSelectorOperator::Substring => {
             if expected.is_empty() {
@@ -623,4 +638,52 @@ fn prev_sibling_element(tree: &DomTree, node_id: NodeId) -> Option<NodeId> {
         }
     }
     prev
+}
+
+#[cfg(test)]
+mod tests {
+    use super::match_attr_value;
+    use parcel_selectors::attr::{AttrSelectorOperator, ParsedCaseSensitivity};
+
+    // A byte-index slice on a multi-byte UTF-8 attribute value must not panic.
+    // Regression: prefix/suffix/dash matching used `&str` byte slicing, which
+    // panicked on Cyrillic/CJK attribute values (and aborted the parallel
+    // cascade for the whole process).
+    #[test]
+    fn non_ascii_attr_prefix_suffix_no_panic() {
+        let cs = ParsedCaseSensitivity::CaseSensitive;
+        // Cyrillic value; expected length lands mid-char if sliced as `&str`.
+        assert!(match_attr_value(
+            "Привет",
+            AttrSelectorOperator::Prefix,
+            "При",
+            cs
+        ));
+        assert!(match_attr_value(
+            "Привет",
+            AttrSelectorOperator::Suffix,
+            "вет",
+            cs
+        ));
+        // Mismatched expected of a byte length that would split a char.
+        assert!(!match_attr_value(
+            "Привет",
+            AttrSelectorOperator::Prefix,
+            "xy",
+            cs
+        ));
+        assert!(!match_attr_value(
+            "日本語",
+            AttrSelectorOperator::Suffix,
+            "中文",
+            cs
+        ));
+        // ASCII behavior unchanged.
+        assert!(match_attr_value(
+            "main-content",
+            AttrSelectorOperator::DashMatch,
+            "main",
+            cs
+        ));
+    }
 }
