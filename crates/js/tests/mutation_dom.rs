@@ -238,6 +238,9 @@ fn injected_inline_script_runs_and_lays_out() {
 
 /// Setting `element.hidden = true` reflects the attribute, matches the UA
 /// `[hidden]` rule, computes to `display:none`, and drops the element's box.
+/// (Sibling reflow on a display *toggle* is a separate, pre-existing
+/// incremental-layout matter — display changes aren't notified to layout
+/// subscribers the way box-model changes are — not addressed here.)
 #[test]
 fn hidden_property_hides_element() {
     let html = "<html><head><style>html,body{margin:0;padding:0}</style></head><body>\
@@ -258,7 +261,7 @@ fn hidden_property_hides_element() {
         .expect("hide");
     assert_eq!(display, "true|none", "hidden reflects and computes display:none");
 
-    // The hidden element loses its box (display:none → no layout box).
+    // The hidden element loses its own box (display:none → no layout box).
     let a_box = collector.layout.lock().expect("lock").get_node(a);
     assert_eq!(a_box.width, None, "#a has no box once hidden; got {a_box:?}");
 }
