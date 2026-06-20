@@ -263,10 +263,42 @@ impl JsEngine {
         v8::scope!(let scope, isolate_mut);
         let local_context: Local<Context> = Local::new(scope, context);
         let scope = &mut ContextScope::new(scope, local_context);
+        // A `TryCatch` so a thrown exception surfaces its real message (and line)
+        // instead of an opaque "execution failed" — essential for diagnosing
+        // which Web API a real-site script is missing. `TryCatch::new` returns a
+        // `ScopeStorage` that must be pinned + `init()`-ed like the `scope!`
+        // macro does for `HandleScope` (the macro is hardcoded to `HandleScope`).
+        let mut try_catch_storage = v8::TryCatch::new(scope);
+        let mut try_catch = {
+            let pinned = unsafe { std::pin::Pin::new_unchecked(&mut try_catch_storage) };
+            pinned.init()
+        };
+        let try_catch = &mut try_catch;
 
-        let code = v8::String::new(scope, source).ok_or_else(|| anyhow!("alloc v8 string"))?;
-        let script = Script::compile(scope, code, None).ok_or_else(|| anyhow!("compile failed"))?;
-        let value = script.run(scope).ok_or_else(|| anyhow!("execution failed"))?;
-        Ok(value.to_rust_string_lossy(scope))
+        let code =
+            v8::String::new(try_catch, source).ok_or_else(|| anyhow!("alloc v8 string"))?;
+        let Some(script) = Script::compile(try_catch, code, None) else {
+            let exc = try_catch.exception();
+            let msg = exc.map_or_else(
+                || "compile failed".to_owned(),
+                |value| value.to_rust_string_lossy(try_catch),
+            );
+            return Err(anyhow!("compile: {msg}"));
+        };
+        match script.run(try_catch) {
+            Some(value) => Ok(value.to_rust_string_lossy(try_catch)),
+            None => {
+                let line = try_catch
+                    .message()
+                    .and_then(|detail| detail.get_line_number(try_catch))
+                    .unwrap_or(0);
+                let exc = try_catch.exception();
+                let msg = exc.map_or_else(
+                    || "execution failed".to_owned(),
+                    |value| value.to_rust_string_lossy(try_catch),
+                );
+                Err(anyhow!("{msg} (line {line})"))
+            }
+        }
     }
 }

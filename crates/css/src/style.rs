@@ -322,6 +322,17 @@ impl Styler {
     /// Re-match candidate rules after the node has been placed in the tree.
     /// Called during AppendChild — ancestor-dependent selectors (e.g. `div > p`)
     /// can now match because the node has a parent.
+    /// Ensure `node` has a `matched_rules` slot, growing the dense vec with empty
+    /// entries. `style_node` grows it for parser-created nodes, but JS can reach
+    /// `restyle_node`/`restyle_one` for a node that never went through
+    /// `style_node` (a `createTextNode`/fragment node), so the per-node restyle
+    /// paths must not assume the slot exists.
+    fn ensure_matched_slot(&self, node: NodeId) {
+        while self.matched_rules.count() <= node.0 as usize {
+            self.matched_rules.push(boxcar::Vec::new());
+        }
+    }
+
     pub fn restyle_node(&self, node_id: NodeId) {
         // Subject-only stylesheets (no descendant/child/sibling combinators)
         // are fully resolved by `style_node`; gaining a parent can't newly match
@@ -333,6 +344,7 @@ impl Styler {
             return;
         }
 
+        self.ensure_matched_slot(node_id);
         let node_rules = &self.matched_rules[node_id.0 as usize];
 
         for idx in self.candidate_rules(node_id) {
@@ -623,6 +635,7 @@ impl Styler {
             .into_iter()
             .filter(|&idx| self.rules[idx].matches(node, &self.tree))
             .collect();
+        self.ensure_matched_slot(node);
         let current_inline = self.current_inline_rule.get(&node).map(|cur| *cur);
         for (_, &idx) in self.matched_rules[node.0 as usize].iter() {
             // Keep an inline rule only if it is this node's *current* one

@@ -1,0 +1,410 @@
+//! JavaScript host integration (feature `js`).
+//!
+//! Runs a page's collected `<script>` sources through the V8-backed
+//! [`rewrite_js::JsEngine`], wired to the same `DomTree`/`Styler`/`Subscriptions`
+//! the rest of the page uses, then re-finalizes layout so JS-created DOM is laid
+//! out. A `window`/`document` bootstrap supplies the common browser globals
+//! (location, navigator, console, storage, rAF, lifecycle events) that real-site
+//! scripts reference, so a framework can initialize without throwing on the
+//! first missing global.
+
+use rewrite_js::JsEngine;
+use url::Url;
+
+use super::{Page, ScriptSource};
+
+/// A desktop-Chrome `User-Agent`, matching the one the network layer sends.
+const USER_AGENT: &str =
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 \
+     (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+
+/// Execute `scripts` in document order, then re-finalize layout.
+///
+/// Best-effort: a failing engine, fetch, or individual script never aborts the
+/// load — the page just renders whatever the successful scripts produced (or the
+/// static HTML if none did).
+pub(super) fn execute_scripts(page: &Page<'_>, scripts: Vec<ScriptSource>, base: Option<&Url>) {
+    if scripts.is_empty() {
+        return;
+    }
+
+    // Resolve every source to text (external scripts fetched concurrently, order
+    // preserved). Fetch on the page's runtime — `run_load`'s own `block_on` has
+    // already returned, so this is sequential, not nested.
+    let texts = page.runtime.block_on(resolve_scripts(scripts));
+    debug_js(|| format!("{} script(s) to run", texts.len()));
+    if texts.iter().all(|text| text.trim().is_empty()) {
+        return;
+    }
+
+    let Ok(mut engine) = JsEngine::new() else {
+        return;
+    };
+    if engine
+        .attach_dom(
+            page.tree.clone(),
+            page.styler.clone(),
+            page.subscriptions.clone(),
+        )
+        .is_err()
+    {
+        return;
+    }
+
+    // Browser-global bootstrap (window/location/navigator/console/…). Run after
+    // attach_dom so it can extend the `document`/`Element` surface the engine's
+    // own prelude installed.
+    if let Err(err) = engine.eval(&bootstrap_js(base)) {
+        debug_js(|| format!("bootstrap error: {err}"));
+    }
+
+    for (idx, text) in texts.iter().enumerate() {
+        // A throw in one script must not stop the others (matches the browser).
+        if let Err(err) = engine.eval(text) {
+            debug_js(|| format!("script[{idx}] error: {err}"));
+        }
+    }
+
+    // Fire DOMContentLoaded / load for handlers the scripts registered, then
+    // drain timers / microtasks / settled fetches.
+    let _ = engine.eval("globalThis.__valor_fire_lifecycle && __valor_fire_lifecycle();");
+    let _ = engine.run_event_loop();
+
+    // Resolve any low-confidence rules now matched on JS-created nodes, then lay
+    // out everything JS created or changed: a fresh finalize over the (mutated)
+    // tree. DOM/property broadcasts already updated subscribers incrementally;
+    // the flush + finalize guarantee newly-attached subtrees get boxes.
+    page.styler.flush();
+    page.subscriptions.notify_finalize();
+}
+
+/// Emit a JS-host diagnostic line when `VALOR_JS_DEBUG` is set in the
+/// environment. The closure builds the message lazily so it costs nothing when
+/// debugging is off.
+fn debug_js(message: impl FnOnce() -> String) {
+    if std::env::var_os("VALOR_JS_DEBUG").is_some() {
+        eprintln!("[js] {}", message());
+    }
+}
+
+/// Resolve script sources to their text, fetching external scripts concurrently
+/// while preserving document order. Failed fetches are dropped.
+async fn resolve_scripts(scripts: Vec<ScriptSource>) -> Vec<String> {
+    let futures = scripts.into_iter().map(|source| async move {
+        match source {
+            ScriptSource::Inline { text, .. } => Some(text),
+            ScriptSource::External(url) => rewrite_net::fetch_text(&url).await.ok(),
+        }
+    });
+    futures::future::join_all(futures)
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+/// Build the bootstrap script: a `__valor_url` descriptor derived from `base`
+/// followed by the static global-surface definitions.
+fn bootstrap_js(base: Option<&Url>) -> String {
+    let (href, origin, protocol, host, hostname, port, pathname, search, hash) = match base {
+        Some(url) => {
+            let hostname = url.host_str().unwrap_or("").to_owned();
+            let port = url.port().map(|p| p.to_string()).unwrap_or_default();
+            let host = if port.is_empty() {
+                hostname.clone()
+            } else {
+                format!("{hostname}:{port}")
+            };
+            (
+                url.as_str().to_owned(),
+                url.origin().ascii_serialization(),
+                format!("{}:", url.scheme()),
+                host,
+                hostname,
+                port,
+                url.path().to_owned(),
+                url.query().map(|q| format!("?{q}")).unwrap_or_default(),
+                url.fragment().map(|f| format!("#{f}")).unwrap_or_default(),
+            )
+        }
+        None => (
+            "about:blank".to_owned(),
+            "null".to_owned(),
+            "about:".to_owned(),
+            String::new(),
+            String::new(),
+            String::new(),
+            "/".to_owned(),
+            String::new(),
+            String::new(),
+        ),
+    };
+
+    // `{:?}` on `&str` yields a valid JS string literal here: URL components are
+    // ASCII (percent-encoded), so no `\u{..}` escapes (which JS would reject).
+    let header = format!(
+        "globalThis.__valor_url={{href:{href:?},origin:{origin:?},protocol:{protocol:?},\
+         host:{host:?},hostname:{hostname:?},port:{port:?},pathname:{pathname:?},\
+         search:{search:?},hash:{hash:?},ua:{USER_AGENT:?}}};\n"
+    );
+    format!("{header}{BOOTSTRAP_JS}")
+}
+
+/// The static portion of the bootstrap: defines `window`, `location`,
+/// `navigator`, `console`, storage, animation frames, `matchMedia`,
+/// `getComputedStyle`, a window/document event registry, and `document`
+/// conveniences. Reads `globalThis.__valor_url` for page-specific values.
+const BOOTSTRAP_JS: &str = r#"
+(function () {
+  var W = globalThis;
+  W.window = W; W.self = W; W.top = W; W.parent = W; W.frames = W;
+  var u = W.__valor_url || {};
+  W.location = {
+    href: u.href || 'about:blank', protocol: u.protocol || 'https:',
+    host: u.host || '', hostname: u.hostname || '', port: u.port || '',
+    pathname: u.pathname || '/', search: u.search || '', hash: u.hash || '',
+    origin: u.origin || 'null',
+    assign: function () {}, replace: function () {}, reload: function () {},
+    toString: function () { return this.href; }
+  };
+  W.navigator = {
+    userAgent: u.ua || 'Mozilla/5.0', appName: 'Netscape', appVersion: '5.0',
+    appCodeName: 'Mozilla', platform: 'MacIntel', vendor: 'Google Inc.',
+    product: 'Gecko', productSub: '20030107', language: 'en-US',
+    languages: ['en-US', 'en'], onLine: true, cookieEnabled: true,
+    doNotTrack: null, hardwareConcurrency: 8, deviceMemory: 8, maxTouchPoints: 0,
+    webdriver: false, javaEnabled: function () { return false; },
+    sendBeacon: function () { return true; }
+  };
+  W.screen = {
+    width: 1280, height: 800, availWidth: 1280, availHeight: 800,
+    colorDepth: 24, pixelDepth: 24,
+    orientation: { type: 'landscape-primary', angle: 0,
+                   addEventListener: function () {}, removeEventListener: function () {} }
+  };
+  W.history = {
+    length: 1, scrollRestoration: 'auto', state: null,
+    pushState: function () {}, replaceState: function () {},
+    back: function () {}, forward: function () {}, go: function () {}
+  };
+  W.devicePixelRatio = 1;
+  W.innerWidth = 1280; W.innerHeight = 800; W.outerWidth = 1280; W.outerHeight = 800;
+  W.pageXOffset = 0; W.pageYOffset = 0; W.scrollX = 0; W.scrollY = 0;
+  W.screenX = 0; W.screenY = 0; W.screenLeft = 0; W.screenTop = 0;
+  function storage() {
+    var m = {};
+    return {
+      getItem: function (k) { k = String(k); return Object.prototype.hasOwnProperty.call(m, k) ? m[k] : null; },
+      setItem: function (k, v) { m[String(k)] = String(v); },
+      removeItem: function (k) { delete m[String(k)]; },
+      clear: function () { m = {}; },
+      key: function (i) { return Object.keys(m)[i] || null; },
+      get length() { return Object.keys(m).length; }
+    };
+  }
+  W.localStorage = storage(); W.sessionStorage = storage();
+  if (!W.console) W.console = {};
+  ['log','warn','error','info','debug','trace','dir','dirxml','group','groupCollapsed',
+   'groupEnd','table','assert','count','countReset','time','timeEnd','timeLog','clear'
+  ].forEach(function (m) { if (!W.console[m]) W.console[m] = function () {}; });
+  W.requestAnimationFrame = function (cb) { return setTimeout(function () { try { cb(Date.now()); } catch (e) {} }, 16); };
+  W.cancelAnimationFrame = function (id) { clearTimeout(id); };
+  W.requestIdleCallback = function (cb) {
+    return setTimeout(function () { try { cb({ didTimeout: false, timeRemaining: function () { return 50; } }); } catch (e) {} }, 1);
+  };
+  W.cancelIdleCallback = function (id) { clearTimeout(id); };
+  W.matchMedia = function (q) {
+    return { matches: false, media: String(q), onchange: null,
+             addListener: function () {}, removeListener: function () {},
+             addEventListener: function () {}, removeEventListener: function () {},
+             dispatchEvent: function () { return false; } };
+  };
+  W.getComputedStyle = function () {
+    return new Proxy({}, { get: function (t, p) {
+      if (p === 'getPropertyValue') return function () { return ''; };
+      return '';
+    } });
+  };
+  W.scrollTo = function () {}; W.scroll = function () {}; W.scrollBy = function () {};
+  W.alert = function () {}; W.confirm = function () { return false; }; W.prompt = function () { return null; };
+  W.open = function () { return null; }; W.close = function () {}; W.print = function () {};
+  W.focus = function () {}; W.blur = function () {}; W.stop = function () {};
+  W.btoa = function (s) { return s; }; W.atob = function (s) { return s; };
+  W.structuredClone = function (o) { try { return JSON.parse(JSON.stringify(o)); } catch (e) { return o; } };
+
+  W.Event = function (type, opts) {
+    opts = opts || {};
+    this.type = String(type); this.bubbles = !!opts.bubbles; this.cancelable = !!opts.cancelable;
+    this.composed = !!opts.composed; this.defaultPrevented = false;
+    this.target = null; this.currentTarget = null; this.timeStamp = 0;
+    this.eventPhase = 0; this.isTrusted = false;
+    this.preventDefault = function () { this.defaultPrevented = true; };
+    this.stopPropagation = function () {}; this.stopImmediatePropagation = function () {};
+  };
+  W.CustomEvent = function (type, opts) { W.Event.call(this, type, opts); this.detail = (opts && opts.detail) || null; };
+
+  var winL = {}, docL = {};
+  function on(map) { return function (t, f) { if (!f) return; t = String(t); (map[t] = map[t] || []).push(f); }; }
+  function off(map) { return function (t, f) { t = String(t); if (map[t]) map[t] = map[t].filter(function (g) { return g !== f; }); }; }
+  function fire(map, type, ev) { (map[type] || []).slice().forEach(function (f) { try { f.call(ev.currentTarget, ev); } catch (e) {} }); }
+  W.addEventListener = on(winL); W.removeEventListener = off(winL);
+  W.dispatchEvent = function (ev) { ev.currentTarget = W; fire(winL, ev.type, ev); return !ev.defaultPrevented; };
+
+  var D = W.document;
+  D.addEventListener = on(docL); D.removeEventListener = off(docL);
+  D.dispatchEvent = function (ev) { ev.currentTarget = D; fire(docL, ev.type, ev); return !ev.defaultPrevented; };
+  D.readyState = 'interactive';
+  D.cookie = ''; if (!('title' in D)) D.title = '';
+  D.referrer = ''; D.URL = W.location.href; D.documentURI = W.location.href;
+  D.domain = W.location.hostname; D.characterSet = 'UTF-8'; D.charset = 'UTF-8'; D.compatMode = 'CSS1Compat';
+  D.hidden = false; D.visibilityState = 'visible';
+  D.documentElement = D.querySelector('html') || D.body;
+  D.head = D.querySelector('head');
+  D.createComment = function (t) { return { nodeType: 8, data: String(t), textContent: String(t) }; };
+  D.createElementNS = function (ns, tag) { return D.createElement(String(tag)); };
+  D.createDocumentFragment = function () { var f = D.createElement('div'); f.__fragment = true; return f; };
+  D.getElementsByTagName = function (t) { return D.querySelectorAll(String(t)); };
+  D.getElementsByClassName = function (c) { return D.querySelectorAll('.' + String(c)); };
+  D.getElementsByName = function (n) { return D.querySelectorAll('[name="' + String(n) + '"]'); };
+  D.write = function () {}; D.writeln = function () {}; D.open = function () {}; D.close = function () {};
+  D.execCommand = function () { return false; };
+  D.hasFocus = function () { return true; };
+
+  // --- URL / URLSearchParams (real enough for routing logic) ---
+  W.URLSearchParams = function (init) {
+    var p = [];
+    if (typeof init === 'string') {
+      init.replace(/^\?/, '').split('&').forEach(function (kv) {
+        if (!kv) return; var i = kv.indexOf('=');
+        var k = i < 0 ? kv : kv.slice(0, i); var v = i < 0 ? '' : kv.slice(i + 1);
+        try { p.push([decodeURIComponent(k), decodeURIComponent(v.replace(/\+/g, ' '))]); } catch (e) { p.push([k, v]); }
+      });
+    }
+    this._p = p;
+    this.get = function (k) { for (var i = 0; i < this._p.length; i++) if (this._p[i][0] === k) return this._p[i][1]; return null; };
+    this.getAll = function (k) { return this._p.filter(function (e) { return e[0] === k; }).map(function (e) { return e[1]; }); };
+    this.has = function (k) { return this.get(k) !== null; };
+    this.set = function (k, v) { this.delete(k); this._p.push([String(k), String(v)]); };
+    this.append = function (k, v) { this._p.push([String(k), String(v)]); };
+    this.delete = function (k) { this._p = this._p.filter(function (e) { return e[0] !== k; }); };
+    this.forEach = function (cb) { this._p.forEach(function (e) { cb(e[1], e[0]); }); };
+    this.keys = function () { return this._p.map(function (e) { return e[0]; }); };
+    this.values = function () { return this._p.map(function (e) { return e[1]; }); };
+    this.toString = function () { return this._p.map(function (e) { return encodeURIComponent(e[0]) + '=' + encodeURIComponent(e[1]); }).join('&'); };
+  };
+  W.URL = function (url, base) {
+    url = String(url);
+    if (base && url.indexOf('://') < 0) {
+      var b = String(base); var bi = b.indexOf('://');
+      if (url.charAt(0) === '/') { var s = b.indexOf('/', bi < 0 ? 0 : bi + 3); url = (s < 0 ? b : b.slice(0, s)) + url; }
+      else { url = b.replace(/[^/]*$/, '') + url; }
+    }
+    var m = /^([a-zA-Z][a-zA-Z0-9+.-]*:)?(?:\/\/([^/?#]*))?([^?#]*)(\?[^#]*)?(#.*)?$/.exec(url) || [];
+    this.href = url; this.protocol = m[1] || 'https:';
+    var host = m[2] || ''; this.host = host;
+    var hp = host.split(':'); this.hostname = hp[0] || ''; this.port = hp[1] || '';
+    this.pathname = m[3] || '/'; this.search = m[4] || ''; this.hash = m[5] || '';
+    this.origin = this.protocol + '//' + host; this.username = ''; this.password = '';
+    this.searchParams = new W.URLSearchParams(this.search);
+    this.toString = function () { return this.href; };
+  };
+  W.URL.createObjectURL = function () { return 'blob:null/0'; };
+  W.URL.revokeObjectURL = function () {};
+
+  // --- Blob / File / FormData / Headers ---
+  W.Blob = function (parts, opts) {
+    this.size = 0; this.type = (opts && opts.type) || '';
+    this.slice = function () { return new W.Blob([], opts); };
+    this.text = function () { return Promise.resolve(''); };
+    this.arrayBuffer = function () { return Promise.resolve(new ArrayBuffer(0)); };
+  };
+  W.File = function (parts, name, opts) { W.Blob.call(this, parts, opts); this.name = String(name); this.lastModified = 0; };
+  W.FormData = function () {
+    var d = [];
+    this.append = function (k, v) { d.push([String(k), v]); };
+    this.get = function (k) { for (var i = 0; i < d.length; i++) if (d[i][0] === k) return d[i][1]; return null; };
+    this.getAll = function (k) { return d.filter(function (e) { return e[0] === k; }).map(function (e) { return e[1]; }); };
+    this.has = function (k) { return this.get(k) !== null; };
+    this.set = function (k, v) { this.delete(k); d.push([String(k), v]); };
+    this.delete = function (k) { d = d.filter(function (e) { return e[0] !== k; }); };
+    this.forEach = function (cb) { d.forEach(function (e) { cb(e[1], e[0]); }); };
+  };
+  W.Headers = function (init) {
+    var m = {}; if (init) { for (var k in init) m[String(k).toLowerCase()] = init[k]; }
+    this.get = function (k) { return m[String(k).toLowerCase()] || null; };
+    this.set = function (k, v) { m[String(k).toLowerCase()] = v; };
+    this.has = function (k) { return String(k).toLowerCase() in m; };
+    this.append = function (k, v) { m[String(k).toLowerCase()] = v; };
+    this.delete = function (k) { delete m[String(k).toLowerCase()]; };
+    this.forEach = function (cb) { for (var k in m) cb(m[k], k); };
+  };
+
+  // --- Observers (construction succeeds; callbacks never fire) ---
+  function Observer() {
+    this.observe = function () {}; this.unobserve = function () {};
+    this.disconnect = function () {}; this.takeRecords = function () { return []; };
+  }
+  W.MutationObserver = Observer; W.ResizeObserver = Observer;
+  W.IntersectionObserver = Observer; W.PerformanceObserver = Observer;
+  W.IntersectionObserverEntry = function () {};
+
+  // --- Encoding ---
+  W.TextEncoder = function () {
+    this.encoding = 'utf-8';
+    this.encode = function (s) { s = String(s); var a = new Uint8Array(s.length); for (var i = 0; i < s.length; i++) a[i] = s.charCodeAt(i) & 255; return a; };
+  };
+  W.TextDecoder = function () {
+    this.decode = function (a) { if (!a) return ''; var u = a.buffer ? new Uint8Array(a.buffer) : new Uint8Array(a); var s = ''; for (var i = 0; i < u.length; i++) s += String.fromCharCode(u[i]); return s; };
+  };
+
+  // --- performance / crypto ---
+  W.performance = {
+    now: function () { return 0; }, timeOrigin: 0, mark: function () {}, measure: function () {},
+    clearMarks: function () {}, clearMeasures: function () {}, getEntriesByType: function () { return []; },
+    getEntriesByName: function () { return []; }, getEntries: function () { return []; }, timing: {}, navigation: { type: 0 }
+  };
+  W.crypto = W.crypto || {
+    getRandomValues: function (a) { for (var i = 0; i < a.length; i++) a[i] = (i * 2654435761) >>> 24; return a; },
+    randomUUID: function () { return '00000000-0000-4000-8000-000000000000'; }, subtle: {}
+  };
+
+  // --- network / worker stubs ---
+  W.XMLHttpRequest = function () {
+    this.open = function () {}; this.send = function () {}; this.setRequestHeader = function () {};
+    this.abort = function () {}; this.addEventListener = function () {}; this.removeEventListener = function () {};
+    this.getAllResponseHeaders = function () { return ''; }; this.getResponseHeader = function () { return null; };
+    this.readyState = 0; this.status = 0; this.responseText = ''; this.response = '';
+  };
+  W.WebSocket = function () { this.send = function () {}; this.close = function () {}; this.addEventListener = function () {}; this.removeEventListener = function () {}; this.readyState = 3; };
+  W.Worker = function () { this.postMessage = function () {}; this.terminate = function () {}; this.addEventListener = function () {}; };
+  W.AbortController = function () { this.signal = { aborted: false, addEventListener: function () {}, removeEventListener: function () {} }; this.abort = function () { this.signal.aborted = true; }; };
+  W.AbortSignal = { timeout: function () { return { aborted: false, addEventListener: function () {}, removeEventListener: function () {} }; }, abort: function () { return { aborted: true }; } };
+
+  // --- custom elements + DOM constructors (for instanceof / registration) ---
+  W.customElements = { define: function () {}, get: function () {}, whenDefined: function () { return Promise.resolve(); }, upgrade: function () {} };
+  W.Node = function () {}; W.HTMLElement = function () {}; W.HTMLDivElement = function () {};
+  W.HTMLDocument = function () {}; W.Document = function () {}; W.DocumentFragment = function () {};
+  W.Text = function () {}; W.Comment = function () {}; W.Window = function () {}; W.EventTarget = function () {};
+  W.DOMParser = function () { this.parseFromString = function () { return W.document; }; };
+  W.XMLSerializer = function () { this.serializeToString = function () { return ''; }; };
+  W.MessageChannel = function () { var port = { postMessage: function () {}, onmessage: null, addEventListener: function () {}, removeEventListener: function () {}, close: function () {}, start: function () {} }; this.port1 = port; this.port2 = port; };
+  W.queueMicrotask = W.queueMicrotask || function (fn) { Promise.resolve().then(fn); };
+  W.reportError = function () {};
+  if (W.navigator) {
+    W.navigator.serviceWorker = { register: function () { return Promise.reject(new Error('no sw')); }, addEventListener: function () {}, controller: null };
+    W.navigator.clipboard = { writeText: function () { return Promise.resolve(); }, readText: function () { return Promise.resolve(''); } };
+    W.navigator.geolocation = { getCurrentPosition: function () {}, watchPosition: function () {} };
+    W.navigator.permissions = { query: function () { return Promise.resolve({ state: 'denied', addEventListener: function () {} }); } };
+  }
+
+  W.__valor_fire_lifecycle = function () {
+    D.readyState = 'interactive';
+    var e1 = new W.Event('DOMContentLoaded'); e1.target = D; e1.currentTarget = D; fire(docL, 'DOMContentLoaded', e1);
+    D.readyState = 'complete';
+    var e2 = new W.Event('readystatechange'); e2.target = D; e2.currentTarget = D; fire(docL, 'readystatechange', e2);
+    var e3 = new W.Event('load'); e3.target = W; e3.currentTarget = W; fire(winL, 'load', e3);
+    var e4 = new W.Event('load'); e4.target = D; e4.currentTarget = D; fire(docL, 'load', e4);
+    var e5 = new W.Event('pageshow'); e5.target = W; e5.currentTarget = W; fire(winL, 'pageshow', e5);
+  };
+})();
+"#;

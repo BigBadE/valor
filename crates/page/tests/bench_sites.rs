@@ -232,6 +232,10 @@ fn run_site_isolated(url: &str, timeout: Duration) -> SiteResult {
     let url_owned = url.to_owned();
     std::thread::Builder::new()
         .name(format!("load:{url}"))
+        // V8 (with the `js` feature) needs a large native stack for deep JS call
+        // chains; the 2 MB default overflows on real-site bundles. A real browser
+        // runs JS on the main thread (8 MB+); match that generously here.
+        .stack_size(256 * 1024 * 1024)
         .spawn(move || {
             // If load_site panics, this send never happens and the sender drops,
             // which the receiver observes as a disconnect.

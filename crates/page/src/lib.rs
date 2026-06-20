@@ -15,6 +15,8 @@ use tokio::task::LocalSet;
 use url::Url;
 
 mod browser;
+#[cfg(feature = "js")]
+mod js_host;
 mod ua_stylesheet;
 
 use rewrite_net as net;
@@ -30,6 +32,19 @@ enum CssSource {
     /// chunks parses correctly (and so `@import` stays first in its own sheet).
     Inline { style_node: NodeId, text: String },
     /// An external stylesheet referenced by `<link rel="stylesheet">`.
+    External(Url),
+}
+
+/// A `<script>` source encountered during HTML parsing, in document order.
+/// Collected during parse regardless of the `js` feature (cheap); only executed
+/// when the feature is enabled (see `run_scripts_if_enabled`).
+#[cfg_attr(not(feature = "js"), allow(dead_code))]
+enum ScriptSource {
+    /// Inline JavaScript text from a `<script>` element without `src`. Like
+    /// `<style>`, a single element may deliver its text in several chunks;
+    /// consecutive chunks from the same element are merged.
+    Inline { script_node: NodeId, text: String },
+    /// An external script referenced by `<script src="...">`.
     External(Url),
 }
 
@@ -69,7 +84,21 @@ impl<'br> Page<'br> {
 
     /// Load HTML from a stream (no base URL: external resources are skipped).
     pub fn load_html(&self, html_stream: impl Stream<Item = String> + Send + 'static) {
-        self.run_load(html_stream, None);
+        let scripts = self.run_load(html_stream, None);
+        self.run_scripts_if_enabled(scripts, None);
+    }
+
+    /// Execute collected `<script>` sources via the JS engine, then re-finalize
+    /// layout so JS-created DOM is laid out. No-op unless the `js` feature is on.
+    #[cfg(not(feature = "js"))]
+    #[allow(clippy::unused_self)]
+    fn run_scripts_if_enabled(&self, _scripts: Vec<ScriptSource>, _base: Option<&Url>) {}
+
+    /// Execute collected `<script>` sources via the JS engine, then re-finalize
+    /// layout so JS-created DOM is laid out.
+    #[cfg(feature = "js")]
+    fn run_scripts_if_enabled(&self, scripts: Vec<ScriptSource>, base: Option<&Url>) {
+        js_host::execute_scripts(self, scripts, base);
     }
 
     /// Fetch an HTML document from a URL and load it, pulling in any external
@@ -93,7 +122,8 @@ impl<'br> Page<'br> {
     /// [`load_html`](Self::load_html) skips because it has no base URL).
     pub fn load_document(&self, html: String, base: Url) {
         let html_stream = stream::once(async move { html });
-        self.run_load(html_stream, Some(base));
+        let scripts = self.run_load(html_stream, Some(base.clone()));
+        self.run_scripts_if_enabled(scripts, Some(&base));
     }
 
     /// Core load pipeline: parse HTML, gather author CSS (inline `<style>` and,
@@ -103,7 +133,7 @@ impl<'br> Page<'br> {
         &self,
         html_stream: impl Stream<Item = String> + Send + 'static,
         base: Option<Url>,
-    ) {
+    ) -> Vec<ScriptSource> {
         let tree = self.tree.clone();
         let interner = self.tree.interner.clone();
         let css_interner = self.tree.interner.clone();
@@ -135,8 +165,11 @@ impl<'br> Page<'br> {
                     // Collect author CSS sources (inline + external) in the
                     // order they are encountered, preserving cascade order.
                     let css_sources: Arc<Mutex<Vec<CssSource>>> = Arc::new(Mutex::new(Vec::new()));
+                    let script_sources: Arc<Mutex<Vec<ScriptSource>>> =
+                        Arc::new(Mutex::new(Vec::new()));
 
                     let css_sources_cb = css_sources.clone();
+                    let script_sources_cb = script_sources.clone();
                     let base_cb = base.clone();
 
                     let mut parser = HtmlParser::new(
@@ -181,6 +214,34 @@ impl<'br> Page<'br> {
                                             .lock()
                                             .unwrap()
                                             .push(CssSource::External(url));
+                                    }
+
+                                    // Record external `<script src>` (when the
+                                    // script element is attached) and inline
+                                    // `<script>` text (when a text node is
+                                    // attached to a script without `src`), in
+                                    // document order, so they execute in order.
+                                    if let Some(url) = external_script_url(&tree, child, base_cb.as_ref())
+                                    {
+                                        script_sources_cb
+                                            .lock()
+                                            .unwrap()
+                                            .push(ScriptSource::External(url));
+                                    } else if is_executable_inline_script(&tree, parent) {
+                                        if let Some(text) = tree.text_content(child) {
+                                            let mut sources = script_sources_cb.lock().unwrap();
+                                            match sources.last_mut() {
+                                                Some(ScriptSource::Inline { script_node, text: buf })
+                                                    if *script_node == parent =>
+                                                {
+                                                    buf.push_str(text);
+                                                }
+                                                _ => sources.push(ScriptSource::Inline {
+                                                    script_node: parent,
+                                                    text: text.to_owned(),
+                                                }),
+                                            }
+                                        }
                                     }
 
                                     subs.notify_dom(DomBroadcast::CreateNode {
@@ -263,9 +324,11 @@ impl<'br> Page<'br> {
                     if total.as_secs() >= 1 {
                         report_timing(t0, t1, t2, t3, t4);
                     }
+
+                    std::mem::take(&mut *script_sources.lock().unwrap())
                 })
-                .await;
-        });
+                .await
+        })
     }
 
     /// Load and parse a CSS stylesheet from a stream.
@@ -385,5 +448,49 @@ fn stylesheet_link_url(tree: &DomTree, node: NodeId, base: Option<&Url>) -> Opti
     match base {
         Some(base_url) => net::resolve(base_url, &href).ok(),
         None => Url::parse(&href).ok(),
+    }
+}
+
+/// Whether a `<script>`'s `type` attribute denotes executable JavaScript. Absent,
+/// empty, or a classic/module JS MIME → yes; data/template types (e.g.
+/// `application/json`, `application/ld+json`, `text/template`) → no.
+fn is_executable_script_type(tree: &DomTree, node: NodeId) -> bool {
+    match tree.node_attribute(node, "type") {
+        None => true,
+        Some(raw) => {
+            let kind = raw.trim().to_ascii_lowercase();
+            kind.is_empty()
+                || kind == "module"
+                || kind == "text/javascript"
+                || kind == "application/javascript"
+                || kind == "text/ecmascript"
+                || kind == "application/ecmascript"
+        }
+    }
+}
+
+/// Whether `node` is an inline `<script>` (no `src`) whose text should execute.
+fn is_executable_inline_script(tree: &DomTree, node: NodeId) -> bool {
+    let Some(NodeData::Element { tag, .. }) = tree.get_node(node) else {
+        return false;
+    };
+    tree.interner.resolve(tag) == "script"
+        && tree.node_attribute(node, "src").is_none()
+        && is_executable_script_type(tree, node)
+}
+
+/// If `node` is an external `<script src="...">` of an executable type, return
+/// its resolved URL (relative to `base` when present).
+fn external_script_url(tree: &DomTree, node: NodeId, base: Option<&Url>) -> Option<Url> {
+    let NodeData::Element { tag, .. } = tree.get_node(node)? else {
+        return None;
+    };
+    if tree.interner.resolve(tag) != "script" || !is_executable_script_type(tree, node) {
+        return None;
+    }
+    let src = tree.node_attribute(node, "src")?;
+    match base {
+        Some(base_url) => net::resolve(base_url, &src).ok(),
+        None => Url::parse(&src).ok(),
     }
 }

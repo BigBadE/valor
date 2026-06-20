@@ -106,6 +106,13 @@ impl LayoutState {
     /// invalidates and re-resolves the affected nodes, so reads are pure
     /// cache lookups with no computation.
     pub fn get_node(&self, node: NodeId) -> ComputedBox {
+        // Ensure the dense cache covers every current tree node before resolving.
+        // JS can `createElement` detached nodes (which grow the tree but never
+        // broadcast a `CreateNode`, so the cache wasn't grown for them); a read
+        // that recurses into such a node would otherwise index an ungrown boxcar
+        // slot and panic. Growth is `&self`-safe and a no-op once at capacity.
+        self.ctx
+            .ensure_capacity(self.styler.tree().nodes.count());
         let vw = self.ctx.viewport_width;
         let vh = self.ctx.viewport_height;
         let query_ctx = make_ctx(&self.styler, &self.db, node, vw, vh);

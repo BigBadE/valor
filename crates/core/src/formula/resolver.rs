@@ -271,6 +271,36 @@ fn force_in_progress(key: Key) -> bool {
     FORCE_STACK.with(|fs| fs.borrow().iter().any(|f| f.key == key))
 }
 
+thread_local! {
+    /// Keys whose green-check (dependency revalidation) is in progress on this
+    /// thread. The compute path is guarded by [`FORCE_STACK`], but the
+    /// *validation* walk (`fetch`/`validate_batch` → `maybe_changed_at` → …) has
+    /// its own recursion: a cyclic dependency graph — which the compute path
+    /// tolerates by returning a stale value via [`force_in_progress`] yet still
+    /// *records* as a cyclic edge — would otherwise recurse here until the stack
+    /// overflows. Re-entering a key already on this stack means a cycle; the
+    /// re-entrant call returns without recursing (the outer validation settles
+    /// it), recovering with the cached value.
+    static VALIDATING: std::cell::RefCell<Vec<Key>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Whether `key`'s green-check is already in progress on this thread.
+fn validating(key: Key) -> bool {
+    VALIDATING.with(|stack| stack.borrow().iter().any(|&entry| entry == key))
+}
+
+/// Push `key` onto the validation stack for the duration of its green-check.
+fn push_validating(key: Key) {
+    VALIDATING.with(|stack| stack.borrow_mut().push(key));
+}
+
+/// Pop the most recent validation key.
+fn pop_validating() {
+    VALIDATING.with(|stack| {
+        stack.borrow_mut().pop();
+    });
+}
+
 /// Record a CSS property read on `node`, attributing it to the current force.
 /// Called from the `StylerAccess` implementation on every
 /// `get_property`/`get_css_property`. No-op when not inside a force.
@@ -1167,8 +1197,16 @@ impl ResolveContext {
                 return value;
             }
 
+            // Cycle guard: if this entry's green-check is already on the stack,
+            // its dependencies route back into it. Don't recurse — return the
+            // cached value; the outer validation settles the cycle.
+            if validating(key) {
+                return value;
+            }
+
             // Green check: reuse the cached value unless some dependency has
             // changed since we last verified this entry.
+            push_validating(key);
             let mut stale = false;
             for dep in deps.iter() {
                 if self.maybe_changed_at(*dep) > verified_at {
@@ -1176,6 +1214,7 @@ impl ResolveContext {
                     break;
                 }
             }
+            pop_validating();
             if !stale {
                 self.c_set_verified(key, cur);
                 return value;
@@ -1448,6 +1487,12 @@ impl ResolveContext {
             if verified_at == cur {
                 return;
             }
+            // Cycle guard for the validation walk (see `fetch`): a batch whose
+            // deps route back into it would recurse here without this.
+            if validating(bkey) {
+                return;
+            }
+            push_validating(bkey);
             let mut stale = false;
             for dep in deps.iter() {
                 if self.maybe_changed_at(*dep) > verified_at {
@@ -1455,6 +1500,7 @@ impl ResolveContext {
                     break;
                 }
             }
+            pop_validating();
             if !stale {
                 self.c_set_verified(bkey, cur);
                 return;
