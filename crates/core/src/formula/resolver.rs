@@ -235,6 +235,29 @@ fn white_space_no_wrap(styler: &dyn StylerAccess) -> bool {
     )
 }
 
+/// Whether an element's width is content-sized (shrink-to-fit) rather than
+/// derived from its containing block: floats, absolutely/fixed-positioned boxes,
+/// and inline-level atomic boxes (inline-block / inline-flex / inline-table).
+/// The containing-block walk stops at these to stay acyclic.
+fn is_content_sized_width(styler: &dyn StylerAccess) -> bool {
+    use lightningcss::properties::display::{Display, DisplayInside, DisplayOutside};
+    use lightningcss::properties::position::Position;
+    if styler.float_side().is_some() {
+        return true;
+    }
+    if let Some(Property::Position(Position::Absolute | Position::Fixed)) =
+        styler.get_css_property(&PropertyId::Position)
+    {
+        return true;
+    }
+    matches!(
+        styler.get_css_property(&PropertyId::Display),
+        Some(Property::Display(Display::Pair(pair)))
+            if matches!(pair.outside, DisplayOutside::Inline)
+                && !matches!(pair.inside, DisplayInside::Flow)
+    )
+}
+
 /// One in-progress force on the current thread: the entry being computed and
 /// the set of entries it has read so far. Becomes the entry's `deps`.
 struct ForceFrame {
@@ -1607,14 +1630,41 @@ impl ResolveContext {
 
     /// Compute the available inline width from the containing block.
     ///
-    /// Walks up from the node to find the nearest block-level ancestor
-    /// (the containing block per CSS 2.2 §10.1), then computes its
-    /// content width (explicit width minus padding and border).
-    /// Falls back to viewport width if no block ancestor is found.
+    /// Walks up the block-ancestor chain (CSS 2.2 §10.1). A block with an
+    /// explicit `width` is definite: its content width is `width − own
+    /// padding/border`, minus any insets accumulated from auto-width descendant
+    /// blocks (whose own content box = containing-block content − their
+    /// margin/border/padding). The walk bottoms out at the viewport.
+    ///
+    /// It reads only explicit `width` + box-model insets, never content /
+    /// max-content sizes, so it stays acyclic. A content-sized context
+    /// (float / inline-block / absolutely-positioned) is shrink-to-fit rather
+    /// than containing-block-sized, so the walk stops there and falls back to
+    /// the viewport (minus accumulated insets) to avoid a width↔content cycle.
     fn containing_block_width(&self, styler: &dyn StylerAccess) -> f32 {
+        let inset = |n: &dyn StylerAccess, include_margin: bool| {
+            let mut v = n
+                .get_property(&PropertyId::PaddingLeft)
+                .unwrap_or(Subpixel::ZERO)
+                + n.get_property(&PropertyId::PaddingRight)
+                    .unwrap_or(Subpixel::ZERO)
+                + n.get_property(&PropertyId::BorderLeftWidth)
+                    .unwrap_or(Subpixel::ZERO)
+                + n.get_property(&PropertyId::BorderRightWidth)
+                    .unwrap_or(Subpixel::ZERO);
+            if include_margin {
+                v = v
+                    + n.get_property(&PropertyId::MarginLeft)
+                        .unwrap_or(Subpixel::ZERO)
+                    + n.get_property(&PropertyId::MarginRight)
+                        .unwrap_or(Subpixel::ZERO);
+            }
+            v
+        };
+
         let mut current = styler.related(SingleRelationship::Parent);
+        let mut accumulated = Subpixel::ZERO;
         loop {
-            // Check if this ancestor has a Display property.
             let display = current.get_css_property(&PropertyId::Display);
             let is_block = match &display {
                 Some(Property::Display(display)) => {
@@ -1628,38 +1678,36 @@ impl ResolveContext {
                                 && matches!(pair.inside, DisplayInside::Flow)
                     )
                 }
-                // No Display property or non-Display property — treat as block.
                 _ => true,
             };
 
             if is_block {
-                let raw_width = current.get_property(&PropertyId::Width).unwrap_or_else(|| {
-                    // Fell back to the viewport: depend on it so a resize invalidates.
+                if let Some(width) = current.get_property(&PropertyId::Width) {
+                    // Definite width → containing-block content resolved.
+                    return (width - inset(current.as_ref(), false) - accumulated)
+                        .max(Subpixel::ZERO)
+                        .to_f32();
+                }
+                // Auto-width block. If it is content-sized (shrink-to-fit), stop:
+                // its width depends on content, which we must not resolve here.
+                if is_content_sized_width(current.as_ref()) {
                     record_dep((NodeId::ROOT, VIEWPORT_W_SENTINEL));
-                    Subpixel::from_px(self.viewport_width as i32)
-                });
-                let padding_left = current
-                    .get_property(&PropertyId::PaddingLeft)
-                    .unwrap_or(Subpixel::ZERO);
-                let padding_right = current
-                    .get_property(&PropertyId::PaddingRight)
-                    .unwrap_or(Subpixel::ZERO);
-                let border_left = current
-                    .get_property(&PropertyId::BorderLeftWidth)
-                    .unwrap_or(Subpixel::ZERO);
-                let border_right = current
-                    .get_property(&PropertyId::BorderRightWidth)
-                    .unwrap_or(Subpixel::ZERO);
-                return (raw_width - padding_left - padding_right - border_left - border_right)
-                    .max(Subpixel::ZERO)
-                    .to_f32();
+                    return (Subpixel::from_px(self.viewport_width as i32) - accumulated)
+                        .max(Subpixel::ZERO)
+                        .to_f32();
+                }
+                // Normal auto-width block: its content box is the containing
+                // block's content minus its own margin/border/padding. Accumulate
+                // and keep walking up to the definite ancestor.
+                accumulated += inset(current.as_ref(), true);
             }
 
             let parent = current.related(SingleRelationship::Parent);
             if parent.node_id() == current.node_id() {
-                // Reached the root without finding a block ancestor.
                 record_dep((NodeId::ROOT, VIEWPORT_W_SENTINEL));
-                return self.viewport_width as f32;
+                return (Subpixel::from_px(self.viewport_width as i32) - accumulated)
+                    .max(Subpixel::ZERO)
+                    .to_f32();
             }
             current = parent;
         }

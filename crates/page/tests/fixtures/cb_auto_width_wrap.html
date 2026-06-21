@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Auto-width block wraps at containing-block content width</title>
+  <style>
+    .outer { width: 160px; padding: 0 20px; font: 16px monospace; }
+    /* .inner is auto-width: its content width = outer content (160) − its own
+       padding (10+10) = 140, so the text must wrap at 140, not the viewport. */
+    .inner { padding: 0 10px; }
+  </style>
+</head>
+<body>
+  <div class="outer">
+    <div class="inner"><p class="t">aaaa bbbb cccc dddd eeee ffff gggg</p></div>
+  </div>
+</body>
+</html>
