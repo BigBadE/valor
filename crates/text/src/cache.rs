@@ -62,6 +62,13 @@ pub struct MeasureKey {
     pub font_size_bits: u32,
     /// Available width: `Some(bits)` for wrapped, `None` for unwrapped.
     pub max_width_bits: Option<u32>,
+    /// CSS `line-height` override in px as raw `f32` bits, or `None` for the
+    /// font-natural line height. Part of the key so a `line-height` change
+    /// (or its absence) is never served a stale measurement.
+    pub line_height_bits: Option<u32>,
+    /// CSS `letter-spacing` in EM as raw `f32` bits (`0.0` = none). Affects the
+    /// measured advance, so it's part of the key.
+    pub letter_spacing_bits: u32,
 }
 
 /// Cached measurement result. Small and `Copy`, stored by value.
@@ -75,6 +82,10 @@ pub struct CachedMetrics {
     pub ascent: f32,
     /// Descent below baseline in pixels.
     pub descent: f32,
+    /// Single line-box height in pixels (the used `line-height`).
+    pub line_height: f32,
+    /// x-height in pixels (for `vertical-align: middle`).
+    pub x_height: f32,
 }
 
 /// The process-wide measurement cache, lazily initialized.

@@ -18,7 +18,10 @@ mod charset;
 
 use anyhow::{Context as _, Result, anyhow};
 use reqwest::Client;
-use reqwest::header::{ACCEPT, CONTENT_TYPE};
+use reqwest::header::{
+    ACCEPT, ACCEPT_LANGUAGE, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue,
+    UPGRADE_INSECURE_REQUESTS,
+};
 use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::fs::read as read_file;
@@ -37,16 +40,47 @@ AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 const ACCEPT_VALUE: &str =
     "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8";
 
+/// Request headers a real Chrome sends on every request.
+///
+/// These don't vary by fetch destination, so they're safe as client-wide
+/// defaults — unlike the navigation-vs-subresource–specific `Sec-Fetch-*` set,
+/// which is deliberately omitted. Advertising a language and the UA client
+/// hints makes the spoofed Chrome `User-Agent` consistent with what a genuine
+/// Chrome request carries, getting past header-consistency bot checks that a UA
+/// string alone does not.
+fn default_browser_headers() -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
+    headers.insert(UPGRADE_INSECURE_REQUESTS, HeaderValue::from_static("1"));
+    headers.insert(
+        HeaderName::from_static("sec-ch-ua"),
+        HeaderValue::from_static(
+            "\"Chromium\";v=\"126\", \"Google Chrome\";v=\"126\", \"Not;A=Brand\";v=\"24\"",
+        ),
+    );
+    headers.insert(
+        HeaderName::from_static("sec-ch-ua-mobile"),
+        HeaderValue::from_static("?0"),
+    );
+    headers.insert(
+        HeaderName::from_static("sec-ch-ua-platform"),
+        HeaderValue::from_static("\"macOS\""),
+    );
+    headers
+}
+
 /// Shared HTTP client, built once on first use.
 ///
-/// Carries a real-browser `User-Agent`, transparent response decompression, a
-/// cookie jar (some sites redirect-loop without one), redirect following, and a
-/// request timeout so a hung server can't stall a benchmark run forever.
+/// Carries a real-browser `User-Agent`, language + UA-client-hint headers,
+/// transparent response decompression, a cookie jar (some sites redirect-loop
+/// without one), redirect following, and a request timeout so a hung server
+/// can't stall a benchmark run forever.
 fn client() -> &'static Client {
     static CLIENT: OnceLock<Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         Client::builder()
             .user_agent(USER_AGENT)
+            .default_headers(default_browser_headers())
             .cookie_store(true)
             .timeout(Duration::from_secs(30))
             .build()

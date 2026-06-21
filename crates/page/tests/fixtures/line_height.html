@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>line-height: line box vs glyph box</title>
+  <style>
+    /* The block's line box is line-height (40); the text run's own box is the
+       glyph height, sitting half-leading below the line-box top. Regression: the
+       text run took the whole line height at y=0 (no half-leading). */
+    body { margin: 0; font: 16px monospace; }
+    .lh { line-height: 40px; }
+  </style>
+</head>
+<body><div class="lh">Hi</div></body>
+</html>

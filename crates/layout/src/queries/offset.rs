@@ -93,6 +93,22 @@ fn is_positioned(styler: &dyn StylerAccess) -> bool {
 ///
 /// For root-level nodes (no parent display), returns constant 0.
 pub fn offset_query(styler: &dyn StylerAccess, axis: Axis) -> Option<&'static Formula> {
+    // A `transform: translate(...)` shifts the element (and its whole subtree,
+    // since descendants resolve relative to this offset) without affecting flow.
+    // Add it on top of the positioned/flow offset. Other transform functions
+    // (scale/rotate/matrix) aren't reflected in the box rect here.
+    if has_transform_translate(styler) {
+        return Some(match axis {
+            Axis::Horizontal => compute!(offset_with_translate_h),
+            Axis::Vertical => compute!(offset_with_translate_v),
+        });
+    }
+    positioned_offset(styler, axis)
+}
+
+/// The element's offset from its position scheme (static/relative/abs/fixed/
+/// sticky), before any `transform`.
+fn positioned_offset(styler: &dyn StylerAccess, axis: Axis) -> Option<&'static Formula> {
     let pos = position_of(styler);
 
     match pos {
@@ -101,6 +117,85 @@ pub fn offset_query(styler: &dyn StylerAccess, axis: Axis) -> Option<&'static Fo
         Position::Relative => Some(relative_offset(styler, axis)),
         Position::Sticky(_) => sticky_offset(styler, axis),
         _ => static_offset(styler, axis),
+    }
+}
+
+fn offset_with_translate_h(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut dyn FnMut(&'static Formula, NodeId, &dyn StylerAccess) -> Option<Subpixel>,
+) -> Option<Subpixel> {
+    let base = positioned_offset(styler, Axis::Horizontal).and_then(|f| resolve(f, node, styler))?;
+    Some(base + transform_translate(node, styler, resolve, Axis::Horizontal))
+}
+
+fn offset_with_translate_v(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut dyn FnMut(&'static Formula, NodeId, &dyn StylerAccess) -> Option<Subpixel>,
+) -> Option<Subpixel> {
+    let base = positioned_offset(styler, Axis::Vertical).and_then(|f| resolve(f, node, styler))?;
+    Some(base + transform_translate(node, styler, resolve, Axis::Vertical))
+}
+
+/// True if `transform` contains a translate component.
+fn has_transform_translate(styler: &dyn StylerAccess) -> bool {
+    use lightningcss::properties::transform::Transform;
+    matches!(
+        styler.get_css_property(&PropertyId::Transform(lightningcss::vendor_prefix::VendorPrefix::None)),
+        Some(Property::Transform(list, _))
+            if list.0.iter().any(|t| matches!(t,
+                Transform::Translate(..) | Transform::TranslateX(_) | Transform::TranslateY(_)))
+    )
+}
+
+/// Total `translate` offset along `axis` in px. Percentages resolve against the
+/// element's own border-box size along that axis (CSS Transforms §2).
+fn transform_translate(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut dyn FnMut(&'static Formula, NodeId, &dyn StylerAccess) -> Option<Subpixel>,
+    axis: Axis,
+) -> Subpixel {
+    use lightningcss::properties::transform::Transform;
+    let Some(Property::Transform(list, _)) = styler.get_css_property(&PropertyId::Transform(
+        lightningcss::vendor_prefix::VendorPrefix::None,
+    )) else {
+        return Subpixel::ZERO;
+    };
+    let own = super::size::size_query(styler, axis)
+        .and_then(|f| resolve(f, node, styler))
+        .unwrap_or(Subpixel::ZERO)
+        .to_f32();
+    let mut total = 0.0f32;
+    for t in &list.0 {
+        let comp = match (axis, t) {
+            (Axis::Horizontal, Transform::Translate(x, _) | Transform::TranslateX(x)) => Some(x),
+            (Axis::Vertical, Transform::Translate(_, y) | Transform::TranslateY(y)) => Some(y),
+            _ => None,
+        };
+        if let Some(lp) = comp {
+            total += length_percentage_px(lp, own);
+        }
+    }
+    Subpixel::from_f32(total)
+}
+
+/// Resolve a `LengthPercentage` to px given the reference length (for `%`).
+fn length_percentage_px(
+    lp: &lightningcss::values::length::LengthPercentage,
+    reference: f32,
+) -> f32 {
+    use lightningcss::values::length::{Length, LengthValue};
+    use lightningcss::values::percentage::DimensionPercentage;
+    match lp {
+        DimensionPercentage::Dimension(LengthValue::Px(px)) => *px,
+        DimensionPercentage::Percentage(p) => reference * p.0,
+        // Non-px units / calc on transforms are uncommon; treat as 0.
+        DimensionPercentage::Dimension(_) | DimensionPercentage::Calc(_) => {
+            let _ = Length::Value(LengthValue::Px(0.0));
+            0.0
+        }
     }
 }
 
@@ -252,20 +347,38 @@ fn absolute_offset(styler: &dyn StylerAccess, axis: Axis) -> &'static Formula {
     }
 
     if is_positioned(parent.as_ref()) {
-        // Parent is the containing block
+        // Parent is the containing block. Anchor by the leading inset
+        // (left/top) when it's definite; otherwise, if the trailing inset
+        // (right/bottom) is definite, anchor from that edge.
         return match axis {
-            Axis::Horizontal => add!(
-                related!(Parent, offset_query, Axis::Horizontal),
-                related_val!(Parent, css_prop!(PaddingLeft)),
-                related_val!(Parent, css_prop!(BorderLeftWidth)),
-                css_prop!(Left),
-            ),
-            Axis::Vertical => add!(
-                related!(Parent, offset_query, Axis::Vertical),
-                related_val!(Parent, css_prop!(PaddingTop)),
-                related_val!(Parent, css_prop!(BorderTopWidth)),
-                css_prop!(Top),
-            ),
+            Axis::Horizontal => {
+                if !inset_is_definite(styler, &PropertyId::Left)
+                    && inset_is_definite(styler, &PropertyId::Right)
+                {
+                    compute!(abs_offset_trailing_h)
+                } else {
+                    add!(
+                        related!(Parent, offset_query, Axis::Horizontal),
+                        related_val!(Parent, css_prop!(PaddingLeft)),
+                        related_val!(Parent, css_prop!(BorderLeftWidth)),
+                        css_prop!(Left),
+                    )
+                }
+            }
+            Axis::Vertical => {
+                if !inset_is_definite(styler, &PropertyId::Top)
+                    && inset_is_definite(styler, &PropertyId::Bottom)
+                {
+                    compute!(abs_offset_trailing_v)
+                } else {
+                    add!(
+                        related!(Parent, offset_query, Axis::Vertical),
+                        related_val!(Parent, css_prop!(PaddingTop)),
+                        related_val!(Parent, css_prop!(BorderTopWidth)),
+                        css_prop!(Top),
+                    )
+                }
+            }
         };
     }
 
@@ -290,17 +403,180 @@ fn absolute_offset(styler: &dyn StylerAccess, axis: Axis) -> &'static Formula {
     }
 }
 
+/// True if an inset (`top`/`right`/`bottom`/`left`) is a definite length or
+/// percentage (not `auto`/absent) — i.e. it actually anchors that edge.
+fn inset_is_definite(styler: &dyn StylerAccess, prop_id: &PropertyId<'static>) -> bool {
+    use lightningcss::values::length::LengthPercentageOrAuto::LengthPercentage as LP;
+    matches!(
+        styler.get_css_property(prop_id),
+        Some(
+            Property::Left(LP(_))
+                | Property::Right(LP(_))
+                | Property::Top(LP(_))
+                | Property::Bottom(LP(_))
+        )
+    )
+}
+
+/// Horizontal offset of a `right`-anchored absolutely-positioned box (no
+/// definite `left`): x = parent content-right edge − `right` − own border-box
+/// width.
+fn abs_offset_trailing_h(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut dyn FnMut(&'static Formula, NodeId, &dyn StylerAccess) -> Option<Subpixel>,
+) -> Option<Subpixel> {
+    let parent = styler.related(SingleRelationship::Parent);
+    let p = parent.as_ref();
+    let pid = parent.node_id();
+    let parent_x = offset_query(p, Axis::Horizontal)
+        .and_then(|f| resolve(f, pid, p))
+        .unwrap_or(Subpixel::ZERO);
+    let parent_w = super::size::size_query(p, Axis::Horizontal)
+        .and_then(|f| resolve(f, pid, p))
+        .unwrap_or(Subpixel::ZERO);
+    let ppr = resolve(css_prop!(PaddingRight), pid, p).unwrap_or(Subpixel::ZERO);
+    let pbr = resolve(css_prop!(BorderRightWidth), pid, p).unwrap_or(Subpixel::ZERO);
+    let elem_w = super::size::size_query(styler, Axis::Horizontal)
+        .and_then(|f| resolve(f, node, styler))
+        .unwrap_or(Subpixel::ZERO);
+    let right = resolve(css_prop!(Right), node, styler).unwrap_or(Subpixel::ZERO);
+    Some(parent_x + parent_w - ppr - pbr - elem_w - right)
+}
+
+/// Vertical offset of a `bottom`-anchored absolutely-positioned box (no definite
+/// `top`): y = parent content-bottom edge − `bottom` − own border-box height.
+fn abs_offset_trailing_v(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut dyn FnMut(&'static Formula, NodeId, &dyn StylerAccess) -> Option<Subpixel>,
+) -> Option<Subpixel> {
+    let parent = styler.related(SingleRelationship::Parent);
+    let p = parent.as_ref();
+    let pid = parent.node_id();
+    let parent_y = offset_query(p, Axis::Vertical)
+        .and_then(|f| resolve(f, pid, p))
+        .unwrap_or(Subpixel::ZERO);
+    let parent_h = super::size::size_query(p, Axis::Vertical)
+        .and_then(|f| resolve(f, pid, p))
+        .unwrap_or(Subpixel::ZERO);
+    let ppb = resolve(css_prop!(PaddingBottom), pid, p).unwrap_or(Subpixel::ZERO);
+    let pbb = resolve(css_prop!(BorderBottomWidth), pid, p).unwrap_or(Subpixel::ZERO);
+    let elem_h = super::size::size_query(styler, Axis::Vertical)
+        .and_then(|f| resolve(f, node, styler))
+        .unwrap_or(Subpixel::ZERO);
+    let bottom = resolve(css_prop!(Bottom), node, styler).unwrap_or(Subpixel::ZERO);
+    Some(parent_y + parent_h - ppb - pbb - elem_h - bottom)
+}
+
 /// Local offset for an inline child within a block parent.
 ///
-/// Inline children flow horizontally: x = sum of previous siblings' widths,
-/// y = 0 (single-line simplification).
+/// Inline children flow horizontally: x = `text-align` shift + sum of previous
+/// siblings' widths; y = 0 (single-line simplification).
 fn inline_child_offset(axis: Axis) -> &'static Formula {
     match axis {
-        Axis::Horizontal => {
-            aggregate!(Sum, PrevSiblings, super::size::size_query, Axis::Horizontal)
-        }
+        Axis::Horizontal => compute!(inline_child_offset_h),
         Axis::Vertical => constant!(Subpixel::ZERO),
     }
+}
+
+/// `text-align` shift factor for inline content: 0 (start/left/justify), 0.5
+/// (center), 1.0 (end/right). `text-align` inherits, so a node carries its
+/// block's value. Returns `0.0` when absent (the default is start = left).
+fn text_align_factor(styler: &dyn StylerAccess) -> f32 {
+    use lightningcss::properties::text::TextAlign;
+    match styler.get_css_property(&PropertyId::TextAlign) {
+        Some(Property::TextAlign(TextAlign::Center)) => 0.5,
+        Some(Property::TextAlign(TextAlign::Right | TextAlign::End)) => 1.0,
+        _ => 0.0,
+    }
+}
+
+/// Whether `styler`'s immediately-preceding sibling is inline-level (a plain
+/// inline element or an inline-block), meaning this node shares its line and
+/// must advance past it. Returns `false` for a first child (no prev sibling).
+fn follows_inline_level_sibling(styler: &dyn StylerAccess) -> bool {
+    let prev = styler.related(SingleRelationship::PrevSibling);
+    if prev.node_id() == styler.node_id() {
+        return false;
+    }
+    super::is_inline_block(prev.as_ref())
+        || matches!(
+            super::DisplayType::of_element(prev.as_ref()),
+            Some(DisplayType::Inline)
+        )
+}
+
+/// Horizontal local offset of an inline-level child = `text-align` shift + sum
+/// of previous siblings' inline widths. The shift is `factor × free space`,
+/// where free space is the parent content width minus the line's total inline
+/// width (single-line approximation). Left/start (`factor == 0`) keeps the plain
+/// prefix sum, so default-aligned content is unchanged.
+fn inline_child_offset_h(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut dyn FnMut(&'static Formula, NodeId, &dyn StylerAccess) -> Option<Subpixel>,
+) -> Option<Subpixel> {
+    let prev = resolve(
+        aggregate!(Sum, PrevSiblings, super::size::size_query, Axis::Horizontal),
+        node,
+        styler,
+    )
+    .unwrap_or(Subpixel::ZERO);
+
+    let indent = super::block::first_line_indent_px(node, styler, resolve);
+
+    let factor = text_align_factor(styler);
+    if factor == 0.0 {
+        return Some(prev + indent);
+    }
+
+    // Line width = prev + self + following siblings (the inline content total).
+    let self_w = super::size::size_query(styler, Axis::Horizontal)
+        .and_then(|f| resolve(f, node, styler))
+        .unwrap_or(Subpixel::ZERO);
+    let next = resolve(
+        aggregate!(Sum, NextSiblings, super::size::size_query, Axis::Horizontal),
+        node,
+        styler,
+    )
+    .unwrap_or(Subpixel::ZERO);
+    let line = prev + self_w + next;
+
+    // Parent content width.
+    let parent = styler.related(SingleRelationship::Parent);
+    let p = parent.as_ref();
+    let pid = parent.node_id();
+    let pw = super::size::size_query(p, Axis::Horizontal)
+        .and_then(|f| resolve(f, pid, p))
+        .unwrap_or(Subpixel::ZERO);
+    let pl = resolve(css_prop!(PaddingLeft), pid, p).unwrap_or(Subpixel::ZERO);
+    let pr = resolve(css_prop!(PaddingRight), pid, p).unwrap_or(Subpixel::ZERO);
+    let bl = resolve(css_prop!(BorderLeftWidth), pid, p).unwrap_or(Subpixel::ZERO);
+    let br = resolve(css_prop!(BorderRightWidth), pid, p).unwrap_or(Subpixel::ZERO);
+    let content_w = pw - pl - pr - bl - br;
+
+    let free = (content_w - line).max(Subpixel::ZERO);
+    let shift = Subpixel::from_f32(free.to_f32() * factor);
+    Some(shift + prev + indent)
+}
+
+/// Vertical offset of a text run whose `line-height` exceeds its glyph box: the
+/// run's normal-flow position plus the half-leading that centers it in the line
+/// box. (`size_query` returns the glyph height for such a run, so this offset
+/// keeps it vertically centered within the taller line.)
+fn text_offset_v_half_leading(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut dyn FnMut(&'static Formula, NodeId, &dyn StylerAccess) -> Option<Subpixel>,
+) -> Option<Subpixel> {
+    let base = resolve(
+        super::block::block_offset(styler, Axis::Vertical),
+        node,
+        styler,
+    )?;
+    let lead = resolve(half_leading!(), node, styler).unwrap_or(Subpixel::ZERO);
+    Some(base + lead)
 }
 
 /// Local offset within parent's content area, based on parent's layout mode.
@@ -321,6 +597,31 @@ fn local_offset_query(styler: &dyn StylerAccess, axis: Axis) -> Option<&'static 
     let parent = styler.related(SingleRelationship::Parent);
     let parent_display = DisplayType::of(parent.as_ref())?;
 
+    // Inline formatting context with an atomic inline on the line (checked before
+    // the inline-block routing below, which would otherwise claim both axes): an
+    // inline-level item — text, inline, or inline-block — is laid out by the
+    // baseline line-box model. Vertically it sits at `Σ prev-lines + lineBaseline
+    // − ownAscent` (baseline-aligned, wrapped lines stacked); horizontally it is
+    // the prefix sum of *same-line* previous siblings' widths (so wrapped items
+    // restart at x = 0 on their line).
+    if matches!(parent_display, DisplayType::Block)
+        && (styler.is_intrinsic()
+            || super::is_inline_block(styler)
+            || matches!(DisplayType::of_element(styler), Some(DisplayType::Inline)))
+        && super::block::block_has_atomic_inline(parent.as_ref())
+    {
+        match axis {
+            Axis::Vertical => return Some(super::block::inline_baseline_offset_v()),
+            // Default (left/start) alignment uses the wrap-aware same-line prefix
+            // sum. A non-default `text-align` falls through to the alignment path
+            // below (which shifts by the free space).
+            Axis::Horizontal if text_align_factor(styler) == 0.0 => {
+                return Some(super::block::inline_item_x_offset());
+            }
+            Axis::Horizontal => {}
+        }
+    }
+
     // Inline parent containing block children: the inline acts as a block
     // container, so children use block stacking (CSS 2.2 §9.2.1.1).
     if matches!(parent_display, DisplayType::Inline)
@@ -333,11 +634,39 @@ fn local_offset_query(styler: &dyn StylerAccess, axis: Axis) -> Option<&'static 
     // If the inline contains block children, it's treated as block-level
     // and uses block offset instead of inline flow (CSS 2.2 §9.2.1.1).
     if matches!(parent_display, DisplayType::Block) && !styler.is_intrinsic() {
-        if let Some(DisplayType::Inline) = DisplayType::of_element(styler) {
-            if !super::inline_contains_block(styler) {
-                return Some(inline_child_offset(axis));
-            }
+        // Inline-level children of a block flow horizontally: a plain inline that
+        // doesn't wrap a block, OR an inline-block (which `DisplayType` folds to
+        // Block but is inline-level for flow — it lines up with its siblings).
+        let inline_flow = matches!(DisplayType::of_element(styler), Some(DisplayType::Inline))
+            && !super::inline_contains_block(styler);
+        if inline_flow || super::is_inline_block(styler) {
+            return Some(inline_child_offset(axis));
         }
+    }
+
+    // Intrinsic text in a block, routed through inline flow (prefix-sum of
+    // previous siblings' widths) when either:
+    //   * `text-align` is non-default (centered/right text shifts), or
+    //   * the text follows an inline-level sibling (e.g. an inline-block), so it
+    //     must advance past it on the same line rather than sitting at x=0.
+    // A lone / first text run has no previous siblings, so the prefix sum is 0 —
+    // identical to `block_offset` — keeping the common case unchanged.
+    if axis == Axis::Horizontal
+        && styler.is_intrinsic()
+        && matches!(parent_display, DisplayType::Block)
+        && (text_align_factor(styler) != 0.0 || follows_inline_level_sibling(styler))
+    {
+        return Some(inline_child_offset(Axis::Horizontal));
+    }
+
+    // A text run whose `line-height` exceeds its glyph box sits half-leading
+    // below the line-box top (so the text is vertically centered in the line).
+    // `size_query` returns the glyph height for such a run; offset it to match.
+    if axis == Axis::Vertical
+        && styler.is_intrinsic()
+        && super::has_explicit_line_height(styler)
+    {
+        return Some(compute!(text_offset_v_half_leading));
     }
 
     parent_display.offset(styler, axis)

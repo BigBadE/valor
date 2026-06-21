@@ -75,10 +75,14 @@ impl NodeStylerContext {
                 _ => false,
             });
 
-        // Only trim when the text is the sole visible content in the
-        // block — no adjacent inline siblings share the line.
-        let sole_content = !has_prev_content && !has_next_content;
-        (sole_content, sole_content)
+        // Leading whitespace is stripped when nothing renders before this run in
+        // the block (it starts the first line); trailing whitespace when nothing
+        // renders after. The two boundaries are independent — a run that starts
+        // the block but is followed by an inline sibling still strips its leading
+        // whitespace while keeping the trailing inter-word space. (Conflating them
+        // left a spurious leading space on a block's first text run whenever an
+        // inline sibling followed — visible once adjacent text nodes coalesce.)
+        (!has_prev_content, !has_next_content)
     }
 }
 
@@ -347,12 +351,42 @@ impl StylerAccess for NodeStylerContext {
         self.styler.tree().node_attribute(self.node, name)
     }
 
+    fn tag_name(&self) -> Option<Box<str>> {
+        match self.styler.tree().get_node(self.node) {
+            Some(rewrite_html::NodeData::Element { tag, .. }) => {
+                Some(self.styler.tree().interner.resolve(tag).into())
+            }
+            _ => None,
+        }
+    }
+
+    fn forces_line_break_after(&self) -> bool {
+        matches!(
+            self.styler.tree().get_node(self.node),
+            Some(rewrite_html::NodeData::Element { tag, .. })
+                if self.styler.tree().interner.resolve(tag).eq_ignore_ascii_case("br")
+        )
+    }
+
     fn is_last_element_child(&self) -> bool {
         self.styler.tree().is_last_element_child(self.node)
     }
 
     fn text_content(&self) -> Option<String> {
         let text = self.styler.tree().text_content(self.node)?;
+        // CSS Text 3 §4.1.1: `white-space: pre`/`pre-wrap` preserve all
+        // whitespace, including newlines (which become forced line breaks) — no
+        // collapsing. `white-space` is inherited from the block (e.g. `<pre>`);
+        // read it from the parent, since a text node carries no cascade of its
+        // own.
+        let parent = self.related(SingleRelationship::Parent);
+        if let Some(Property::WhiteSpace(
+            lightningcss::properties::text::WhiteSpace::Pre
+            | lightningcss::properties::text::WhiteSpace::PreWrap,
+        )) = parent.get_css_property(&PropertyId::WhiteSpace)
+        {
+            return Some(text.to_string());
+        }
         if text.trim().is_empty() {
             return None;
         }
@@ -384,6 +418,25 @@ impl StylerAccess for NodeStylerContext {
             .unwrap_or(Subpixel::from_px(16))
             .to_f32();
 
+        // CSS `line-height` overrides the font's natural line box height (and
+        // hence a single-line element's content height). Inherited, so record
+        // the read on this node — a change here or on an ancestor reflows.
+        rewrite_core::record_css_read(self.node, &PropertyId::LineHeight);
+        let line_height_override = match self.db.get_property(self.node, &PropertyId::LineHeight) {
+            Some(Property::LineHeight(lh)) => css_line_height_px(&lh, font_size, self),
+            _ => None,
+        };
+
+        // CSS `letter-spacing` (inherited) widens text by adding tracking after
+        // each glyph. cosmic-text applies it during shaping (so wrapping is
+        // correct too) but expects the value in EM, hence px / font-size.
+        rewrite_core::record_css_read(self.node, &PropertyId::LetterSpacing);
+        let letter_spacing_em = css_letter_spacing_px(
+            self.db.get_property(self.node, &PropertyId::LetterSpacing).as_ref(),
+            self,
+        )
+        .map_or(0.0, |px| if font_size > 0.0 { px / font_size } else { 0.0 });
+
         // Build the memoization key from every input that affects the
         // measured value: the text, the three font properties (stringified
         // via ToCss so complex family/weight/style values are captured by
@@ -398,6 +451,8 @@ impl StylerAccess for NodeStylerContext {
             style: font_property_css(font_style.as_ref()),
             font_size_bits: font_size.to_bits(),
             max_width_bits: max_width.map(f32::to_bits),
+            line_height_bits: line_height_override.map(f32::to_bits),
+            letter_spacing_bits: letter_spacing_em.to_bits(),
         };
 
         // CRITICAL ORDERING: check the cache BEFORE taking the global
@@ -409,6 +464,8 @@ impl StylerAccess for NodeStylerContext {
                 height: cached.height,
                 ascent: cached.ascent,
                 descent: cached.descent,
+                line_height: cached.line_height,
+                x_height: cached.x_height,
             });
         }
 
@@ -417,6 +474,11 @@ impl StylerAccess for NodeStylerContext {
             font_weight.as_ref(),
             font_style.as_ref(),
         );
+        let attrs = if letter_spacing_em != 0.0 {
+            attrs.letter_spacing(letter_spacing_em)
+        } else {
+            attrs
+        };
 
         // Cache miss: lock the font system, measure, then insert.
         let font_sys = rewrite_text::get_font_system();
@@ -429,20 +491,32 @@ impl StylerAccess for NodeStylerContext {
                 &attrs,
                 font_size,
                 max_w,
+                line_height_override,
             );
             rewrite_text::CachedMetrics {
                 width: wrapped.max_line_width,
                 height: wrapped.total_height,
                 ascent: wrapped.ascent,
                 descent: wrapped.descent,
+                line_height: wrapped.line_height,
+                x_height: wrapped.x_height,
             }
         } else {
-            let m = rewrite_text::measure_text(&mut font_sys_guard, text, &attrs, font_size);
+            let m = rewrite_text::measure_text(
+                &mut font_sys_guard,
+                text,
+                &attrs,
+                font_size,
+                line_height_override,
+            );
             rewrite_text::CachedMetrics {
                 width: m.width,
                 height: m.height,
                 ascent: m.ascent,
                 descent: m.descent,
+                // Single line: the line-box height is the measured height.
+                line_height: m.height,
+                x_height: m.x_height,
             }
         };
         drop(font_sys_guard);
@@ -454,6 +528,8 @@ impl StylerAccess for NodeStylerContext {
             height: metrics.height,
             ascent: metrics.ascent,
             descent: metrics.descent,
+            line_height: metrics.line_height,
+            x_height: metrics.x_height,
         })
     }
 }
@@ -506,6 +582,65 @@ fn resolve_percentage_height(pct: f32, styler: &dyn StylerAccess) -> Option<Subp
     Some(Subpixel::from_f32(cb_height.to_f32() * pct))
 }
 
+/// Which axis a `calc()` leaf percentage resolves against.
+#[derive(Clone, Copy)]
+enum CalcAxis {
+    Width,
+    Height,
+}
+
+/// Evaluate a `calc()`/`min()`/`max()`/`clamp()` length-percentage expression to
+/// pixels. lightningcss constant-folds calc that reduces to a single value at
+/// parse time, so only expressions with runtime-dependent terms (viewport units,
+/// percentages) reach here as `Calc`. Returns `None` for the rarer math
+/// functions (`round`/`mod`/trig/…) so the caller falls back gracefully.
+fn eval_calc(
+    calc: &lightningcss::values::calc::Calc<
+        lightningcss::values::percentage::DimensionPercentage<
+            lightningcss::values::length::LengthValue,
+        >,
+    >,
+    styler: &dyn StylerAccess,
+    axis: CalcAxis,
+) -> Option<f32> {
+    use lightningcss::values::calc::{Calc, MathFunction};
+    match calc {
+        Calc::Value(v) => match axis {
+            CalcAxis::Width => resolve_dim_pct_width(v, styler),
+            CalcAxis::Height => resolve_dim_pct_height(v, styler),
+        }
+        .map(|s| s.to_f32()),
+        Calc::Number(n) => Some(*n),
+        Calc::Sum(a, b) => Some(eval_calc(a, styler, axis)? + eval_calc(b, styler, axis)?),
+        Calc::Product(n, a) => Some(n * eval_calc(a, styler, axis)?),
+        Calc::Function(func) => match func.as_ref() {
+            MathFunction::Calc(c) => eval_calc(c, styler, axis),
+            MathFunction::Min(items) => {
+                let mut acc = f32::INFINITY;
+                for it in items {
+                    acc = acc.min(eval_calc(it, styler, axis)?);
+                }
+                Some(acc)
+            }
+            MathFunction::Max(items) => {
+                let mut acc = f32::NEG_INFINITY;
+                for it in items {
+                    acc = acc.max(eval_calc(it, styler, axis)?);
+                }
+                Some(acc)
+            }
+            // clamp(MIN, VAL, MAX) = max(MIN, min(VAL, MAX)).
+            MathFunction::Clamp(lo, val, hi) => {
+                let lo = eval_calc(lo, styler, axis)?;
+                let val = eval_calc(val, styler, axis)?;
+                let hi = eval_calc(hi, styler, axis)?;
+                Some(val.min(hi).max(lo))
+            }
+            _ => None,
+        },
+    }
+}
+
 /// Resolve a `DimensionPercentage` that resolves percentages against width.
 fn resolve_dim_pct_width(
     lp: &lightningcss::values::percentage::DimensionPercentage<
@@ -517,7 +652,7 @@ fn resolve_dim_pct_width(
     match lp {
         Dimension(len) => Some(resolve_length(len, styler)),
         Percentage(pct) => Some(resolve_percentage_width(pct.0, styler)),
-        Calc(_) => None,
+        Calc(calc) => eval_calc(calc, styler, CalcAxis::Width).map(Subpixel::from_f32),
     }
 }
 
@@ -532,7 +667,45 @@ fn resolve_dim_pct_height(
     match lp {
         Dimension(len) => Some(resolve_length(len, styler)),
         Percentage(pct) => resolve_percentage_height(pct.0, styler),
-        Calc(_) => None,
+        Calc(calc) => eval_calc(calc, styler, CalcAxis::Height).map(Subpixel::from_f32),
+    }
+}
+
+/// Resolve a CSS `line-height` value to pixels, or `None` for `normal` (use the
+/// font's natural line height) or an unresolved `calc()`.
+///
+/// Per CSS 2.1 §10.8: a `<number>` multiplies the element's own font size; a
+/// `<percentage>` is also relative to the font size; a `<length>` is used as-is.
+fn css_line_height_px(
+    lh: &lightningcss::properties::font::LineHeight,
+    font_size: f32,
+    styler: &dyn StylerAccess,
+) -> Option<f32> {
+    use lightningcss::properties::font::LineHeight;
+    use lightningcss::values::percentage::DimensionPercentage;
+    match lh {
+        LineHeight::Normal => None,
+        LineHeight::Number(n) => Some(font_size * *n),
+        LineHeight::Length(lp) => match lp {
+            DimensionPercentage::Dimension(len) => Some(resolve_length(len, styler).to_f32()),
+            DimensionPercentage::Percentage(pct) => Some(font_size * pct.0),
+            DimensionPercentage::Calc(_) => None,
+        },
+    }
+}
+
+/// Resolve CSS `letter-spacing` to pixels, or `None` for `normal`/absent.
+fn css_letter_spacing_px(
+    prop: Option<&Property<'static>>,
+    styler: &dyn StylerAccess,
+) -> Option<f32> {
+    use lightningcss::properties::text::Spacing;
+    use lightningcss::values::length::Length;
+    match prop {
+        Some(Property::LetterSpacing(Spacing::Length(Length::Value(lv)))) => {
+            Some(resolve_length(lv, styler).to_f32())
+        }
+        _ => None,
     }
 }
 
@@ -591,6 +764,9 @@ fn property_to_subpixel(prop: &Property<'static>, styler: &dyn StylerAccess) -> 
             LengthPercentageOrAuto::LengthPercentage(lp) => resolve_dim_pct_width(lp, styler),
             LengthPercentageOrAuto::Auto => None,
         },
+        // CSS Text 3 §6.1: `text-indent` resolves percentages against the
+        // containing block's width.
+        TextIndent(ti) => resolve_dim_pct_width(&ti.value, styler),
         FontSize(fs) => match fs {
             lightningcss::properties::font::FontSize::Length(lp) => match lp {
                 lightningcss::values::percentage::DimensionPercentage::Dimension(len) => {

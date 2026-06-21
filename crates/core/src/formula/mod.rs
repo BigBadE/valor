@@ -56,6 +56,19 @@ pub enum MeasureMode {
     /// Measure the baseline offset (distance from top of content to
     /// first baseline).
     Baseline,
+    /// The inline-box (glyph) height: `ascent + descent`, excluding CSS
+    /// `line-height` leading. This is the text run's own box height (what Chrome
+    /// reports for a text fragment), versus `FitAvailable`'s height which is the
+    /// *line box* (= `line-height`). Used for a text node's own rect.
+    InlineBoxHeight,
+    /// Half-leading: `(line_box_height − glyph_height) / 2`, clamped ≥ 0. The
+    /// vertical offset of the glyph box within its (taller) line box, so text is
+    /// centered when `line-height` exceeds the font's glyph height.
+    HalfLeading,
+    /// Descent below the baseline in pixels. Paired with `Baseline` (which gives
+    /// the ascent) to build a baseline-aligned line box: line-box height =
+    /// `max(ascent) + max(descent)` over the inline-level items on the line.
+    Descent,
 }
 
 // ============================================================================
@@ -70,12 +83,20 @@ pub enum MeasureMode {
 pub struct TextMeasurement {
     /// Width of the measured text in pixels.
     pub width: f32,
-    /// Height of the measured text in pixels.
+    /// Total height of the measured text in pixels (all wrapped lines).
     pub height: f32,
     /// Ascent above the baseline in pixels (positive upward).
     pub ascent: f32,
     /// Descent below the baseline in pixels (positive downward).
     pub descent: f32,
+    /// Height of a single line box in pixels (the used `line-height`). Equals
+    /// `height` for single-line text; for N wrapped lines `height ≈ N *
+    /// line_height`. Lets the resolver recover the glyph-box span of a multi-line
+    /// run: `height - line_height + (ascent + descent)`.
+    pub line_height: f32,
+    /// x-height in pixels (height of the lowercase "x"), for `vertical-align:
+    /// middle`.
+    pub x_height: f32,
 }
 
 // ============================================================================
@@ -310,6 +331,12 @@ pub struct LineAggregateParams {
     pub gap: &'static Formula,
     /// Formula for gap between lines (resolved on the parent).
     pub line_gap: &'static Formula,
+    /// Optional per-line floor (resolved on the parent): each line's aggregated
+    /// value is `max(within_line_agg(items), floor)`. Models the inline
+    /// formatting context *strut* — a phantom box with the block's font metrics
+    /// present on every line box — so a text-less line (only inline-blocks) is
+    /// still at least as tall as the block's line-height.
+    pub per_line_floor: Option<&'static Formula>,
 }
 
 /// Parameters for `Formula::LineItemAggregate`.
@@ -346,6 +373,9 @@ pub struct PrevLinesAggregateParams {
     pub gap: &'static Formula,
     /// Formula for gap between lines (resolved on the parent).
     pub line_gap: &'static Formula,
+    /// Optional per-line floor (resolved on the parent): see
+    /// [`LineAggregateParams::per_line_floor`].
+    pub per_line_floor: Option<&'static Formula>,
 }
 
 /// Dependency information for a formula - describes what relationships affect it.
@@ -450,6 +480,9 @@ impl Formula {
                 params.available_main.css_dependencies(out);
                 params.gap.css_dependencies(out);
                 params.line_gap.css_dependencies(out);
+                if let Some(floor) = params.per_line_floor {
+                    floor.css_dependencies(out);
+                }
             }
             Formula::LineItemAggregate(params) => {
                 params.available_main.css_dependencies(out);
@@ -459,6 +492,9 @@ impl Formula {
                 params.available_main.css_dependencies(out);
                 params.gap.css_dependencies(out);
                 params.line_gap.css_dependencies(out);
+                if let Some(floor) = params.per_line_floor {
+                    floor.css_dependencies(out);
+                }
             }
             // These don't read CSS properties directly
             Formula::Constant(_)

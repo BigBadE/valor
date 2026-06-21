@@ -21,6 +21,77 @@ pub use offset::offset_query;
 pub use property::property_query;
 pub use size::size_query;
 
+/// True if this element is `display: inline-block` (outside `inline`, inside
+/// `flow-root`). `DisplayType` folds it to `Block` (it sizes and formats its
+/// contents like a block), but for *flow* it is inline-level — it lines up
+/// horizontally with its siblings rather than stacking. Callers use this to
+/// route its offset through inline flow.
+pub(crate) fn is_inline_block(styler: &dyn StylerAccess) -> bool {
+    matches!(
+        styler.get_css_property(&PropertyId::Display),
+        Some(lightningcss::properties::Property::Display(Display::Pair(pair)))
+            if matches!(pair.outside, DisplayOutside::Inline)
+                && matches!(pair.inside, DisplayInside::FlowRoot)
+    )
+}
+
+/// True if an explicit (non-`normal`) `line-height` applies to this node.
+///
+/// Gates the inline-box / half-leading split: with `normal` line-height the
+/// line box equals the glyph box (no leading to distribute), so a text run's
+/// rect and offset are unchanged — only an explicit `line-height` makes the line
+/// box taller than the glyphs. `line-height` inherits, so a text node carries
+/// its block's value.
+pub(crate) fn has_explicit_line_height(styler: &dyn StylerAccess) -> bool {
+    matches!(
+        styler.get_css_property(&PropertyId::LineHeight),
+        Some(lightningcss::properties::Property::LineHeight(lh))
+            if !matches!(lh, lightningcss::properties::font::LineHeight::Normal)
+    )
+}
+
+/// True if this element's own `display` is exactly `none`. Distinct from
+/// `DisplayType::of_element` returning `None`, which also covers table-column
+/// boxes and a not-yet-resolved `display` property.
+pub(crate) fn is_display_none(styler: &dyn StylerAccess) -> bool {
+    matches!(
+        styler.get_css_property(&PropertyId::Display),
+        Some(lightningcss::properties::Property::Display(
+            Display::Keyword(DisplayKeyword::None)
+        ))
+    )
+}
+
+/// True if this node, or any of its ancestors, is `display: none`.
+///
+/// Per CSS Display §2.5, `display: none` removes the element *and its entire
+/// subtree* from the box tree — none of its descendants generate boxes either.
+/// The per-element queries each resolve a node in isolation, so without this
+/// walk a descendant of a `display:none` element would still compute a box
+/// (the element itself is suppressed, but its children are not). Walking up the
+/// ancestor chain restores subtree pruning. The walk is `O(depth)` and the
+/// per-ancestor `display` read is a cheap indexed lookup.
+pub(crate) fn subtree_display_none(styler: &dyn StylerAccess) -> bool {
+    if is_display_none(styler) {
+        return true;
+    }
+    let mut current = styler.related(SingleRelationship::Parent);
+    loop {
+        // Stop at the document root or a self-parent sentinel (top of tree).
+        if current.node_id() == rewrite_core::NodeId::ROOT {
+            return false;
+        }
+        if is_display_none(current.as_ref()) {
+            return true;
+        }
+        let parent = current.related(SingleRelationship::Parent);
+        if parent.node_id() == current.node_id() {
+            return false;
+        }
+        current = parent;
+    }
+}
+
 /// Resolved layout mode for an element, used to dispatch size/offset queries.
 pub enum DisplayType {
     Block,
@@ -54,10 +125,24 @@ impl DisplayType {
 
     /// Determine the display type from an element's own Display property.
     pub(crate) fn of_element(styler: &dyn StylerAccess) -> Option<Self> {
-        let prop = styler.get_css_property(&PropertyId::Display)?;
+        // The initial value of `display` is `inline` (CSS Display §2). An element
+        // with no cascaded `display` — a custom/unknown element (web components
+        // like `gu-island`, `mdn-search`) or any tag the UA sheet doesn't cover
+        // (`time`, `data`, `ins`, `del`, `output`, `picture`, …) — must therefore
+        // lay out as inline, NOT vanish. Returning `None` here (no box) was a bug
+        // that dropped every such element and its inline text.
+        let Some(prop) = styler.get_css_property(&PropertyId::Display) else {
+            return Some(Self::Inline);
+        };
         match prop {
             lightningcss::properties::Property::Display(display) => match display {
                 Display::Keyword(DisplayKeyword::None) => None,
+                // NOTE: `display: contents` should give the element no box while
+                // its children lay out against the *grandparent*. Valor resolves a
+                // child's containing block from its DOM parent, so suppressing the
+                // box here strands the children (they lose their width source).
+                // Until the box tree can hoist them, fall through to Block — one
+                // spurious box, but the subtree still lays out correctly.
                 Display::Keyword(DisplayKeyword::TableCell) => Some(Self::TableCell),
                 Display::Keyword(DisplayKeyword::TableRow) => Some(Self::TableRow),
                 Display::Keyword(
@@ -81,7 +166,14 @@ impl DisplayType {
                         let is_inline = matches!(pair.outside, DisplayOutside::Inline);
                         Some(Self::Flex(dir, is_inline))
                     }
-                    DisplayInside::Grid => Some(Self::Grid),
+                    // Real grid track sizing isn't implemented; the former stub
+                    // (`Sum(children sizes)`) was circular for auto-width block
+                    // items (container width ← item width ← container width) and
+                    // collapsed grid containers to 0. Until tracks land, lay grid
+                    // out as block flow: items stack and fill width, so the
+                    // content is visible with correct heights (just not columns) —
+                    // strictly closer to Chrome than vanishing.
+                    DisplayInside::Grid => Some(Self::Block),
                     DisplayInside::Table => Some(Self::Table),
                     DisplayInside::Flow if matches!(pair.outside, DisplayOutside::Inline) => {
                         Some(Self::Inline)

@@ -7,11 +7,14 @@
 /// author rule with equal or higher specificity will override these defaults.
 pub const UA_CSS: &str = "\
 html, body, div, p, h1, h2, h3, h4, h5, h6, \
-ul, ol, li, dl, dt, dd, blockquote, pre, form, fieldset, legend, \
+ul, ol, dl, dt, dd, blockquote, pre, form, fieldset, legend, \
 section, article, aside, header, footer, main, nav, address, \
 figure, figcaption, details, summary, dialog, hr, button, textarea { \
     display: block; \
 } \
+li { display: list-item; } \
+ul, ol { padding-left: 40px; } \
+pre { white-space: pre; font-family: monospace; } \
 head, meta, title, link, style, script, base, template, noscript { \
     display: none; \
 } \
@@ -26,6 +29,12 @@ h4 { font-weight: 700; font-size: 1em; margin-top: 1.33em; margin-bottom: 1.33em
 h5 { font-weight: 700; font-size: 0.83em; margin-top: 1.67em; margin-bottom: 1.67em; } \
 h6 { font-weight: 700; font-size: 0.67em; margin-top: 2.33em; margin-bottom: 2.33em; } \
 p { margin-top: 1em; margin-bottom: 1em; } \
+center { display: block; text-align: center; } \
+b, strong { font-weight: bold; } \
+i, em, cite, var, address { font-style: italic; } \
+a:link { color: #0000ee; } \
+a:visited { color: #551a8b; } \
+hr { border: 1px inset gray; color: gray; overflow: hidden; margin-top: 0.5em; margin-bottom: 0.5em; } \
 table { display: table; border-spacing: 2px; } \
 thead { display: table-header-group; } \
 tbody { display: table-row-group; } \
@@ -39,4 +48,7 @@ abbr, cite, code, kbd, samp, var, q, mark, label { \
 br, input, select { display: inline; } \
 img { display: inline-block; } \
 svg { display: inline-block; } \
+input[type=\"checkbox\"], input[type=\"radio\"] { \
+    display: inline-block; width: 13px; height: 13px; \
+} \
 ";

@@ -547,13 +547,31 @@ impl Styler {
             return;
         }
         let mut has = [false, false];
+        let mut dims = [0.0f32, 0.0f32];
         for (i, attr) in ["width", "height"].into_iter().enumerate() {
-            if let Some(raw) = self.tree.node_attribute(node_id, attr)
-                && let Some(property) = dimension_property(attr, &raw)
-            {
-                self.db.set_property(node_id, property, Specificity::ZERO);
-                has[i] = true;
+            if let Some(raw) = self.tree.node_attribute(node_id, attr) {
+                if let Some(property) = dimension_property(attr, &raw) {
+                    self.db.set_property(node_id, property, Specificity::ZERO);
+                    has[i] = true;
+                }
+                if let Ok(v) = raw.trim().trim_end_matches("px").parse::<f32>() {
+                    dims[i] = v;
+                }
             }
+        }
+        // Implicit aspect-ratio from BOTH dimension attributes (CSS Images §5.1):
+        // a replaced element with `width`+`height` attrs has ratio width/height,
+        // which lets `height:auto` (or `width:auto`) derive the missing side —
+        // the ubiquitous responsive-image pattern. Specificity ZERO so an author
+        // `aspect-ratio` wins.
+        if has[0] && has[1] && dims[0] > 0.0 && dims[1] > 0.0 {
+            use lightningcss::properties::size::AspectRatio;
+            use lightningcss::values::ratio::Ratio;
+            let ratio = Property::AspectRatio(AspectRatio {
+                auto: true,
+                ratio: Some(Ratio(dims[0], dims[1])),
+            });
+            self.db.set_property(node_id, ratio, Specificity::ZERO);
         }
         // `<svg>` is a replaced element with a spec default intrinsic size of
         // 300×150 (CSS Images / SVG sizing) when neither attribute nor `viewBox`

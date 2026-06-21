@@ -127,6 +127,23 @@ struct Metrics {
     /// Total visible text length (chars) across connected text nodes — a content
     /// proxy comparable to Chrome's `document.body.innerText.length`.
     text_len: usize,
+    /// Debug-only (`VALOR_SITE_DEBUG`): laid-out element counts keyed by
+    /// `tag[.firstClass]`, for a per-category diff against Chrome's same key.
+    laid_keys: std::collections::BTreeMap<String, usize>,
+    /// Debug-only: no-box renderable element counts, same keying. Lets the diff
+    /// distinguish "Valor never built this" from "Valor built it but gave no box".
+    nobox_keys: std::collections::BTreeMap<String, usize>,
+}
+
+/// Category key for the per-element Valor↔Chrome diff: tag name plus its first
+/// class token (the same string is computed in Chrome's DOM, see
+/// `CHROME_HISTOGRAM_JS`). Coarse enough to group, specific enough to localize
+/// which kind of element a deficit lives in.
+fn element_key(tag: &str, class: Option<&str>) -> String {
+    match class.and_then(|c| c.split_whitespace().next()) {
+        Some(first) if !first.is_empty() => format!("{tag}.{first}"),
+        _ => tag.to_owned(),
+    }
 }
 
 impl Metrics {
@@ -264,8 +281,10 @@ fn load_site(url: &str) -> Outcome {
     let mut renderable = 0usize;
     let mut laid_out = 0usize;
     let mut text_len = 0usize;
-    let mut no_box_tags: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::new();
+    let debug = std::env::var_os("VALOR_SITE_DEBUG").is_some();
+    let mut laid_keys: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    let mut nobox_keys: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
     {
         let layout = &collector.layout;
         for n in 0..node_count {
@@ -295,19 +314,38 @@ fn load_site(url: &str) -> Outcome {
                         continue;
                     }
                     renderable += 1;
-                    if layout.get_node(id).width.is_some() {
+                    // "Laid out" = a non-empty box, matching Chrome's metric
+                    // (`getBoundingClientRect().width > 0 && height > 0`). Using
+                    // only `width.is_some()` over-counted full-width 0-height
+                    // wrappers Chrome excludes, and hid real height bugs (an
+                    // element Valor sizes to 0 height where Chrome gives it
+                    // height now shows up honestly as a deficit).
+                    let b = layout.get_node(id);
+                    let laid = b.width.is_some_and(|w| w > rewrite_core::Subpixel::ZERO)
+                        && b.height.is_some_and(|h| h > rewrite_core::Subpixel::ZERO);
+                    if laid {
                         laid_out += 1;
-                    } else if std::env::var_os("VALOR_SITE_DEBUG").is_some() {
-                        *no_box_tags.entry(tag.to_owned()).or_default() += 1;
+                    }
+                    if debug {
+                        let class = page
+                            .tree
+                            .with_node_attribute(id, "class", |s| {
+                                s.split_whitespace().next().map(str::to_owned)
+                            })
+                            .flatten();
+                        let key = element_key(tag, class.as_deref());
+                        *if laid { &mut laid_keys } else { &mut nobox_keys }
+                            .entry(key)
+                            .or_default() += 1;
                     }
                 }
                 _ => continue,
             }
         }
     }
-    if std::env::var_os("VALOR_SITE_DEBUG").is_some() {
-        let mut tags: Vec<_> = no_box_tags.into_iter().collect();
-        tags.sort_by(|a, b| b.1.cmp(&a.1));
+    if debug {
+        let mut tags: Vec<_> = nobox_keys.iter().collect();
+        tags.sort_by(|a, b| b.1.cmp(a.1));
         let top: Vec<String> = tags
             .iter()
             .take(12)
@@ -315,7 +353,7 @@ fn load_site(url: &str) -> Outcome {
             .collect();
         eprintln!(
             "[site] {url}: renderable={renderable} laid_out={laid_out} \
-             no-box-renderable-tags=[{}]",
+             no-box=[{}]",
             top.join(" ")
         );
     }
@@ -327,6 +365,8 @@ fn load_site(url: &str) -> Outcome {
         renderable,
         laid_out,
         text_len,
+        laid_keys,
+        nobox_keys,
     })
 }
 
@@ -524,17 +564,21 @@ fn bench_sites() {
             match measure_chrome(rt, browser, url, timeout) {
                 Some(c) => {
                     if let Some((v_ms, v_laid, v_rend, v_text)) = valor {
-                        // Speed: Valor total vs Chrome's *DOMContentLoaded* (the
-                        // fair gate — Valor fetches no images/fonts/ads so it
-                        // never reaches Chrome's `load`/`goto`). Both shown.
+                        // Apples-to-apples speed: BOTH measured to content-settled
+                        // (page stopped changing). Ratio >1 ⇒ Chrome slower to the
+                        // same milestone. DCL/load shown as reference brackets.
+                        let ratio = c.settled_ms / v_ms.max(0.001);
+                        let settled = if c.settle_timed_out {
+                            format!("{:>7.0}ms*", c.settled_ms)
+                        } else {
+                            format!("{:>7.0}ms ", c.settled_ms)
+                        };
                         println!(
-                            "    └─ vs chrome   speed: valor {v_ms:>7.0}ms  chrome DCL {:>7.0}ms ({:.2}x)  \
-                             [chrome load {:>7.0}ms, goto {:>7.0}ms]   \
+                            "    └─ vs chrome   speed: valor {v_ms:>7.0}ms  chrome settled {settled} ({ratio:.2}x)  \
+                             [chrome DCL {:>6.0}ms, load {:>6.0}ms]   \
                              content: laid {v_laid}/{} vs {}   text {v_text} vs {} ({:.0}%)",
                             c.dcl_ms,
-                            c.dcl_ms / v_ms.max(0.001),
                             c.load_ms,
-                            c.goto_ms,
                             v_rend,
                             c.laid,
                             c.text,
@@ -542,9 +586,14 @@ fn bench_sites() {
                         );
                     } else {
                         println!(
-                            "    └─ chrome goto: {:>7.1}ms (valor did not load)",
-                            c.goto_ms
+                            "    └─ chrome settled: {:>7.1}ms (valor did not load)",
+                            c.settled_ms
                         );
+                    }
+                    if let Outcome::Ok(m) = &result.outcome
+                        && !c.laid_keys.is_empty()
+                    {
+                        print_element_diff(&m.laid_keys, &m.nobox_keys, &c.laid_keys);
                     }
                 }
                 None => println!("    └─ chrome: (failed)"),
@@ -632,24 +681,123 @@ fn setup_chrome() -> Option<(tokio::runtime::Runtime, chrome::BrowserWithHandler
     }
 }
 
-/// Chrome's load result: `goto` wall time plus rendered-content metrics, so the
-/// benchmark can compare both speed and "how much came out" against Valor.
+/// Print a per-category element diff (Chrome vs Valor), `VALOR_SITE_DEBUG` only.
+///
+/// For each `tag[.firstClass]` key, compares how many elements laid out in
+/// Chrome vs Valor. The two lists localize the remaining content gaps:
+///   * **DEFICIT** (Chrome > Valor): Valor renders fewer — the `nobox=N` annotation
+///     says how many Valor built-but-gave-no-box (a layout/sizing bug) vs simply
+///     never built (a JS/DOM gap, when `nobox` is 0 and Valor's count is short).
+///   * **EXCESS** (Valor > Chrome): Valor renders more (e.g. content Chrome hides
+///     by a mechanism Valor doesn't honor).
+fn print_element_diff(
+    valor_laid: &std::collections::BTreeMap<String, usize>,
+    valor_nobox: &std::collections::BTreeMap<String, usize>,
+    chrome_laid: &std::collections::BTreeMap<String, usize>,
+) {
+    let mut keys: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    keys.extend(valor_laid.keys().map(String::as_str));
+    keys.extend(chrome_laid.keys().map(String::as_str));
+
+    let mut deficits: Vec<(String, i64, usize, usize, usize)> = Vec::new();
+    let mut excesses: Vec<(String, i64, usize, usize)> = Vec::new();
+    for k in keys {
+        let v = valor_laid.get(k).copied().unwrap_or(0);
+        let nb = valor_nobox.get(k).copied().unwrap_or(0);
+        let c = chrome_laid.get(k).copied().unwrap_or(0);
+        let delta = c as i64 - v as i64;
+        if delta > 0 {
+            deficits.push((k.to_owned(), delta, c, v, nb));
+        } else if delta < 0 {
+            excesses.push((k.to_owned(), -delta, c, v));
+        }
+    }
+    deficits.sort_by(|a, b| b.1.cmp(&a.1));
+    excesses.sort_by(|a, b| b.1.cmp(&a.1));
+
+    let fmt_def: Vec<String> = deficits
+        .iter()
+        .take(12)
+        .map(|(k, d, c, v, nb)| format!("{k} −{d} (chr {c}/val {v}, nobox {nb})"))
+        .collect();
+    let fmt_exc: Vec<String> = excesses
+        .iter()
+        .take(8)
+        .map(|(k, d, c, v)| format!("{k} +{d} (chr {c}/val {v})"))
+        .collect();
+    if !fmt_def.is_empty() {
+        println!("       DEFICIT (chrome>valor): {}", fmt_def.join("  "));
+    }
+    if !fmt_exc.is_empty() {
+        println!("       EXCESS  (valor>chrome): {}", fmt_exc.join("  "));
+    }
+}
+
+/// Chrome's load result: the *content-settled* wall time (apples-to-apples with
+/// Valor) plus rendered-content metrics, so the benchmark can compare both speed
+/// and "how much came out" against Valor on the same milestone.
 struct ChromeResult {
-    /// `goto` (navigate + wait for `load` event) wall time in ms — includes ALL
-    /// subresources (images/fonts/ads/trackers), so not comparable to Valor.
-    goto_ms: f64,
+    /// Wall time (ms from navigation start) until Chrome's rendered content stops
+    /// changing — the laid-out element count is stable across consecutive polls
+    /// and the document is no longer parsing. This is the SAME observable Valor
+    /// stops on (page quiesced) and Servo settle-polls, so it is the fair
+    /// like-for-like comparison. Crucially it does NOT wait for the `load` event,
+    /// which on ad-heavy sites (cnn) fires ~18s after the content is on screen.
+    settled_ms: f64,
+    /// True if content never stabilized within the budget (settled_ms is capped).
+    settle_timed_out: bool,
     /// Elements in `<body>` with a non-zero box (laid out / visible).
     laid: u64,
     /// Visible text length (`document.body.innerText.length`).
     text: u64,
-    /// Chrome's own `domContentLoadedEventEnd` (ms from nav start) — the fair
-    /// comparison to Valor (HTML parse + sync JS + DCL, before images/load).
+    /// Chrome's own `domContentLoadedEventEnd` (ms from nav start) — parse + sync
+    /// JS, before async hydration. Reference point (earlier than settled).
     dcl_ms: f64,
-    /// Chrome's own `loadEventEnd` (ms from nav start) — full page load.
+    /// Chrome's own `loadEventEnd` (ms from nav start), or 0 if `load` had not
+    /// fired by the time content settled. Reference point (later than settled).
     load_ms: f64,
+    /// Debug-only (`VALOR_SITE_DEBUG`): laid-out element counts keyed by
+    /// `tag[.firstClass]`, mirroring Valor's `laid_keys` for a per-category diff.
+    laid_keys: std::collections::BTreeMap<String, usize>,
 }
 
-/// Navigate Chrome to `url`, force a layout flush, and read content metrics.
+/// JS run each settle poll: `[laidOutBodyElementCount, stillParsing]`. Cheap —
+/// just the count and `readyState`, so polling adds minimal per-call overhead.
+const CHROME_SETTLE_JS: &str = r#"
+(() => {
+  const els = document.querySelectorAll('body *');
+  let laid = 0;
+  for (const e of els) { const r = e.getBoundingClientRect(); if (r.width > 0 && r.height > 0) laid++; }
+  return [laid, document.readyState === 'loading'];
+})()
+"#;
+
+/// Debug histogram of laid-out body elements keyed by `tag[.firstClass]`,
+/// applying the same renderability filters as Valor's metric loop (skip
+/// metadata/scripting tags and SVG-internal elements) so the two key sets are
+/// comparable. Returns `{ "tag.class": count, ... }`.
+const CHROME_HISTOGRAM_JS: &str = r#"
+(() => {
+  const SKIP = new Set(["head","meta","title","link","style","script","base",
+    "template","noscript","param","source","track","col","colgroup"]);
+  const m = {};
+  for (const e of document.querySelectorAll('body *')) {
+    const tag = e.tagName.toLowerCase();
+    // Skip SVG-internal nodes but keep the <svg> root (matches Valor's filter).
+    if (SKIP.has(tag) || (tag !== 'svg' && e.closest('svg'))) continue;
+    const r = e.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) continue;
+    const k = tag + (e.classList.length ? '.' + e.classList[0] : '');
+    m[k] = (m[k] || 0) + 1;
+  }
+  return m;
+})()
+"#;
+
+/// Navigate Chrome to `url` and measure wall-clock until its rendered content
+/// settles — the milestone Valor's `total` also stops on. Navigation runs
+/// concurrently with the settle poll (we never block on the `load` event), so
+/// the ad/tracker tail can't inflate the timing.
 fn measure_chrome(
     rt: &tokio::runtime::Runtime,
     handle: &chrome::BrowserWithHandler,
@@ -660,14 +808,45 @@ fn measure_chrome(
         let fut = async {
             let page = handle.browser.new_page("about:blank").await.ok()?;
             let t0 = Instant::now();
-            page.goto(url).await.ok()?;
-            page.evaluate("void document.body.getBoundingClientRect();")
-                .await
-                .ok()?;
-            let goto_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            // Count laid-out body elements + visible text, mirroring the Valor
-            // metrics (`laid_out`, `text_len`). Trim text to match Valor's
-            // whitespace-trimmed per-node count closely enough for a ratio.
+            // Kick off navigation but DON'T await the load event — poll instead.
+            let nav_page = page.clone();
+            let nav_url = url.to_string();
+            let nav = tokio::spawn(async move { nav_page.goto(nav_url).await.map(|_| ()).ok() });
+
+            // Settle: poll the laid-out count until it repeats once while the
+            // document is no longer parsing (mirrors the Servo driver + Valor
+            // quiescence). Evaluations during the in-flight navigation may fail
+            // (context torn down) — treat those as "keep polling".
+            let deadline = t0 + timeout;
+            let mut prev: i64 = -1;
+            let mut settled_ms = timeout.as_secs_f64() * 1000.0;
+            let mut settle_timed_out = true;
+            loop {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                let probe = page
+                    .evaluate(CHROME_SETTLE_JS)
+                    .await
+                    .ok()
+                    .and_then(|r| r.value().cloned())
+                    .and_then(|v| {
+                        let a = v.as_array()?;
+                        Some((a.first()?.as_u64()? as i64, a.get(1)?.as_bool()?))
+                    });
+                let Some((laid, loading)) = probe else {
+                    continue;
+                };
+                if !loading && laid > 0 && laid == prev {
+                    settled_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    settle_timed_out = false;
+                    break;
+                }
+                prev = laid;
+            }
+
+            // Final content + Navigation Timing snapshot (after settle).
             let c = page
                 .evaluate(CHROME_CONTENT_JS)
                 .await
@@ -683,16 +862,41 @@ fn measure_chrome(
                     ))
                 })
                 .unwrap_or((0, 0, 0.0, 0.0));
+
+            // Per-category histogram (debug only) for the element-level diff.
+            let laid_keys = if std::env::var_os("VALOR_SITE_DEBUG").is_some() {
+                page.evaluate(CHROME_HISTOGRAM_JS)
+                    .await
+                    .ok()
+                    .and_then(|r| r.value().cloned())
+                    .and_then(|v| v.as_object().cloned())
+                    .map(|obj| {
+                        obj.into_iter()
+                            .filter_map(|(k, v)| Some((k, usize::try_from(v.as_u64()?).ok()?)))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                std::collections::BTreeMap::new()
+            };
+
+            nav.abort();
             let _ = page.close().await;
             Some(ChromeResult {
-                goto_ms,
+                settled_ms,
+                settle_timed_out,
                 laid: c.0,
                 text: c.1,
                 dcl_ms: c.2,
                 load_ms: c.3,
+                laid_keys,
             })
         };
-        tokio::time::timeout(timeout, fut).await.ok().flatten()
+        // Allow a little slack over the per-site budget for the final snapshot.
+        tokio::time::timeout(timeout + Duration::from_secs(5), fut)
+            .await
+            .ok()
+            .flatten()
     })
 }
 

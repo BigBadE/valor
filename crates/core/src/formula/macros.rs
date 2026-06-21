@@ -134,6 +134,32 @@ macro_rules! max_content_width {
     }};
 }
 
+/// Inline-box (glyph) height: `ascent + descent`, excluding `line-height`
+/// leading. The text run's own box, vs `inline_height!` (the line box).
+#[macro_export]
+macro_rules! inline_box_height {
+    () => {{
+        static F: $crate::Formula = $crate::Formula::InlineMeasure(
+            $crate::MeasureAxis::Height,
+            $crate::MeasureMode::InlineBoxHeight,
+        );
+        &F
+    }};
+}
+
+/// Half-leading: `(line_box − glyph) / 2`, the glyph box's vertical offset
+/// inside a taller line box (centers text when `line-height` > glyph height).
+#[macro_export]
+macro_rules! half_leading {
+    () => {{
+        static F: $crate::Formula = $crate::Formula::InlineMeasure(
+            $crate::MeasureAxis::Height,
+            $crate::MeasureMode::HalfLeading,
+        );
+        &F
+    }};
+}
+
 /// Inline baseline offset.
 ///
 /// Distance from the top of the content to the first baseline.
@@ -143,6 +169,19 @@ macro_rules! inline_baseline {
         static F: $crate::Formula = $crate::Formula::InlineMeasure(
             $crate::MeasureAxis::Height,
             $crate::MeasureMode::Baseline,
+        );
+        &F
+    }};
+}
+
+/// Inline descent: text run's descent below the baseline. Paired with
+/// `inline_baseline!` (the ascent) to size a baseline-aligned line box.
+#[macro_export]
+macro_rules! inline_descent {
+    () => {{
+        static F: $crate::Formula = $crate::Formula::InlineMeasure(
+            $crate::MeasureAxis::Height,
+            $crate::MeasureMode::Descent,
         );
         &F
     }};
@@ -358,6 +397,29 @@ macro_rules! line_aggregate {
         item_value: $value:expr,
         available_main: $available:expr,
         gap: $gap:expr,
+        line_gap: $line_gap:expr,
+        per_line_floor: $floor:expr $(,)?
+    ) => {{
+        static PARAMS: $crate::LineAggregateParams = $crate::LineAggregateParams {
+            line_agg: $crate::Aggregation::$line_agg,
+            within_line_agg: $crate::Aggregation::$within_agg,
+            item_main_size: $main_size,
+            item_value: $value,
+            available_main: $available,
+            gap: $gap,
+            line_gap: $line_gap,
+            per_line_floor: $floor,
+        };
+        static F: $crate::Formula = $crate::Formula::LineAggregate(PARAMS);
+        &F
+    }};
+    (
+        line_agg: $line_agg:ident,
+        within_line_agg: $within_agg:ident,
+        item_main_size: $main_size:expr,
+        item_value: $value:expr,
+        available_main: $available:expr,
+        gap: $gap:expr,
         line_gap: $line_gap:expr $(,)?
     ) => {{
         static PARAMS: $crate::LineAggregateParams = $crate::LineAggregateParams {
@@ -368,6 +430,7 @@ macro_rules! line_aggregate {
             available_main: $available,
             gap: $gap,
             line_gap: $line_gap,
+            per_line_floor: None,
         };
         static F: $crate::Formula = $crate::Formula::LineAggregate(PARAMS);
         &F
@@ -402,6 +465,29 @@ macro_rules! prev_lines_aggregate {
         item_value: $value:expr,
         available_main: $available:expr,
         gap: $gap:expr,
+        line_gap: $line_gap:expr,
+        per_line_floor: $floor:expr $(,)?
+    ) => {{
+        static PARAMS: $crate::PrevLinesAggregateParams = $crate::PrevLinesAggregateParams {
+            line_agg: $crate::Aggregation::$line_agg,
+            within_line_agg: $crate::Aggregation::$within_agg,
+            item_main_size: $main_size,
+            item_value: $value,
+            available_main: $available,
+            gap: $gap,
+            line_gap: $line_gap,
+            per_line_floor: $floor,
+        };
+        static F: $crate::Formula = $crate::Formula::PrevLinesAggregate(PARAMS);
+        &F
+    }};
+    (
+        line_agg: $line_agg:ident,
+        within_line_agg: $within_agg:ident,
+        item_main_size: $main_size:expr,
+        item_value: $value:expr,
+        available_main: $available:expr,
+        gap: $gap:expr,
         line_gap: $line_gap:expr $(,)?
     ) => {{
         static PARAMS: $crate::PrevLinesAggregateParams = $crate::PrevLinesAggregateParams {
@@ -412,6 +498,7 @@ macro_rules! prev_lines_aggregate {
             available_main: $available,
             gap: $gap,
             line_gap: $line_gap,
+            per_line_floor: None,
         };
         static F: $crate::Formula = $crate::Formula::PrevLinesAggregate(PARAMS);
         &F

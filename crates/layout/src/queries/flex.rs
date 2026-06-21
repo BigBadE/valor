@@ -249,9 +249,16 @@ pub fn flex_size(
         // Wrap: cross size = sum of per-line max cross sizes + cross gaps.
         flex_container_cross_size_wrap(flex_direction, axis)
     } else {
-        // Nowrap: cross size = max of all children's margin-box cross sizes.
-        // Use margin-box so container height includes child margins.
-        aggregate!(Max, OrderedChildren, flex_item_cross_margin_box_query, axis)
+        // Nowrap: cross size = max of all children's CONTENT-based cross
+        // margin-boxes. Must be content-based (not `flex_item_cross_margin_box`,
+        // which applies stretch = parent's cross size) or the container's auto
+        // cross size would depend on itself and collapse to 0.
+        aggregate!(
+            Max,
+            OrderedChildren,
+            flex_item_cross_content_margin_box_query,
+            axis
+        )
     }
 }
 
@@ -561,6 +568,47 @@ macro_rules! lbp_cross_query {
         }
         q as QueryFn
     }};
+}
+
+/// The cross size of an item's flex line: the max content cross margin-box over
+/// the items sharing that line. A stretched item in a wrap container fills this
+/// (minus its own cross margins). Uses the content-based cross query (no
+/// stretch) to avoid the stretch self-cycle. Row form (cross = vertical).
+macro_rules! line_cross_max_row {
+    () => {
+        line_item_aggregate!(
+            agg: Max,
+            rel: OrderedChildren,
+            query: {
+                fn q(sty: &dyn StylerAccess) -> Option<&'static Formula> {
+                    flex_item_cross_content_margin_box_query(sty, Axis::Vertical)
+                }
+                q as QueryFn
+            },
+            item_main_size: lbp_item_main_size!(Row),
+            available_main: lbp_available_main!(Row),
+            gap: lbp_main_gap!(Row),
+        )
+    };
+}
+
+/// Column form of [`line_cross_max_row`] (cross = horizontal).
+macro_rules! line_cross_max_col {
+    () => {
+        line_item_aggregate!(
+            agg: Max,
+            rel: OrderedChildren,
+            query: {
+                fn q(sty: &dyn StylerAccess) -> Option<&'static Formula> {
+                    flex_item_cross_content_margin_box_query(sty, Axis::Horizontal)
+                }
+                q as QueryFn
+            },
+            item_main_size: lbp_item_main_size!(Column),
+            available_main: lbp_available_main!(Column),
+            gap: lbp_main_gap!(Column),
+        )
+    };
 }
 
 /// Query function returning each item's baseline offset (for baseline alignment).
@@ -1134,8 +1182,12 @@ fn fused_flex_item_cross_h(
     }
     if effective_cross_alignment(styler) == CrossAlign::Stretch {
         if is_wrapping(parent_flex_wrap(styler)) {
-            return content_based_size(styler, Axis::Horizontal)
-                .and_then(|f| resolve(f, node, styler));
+            // Wrap stretch: fill the LINE's cross size (widest same-line item's
+            // content margin-box) minus own cross margins (column direction).
+            let line_cross = resolve(line_cross_max_col!(), node, styler)?;
+            let ml = resolve(css_prop!(MarginLeft), node, styler).unwrap_or(Subpixel::ZERO);
+            let mr = resolve(css_prop!(MarginRight), node, styler).unwrap_or(Subpixel::ZERO);
+            return Some((line_cross - ml - mr).max(Subpixel::ZERO));
         }
         // nowrap stretch: parent content width − own horizontal margins.
         let parent = styler.related(SingleRelationship::Parent);
@@ -1166,8 +1218,13 @@ fn fused_flex_item_cross_v(
     }
     if effective_cross_alignment(styler) == CrossAlign::Stretch {
         if is_wrapping(parent_flex_wrap(styler)) {
-            return content_based_size(styler, Axis::Vertical)
-                .and_then(|f| resolve(f, node, styler));
+            // Wrap stretch: a stretched item fills its LINE's cross size (the
+            // tallest same-line item's content margin-box), minus its own cross
+            // margins — not the whole container, and not just its own content.
+            let line_cross = resolve(line_cross_max_row!(), node, styler)?;
+            let mt = resolve(css_prop!(MarginTop), node, styler).unwrap_or(Subpixel::ZERO);
+            let mb = resolve(css_prop!(MarginBottom), node, styler).unwrap_or(Subpixel::ZERO);
+            return Some((line_cross - mt - mb).max(Subpixel::ZERO));
         }
         // nowrap stretch: parent content height − own vertical margins.
         let parent = styler.related(SingleRelationship::Parent);
@@ -1336,6 +1393,78 @@ fn fused_flex_item_cross_margin_box_v(
 ) -> Option<Subpixel> {
     let cross =
         flex_item_cross_query(styler, Axis::Vertical).and_then(|f| resolve(f, node, styler))?;
+    let mt = resolve(css_prop!(MarginTop), node, styler).unwrap_or(Subpixel::ZERO);
+    let mb = resolve(css_prop!(MarginBottom), node, styler).unwrap_or(Subpixel::ZERO);
+    Some(cross + mt + mb)
+}
+
+/// The item's CONTENT-based (hypothetical) cross size, ignoring `stretch`.
+///
+/// `flex_item_cross_query` applies `align-items: stretch` by returning the
+/// *parent's* cross size — correct for the item's final size, but it makes a
+/// container's auto cross size (an aggregate over its items) depend on the
+/// parent's own size, i.e. a cycle the resolver breaks to 0. That collapsed
+/// every row-flex container whose items have auto height (the common case) to
+/// zero height. Container auto cross-sizing must instead use each item's
+/// hypothetical cross size — explicit size if set, else content size — which has
+/// no parent dependency. Stretch is then applied to the item afterwards against
+/// the now-known container cross size (no longer circular).
+fn flex_item_cross_content_size(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+    axis: Axis,
+) -> Option<Subpixel> {
+    let size_prop = match axis {
+        Axis::Horizontal => PropertyId::Width,
+        Axis::Vertical => PropertyId::Height,
+    };
+    if let Some(prop) = styler.get_css_property(&size_prop) {
+        if let Some(formula) = flex_cross_percentage_formula(&prop, axis) {
+            return resolve(formula, node, styler);
+        }
+        let css = match axis {
+            Axis::Horizontal => css_val!(Width),
+            Axis::Vertical => css_val!(Height),
+        };
+        return resolve(css, node, styler);
+    }
+    content_based_size(styler, axis).and_then(|f| resolve(f, node, styler))
+}
+
+/// Query: the item's content-based cross size as a margin-box, for computing a
+/// container's auto cross size without the stretch cycle (see
+/// [`flex_item_cross_content_size`]).
+fn flex_item_cross_content_margin_box_query(
+    styler: &dyn StylerAccess,
+    axis: Axis,
+) -> Option<&'static Formula> {
+    if is_flex_excluded(styler) {
+        return None;
+    }
+    Some(match axis {
+        Axis::Horizontal => compute!(fused_flex_item_cross_content_mb_h),
+        Axis::Vertical => compute!(fused_flex_item_cross_content_mb_v),
+    })
+}
+
+fn fused_flex_item_cross_content_mb_h(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
+    let cross = flex_item_cross_content_size(node, styler, resolve, Axis::Horizontal)?;
+    let ml = resolve(css_prop!(MarginLeft), node, styler).unwrap_or(Subpixel::ZERO);
+    let mr = resolve(css_prop!(MarginRight), node, styler).unwrap_or(Subpixel::ZERO);
+    Some(cross + ml + mr)
+}
+
+fn fused_flex_item_cross_content_mb_v(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
+    let cross = flex_item_cross_content_size(node, styler, resolve, Axis::Vertical)?;
     let mt = resolve(css_prop!(MarginTop), node, styler).unwrap_or(Subpixel::ZERO);
     let mb = resolve(css_prop!(MarginBottom), node, styler).unwrap_or(Subpixel::ZERO);
     Some(cross + mt + mb)

@@ -13,13 +13,98 @@ type ResolveFn<'a> =
 
 /// Query function that returns a size formula based on the display property.
 /// Returns `None` if the display property isn't available yet.
+/// Used size along `axis`: the base (display/explicit/content) size clamped to
+/// `min-width`/`max-width` (or height). Per CSS 2.2 §10.4/§10.7, `max` applies
+/// first, then `min` (min wins on conflict). Returns the base size directly when
+/// neither constraint is present (the common case — no extra cache entry).
 pub fn size_query(styler: &dyn StylerAccess, axis: Axis) -> Option<&'static Formula> {
+    let (min_id, max_id) = match axis {
+        Axis::Horizontal => (PropertyId::MinWidth, PropertyId::MaxWidth),
+        Axis::Vertical => (PropertyId::MinHeight, PropertyId::MaxHeight),
+    };
+    let has_min = styler.get_css_property(&min_id).is_some();
+    let has_max = styler.get_css_property(&max_id).is_some();
+    if !has_min && !has_max {
+        return size_query_unclamped(styler, axis);
+    }
+    // A constraint exists — wrap the base size in a clamp.
+    Some(match axis {
+        Axis::Horizontal => compute!(clamped_size_h),
+        Axis::Vertical => compute!(clamped_size_v),
+    })
+}
+
+fn clamped_size_h(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
+    clamp_size(node, styler, resolve, Axis::Horizontal)
+}
+
+fn clamped_size_v(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
+    clamp_size(node, styler, resolve, Axis::Vertical)
+}
+
+fn clamp_size(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+    axis: Axis,
+) -> Option<Subpixel> {
+    let mut size = size_query_unclamped(styler, axis).and_then(|f| resolve(f, node, styler))?;
+    let (min_f, max_f) = match axis {
+        Axis::Horizontal => (css_val!(MinWidth), css_val!(MaxWidth)),
+        Axis::Vertical => (css_val!(MinHeight), css_val!(MaxHeight)),
+    };
+    // `max-width: none` / `min-width: auto` resolve to None → no clamp.
+    if let Some(max) = resolve(max_f, node, styler) {
+        size = size.min(max);
+    }
+    if let Some(min) = resolve(min_f, node, styler) {
+        size = size.max(min);
+    }
+    Some(size)
+}
+
+/// The base size before min/max clamping (see [`size_query`]).
+fn size_query_unclamped(styler: &dyn StylerAccess, axis: Axis) -> Option<&'static Formula> {
+    // CSS Display §2.5: `display: none` removes the element AND its entire
+    // subtree from the box tree. The per-element queries resolve each node in
+    // isolation, so a descendant of a `display:none` element would otherwise
+    // still compute a box (only the element directly carrying `display:none`
+    // gets suppressed). Gate every node — element or text — on an ancestor
+    // walk so the whole subtree generates no box, matching Chrome.
+    if super::subtree_display_none(styler) {
+        return None;
+    }
+
+    // `<br>` is a zero-width forced break that occupies its line box vertically
+    // (Chrome reports its height as the line-height).
+    if styler.forces_line_break_after() {
+        return match axis {
+            Axis::Horizontal => Some(inline_width!()),
+            Axis::Vertical => Some(super::block::br_height()),
+        };
+    }
+
     // Intrinsic nodes (text nodes): return InlineWidth/InlineHeight so the
     // resolver's inline aggregation handles text measurement and line breaking.
     if styler.is_intrinsic() {
         DisplayType::of(styler)?;
         return match axis {
             Axis::Horizontal => Some(inline_width!()),
+            // The text run's OWN rect is the glyph box; the surrounding line box
+            // (which sizes the block via `block_child_height_query`) keeps the
+            // full `line-height`. With `normal` line-height the two coincide, so
+            // only split when an explicit line-height applies.
+            Axis::Vertical if super::has_explicit_line_height(styler) => {
+                Some(inline_box_height!())
+            }
             Axis::Vertical => Some(inline_height!()),
         };
     }
@@ -78,17 +163,81 @@ pub fn size_query(styler: &dyn StylerAccess, axis: Axis) -> Option<&'static Form
             Axis::Horizontal => PropertyId::Width,
             Axis::Vertical => PropertyId::Height,
         };
-        if let Some(prop) = styler.get_css_property(&explicit_prop) {
+        if let Some(prop) = styler.get_css_property(&explicit_prop)
+            && !is_auto_size(&prop)
+        {
             // Handle keyword sizes (min-content, max-content) which cannot
             // be resolved to a numeric value by css_val!.
             if let Some(keyword_formula) = keyword_size_formula(prop, styler, axis) {
                 return Some(keyword_formula);
             }
-            return match axis {
-                Axis::Horizontal => Some(css_val!(Width)),
-                Axis::Vertical => Some(css_val!(Height)),
-            };
+            // The used (border-box) size. With `box-sizing: border-box` the
+            // specified `width`/`height` IS the border box. With the default
+            // `content-box`, it is the CONTENT box, so padding + border are
+            // added to get the border box (CSS Box §4.1).
+            return Some(if is_border_box(styler) {
+                match axis {
+                    Axis::Horizontal => css_val!(Width),
+                    Axis::Vertical => css_val!(Height),
+                }
+            } else {
+                match axis {
+                    Axis::Horizontal => add!(
+                        css_val!(Width),
+                        css_prop!(PaddingLeft),
+                        css_prop!(PaddingRight),
+                        css_prop!(BorderLeftWidth),
+                        css_prop!(BorderRightWidth),
+                    ),
+                    Axis::Vertical => add!(
+                        css_val!(Height),
+                        css_prop!(PaddingTop),
+                        css_prop!(PaddingBottom),
+                        css_prop!(BorderTopWidth),
+                        css_prop!(BorderBottomWidth),
+                    ),
+                }
+            });
         }
+    }
+
+    // aspect-ratio (CSS Sizing 4 §4.1): with no explicit height but a definite
+    // width and an `aspect-ratio`, the height is derived (height = width /
+    // ratio). Without this, the common responsive-image pattern
+    // (`width: 100%; aspect-ratio: …`, no height attr) collapses to 0 height and
+    // produces no box. Width-from-height (auto width + explicit height) is the
+    // rarer case and left to content sizing.
+    if axis == Axis::Vertical && !is_inline && !is_table_internal {
+        if let Some(formula) = aspect_ratio_height(styler) {
+            return Some(formula);
+        }
+    }
+
+    // Inline-block with no explicit width is shrink-to-fit: it sizes to its
+    // content's max-content width (plus padding+border), NOT the container fill
+    // a block uses. (`DisplayType` folds inline-block to Block, which would
+    // otherwise make every auto-width inline-block fill its line.)
+    if axis == Axis::Horizontal && super::is_inline_block(styler) {
+        return Some(add!(
+            max_content_width!(),
+            css_prop!(PaddingLeft),
+            css_prop!(PaddingRight),
+            css_prop!(BorderLeftWidth),
+            css_prop!(BorderRightWidth),
+        ));
+    }
+
+    // Absolutely-positioned box with auto width but BOTH `left` and `right`
+    // definite: its width stretches to fill the gap (CSS 2.2 §10.3.7) —
+    // `width = containing-block(padding-box) width − left − right`. The common
+    // full-bleed overlay (`left:0; right:0`). Containing block taken as the
+    // parent (the positioned-parent case).
+    if axis == Axis::Horizontal
+        && is_absolutely_positioned(styler)
+        && inset_definite(styler, &PropertyId::Left)
+        && inset_definite(styler, &PropertyId::Right)
+    {
+        return Some(compute!(abs_stretch_width));
     }
 
     // Inline element containing a block child: per CSS 2.2 §9.2.1.1,
@@ -99,6 +248,59 @@ pub fn size_query(styler: &dyn StylerAccess, axis: Axis) -> Option<&'static Form
     }
 
     display_type?.size(styler, axis)
+}
+
+/// True if `box-sizing: border-box` (the specified width/height is the border
+/// box). Default is `content-box`, so absence returns false.
+fn is_border_box(styler: &dyn StylerAccess) -> bool {
+    use lightningcss::properties::size::BoxSizing;
+    matches!(
+        styler.get_css_property(&PropertyId::BoxSizing(
+            lightningcss::vendor_prefix::VendorPrefix::None
+        )),
+        Some(lightningcss::properties::Property::BoxSizing(BoxSizing::BorderBox, _))
+    )
+}
+
+/// True for `position: absolute` or `fixed`.
+fn is_absolutely_positioned(styler: &dyn StylerAccess) -> bool {
+    use lightningcss::properties::position::Position;
+    matches!(
+        styler.get_css_property(&PropertyId::Position),
+        Some(lightningcss::properties::Property::Position(
+            Position::Absolute | Position::Fixed
+        ))
+    )
+}
+
+/// True if an inset is a definite length/percentage (not `auto`/absent).
+fn inset_definite(styler: &dyn StylerAccess, prop_id: &PropertyId<'static>) -> bool {
+    use lightningcss::values::length::LengthPercentageOrAuto::LengthPercentage as LP;
+    use lightningcss::properties::Property::{Bottom, Left, Right, Top};
+    matches!(
+        styler.get_css_property(prop_id),
+        Some(Left(LP(_)) | Right(LP(_)) | Top(LP(_)) | Bottom(LP(_)))
+    )
+}
+
+/// Width of an absolute box stretched between definite `left` and `right`:
+/// parent padding-box width − left − right.
+fn abs_stretch_width(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
+    let parent = styler.related(SingleRelationship::Parent);
+    let p = parent.as_ref();
+    let pid = parent.node_id();
+    let pw = size_query(p, Axis::Horizontal)
+        .and_then(|f| resolve(f, pid, p))
+        .unwrap_or(Subpixel::ZERO);
+    let pbl = resolve(css_prop!(BorderLeftWidth), pid, p).unwrap_or(Subpixel::ZERO);
+    let pbr = resolve(css_prop!(BorderRightWidth), pid, p).unwrap_or(Subpixel::ZERO);
+    let left = resolve(css_prop!(Left), node, styler).unwrap_or(Subpixel::ZERO);
+    let right = resolve(css_prop!(Right), node, styler).unwrap_or(Subpixel::ZERO);
+    Some((pw - pbl - pbr - left - right).max(Subpixel::ZERO))
 }
 
 /// Content-area size = border-box size minus padding and border.
@@ -202,6 +404,45 @@ fn keyword_size_formula(
         }
         _ => None,
     }
+}
+
+/// Whether an explicit `width`/`height` value is `auto` — not a definite size,
+/// so it must NOT short-circuit aspect-ratio / content sizing (e.g. `height:
+/// auto` on an image with an implicit aspect-ratio derives the height instead).
+fn is_auto_size(prop: &lightningcss::properties::Property<'static>) -> bool {
+    use lightningcss::properties::Property::{Height, Width};
+    use lightningcss::properties::size::Size;
+    matches!(prop, Width(Size::Auto) | Height(Size::Auto))
+}
+
+/// If `aspect-ratio` specifies a ratio, return a formula deriving the box's
+/// height from its resolved width (`height = width × ratio.h / ratio.w`).
+/// Returns `None` for `aspect-ratio: auto` (no ratio) or when the property is
+/// absent, so the caller falls back to content height.
+fn aspect_ratio_height(styler: &dyn StylerAccess) -> Option<&'static Formula> {
+    match styler.get_css_property(&PropertyId::AspectRatio) {
+        Some(lightningcss::properties::Property::AspectRatio(ar)) if ar.ratio.is_some() => {
+            Some(compute!(fused_aspect_ratio_height))
+        }
+        _ => None,
+    }
+}
+
+fn fused_aspect_ratio_height(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
+    let ratio = match styler.get_css_property(&PropertyId::AspectRatio) {
+        Some(lightningcss::properties::Property::AspectRatio(ar)) => ar.ratio?,
+        _ => return None,
+    };
+    // Ratio(width, height); guard against degenerate/zero ratios.
+    if ratio.0 <= 0.0 || ratio.1 <= 0.0 {
+        return None;
+    }
+    let width = size_query(styler, Axis::Horizontal).and_then(|f| resolve(f, node, styler))?;
+    Some(Subpixel::from_f32(width.to_f32() * ratio.1 / ratio.0))
 }
 
 /// Margin-box size = border-box size + margins.

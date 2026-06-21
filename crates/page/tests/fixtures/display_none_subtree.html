@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>display:none subtree pruning</title>
+  <style>
+    .box { width: 200px; height: 50px; }
+    .gone { display: none; }
+  </style>
+</head>
+<body style="margin: 0;">
+  <!-- Visible content lays out normally. -->
+  <div class="box" id="a"></div>
+
+  <!-- display:none must remove the element AND its entire subtree: none of
+       the nested children below may generate a box (they did before the fix). -->
+  <div class="gone">
+    <div class="box"><p>hidden</p></div>
+    <span class="box">also hidden</span>
+    <div class="box" style="width: 999px; height: 999px;">explicit size still hidden</div>
+  </div>
+
+  <!-- The next sibling sits directly below #a (the display:none block
+       contributes no height), proving subtree removal, not just visual hiding. -->
+  <div class="box" id="b"></div>
+</body>
+</html>

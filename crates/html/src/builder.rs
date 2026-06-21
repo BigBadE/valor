@@ -20,6 +20,15 @@ pub struct TreeBuilder<F: Fn(DomUpdate) -> NodeId> {
     /// already-populated tree it is a fresh orphan document, so the parsed
     /// subtree never attaches to the real page root.
     document: NodeId,
+    /// Buffer for coalescing consecutive character tokens into ONE text node (per
+    /// the HTML tree-construction spec: append text to the previous text sibling).
+    /// html5ever emits a text run as several `append(parent, AppendText)` calls
+    /// (and splits across network chunks); we accumulate `(parent, text)` and
+    /// flush a single node when the run ends (a node is appended, the parent
+    /// changes, or `finish`). Without this Valor has N text nodes where Chrome has
+    /// 1 — breaking `children.length` and dropping a `<pre>` newline that sits in
+    /// its own token.
+    pending_text: RefCell<Option<(NodeId, String)>>,
 }
 
 impl<F: Fn(DomUpdate) -> NodeId> TreeBuilder<F> {
@@ -32,11 +41,28 @@ impl<F: Fn(DomUpdate) -> NodeId> TreeBuilder<F> {
             interner,
             element_names: RefCell::new(HashMap::new()),
             document,
+            pending_text: RefCell::new(None),
         }
     }
 
     fn emit(&self, update: DomUpdate) -> NodeId {
         (self.callback)(update)
+    }
+
+    /// Commit any buffered text run as a single text node appended to its parent.
+    fn flush_pending_text(&self) {
+        let pending = self.pending_text.borrow_mut().take();
+        if let Some((parent, text)) = pending {
+            if text.is_empty() {
+                return;
+            }
+            let text_node =
+                self.emit(DomUpdate::CreateNode(NodeData::Text(text.into_boxed_str())));
+            self.emit(DomUpdate::AppendChild {
+                parent,
+                child: text_node,
+            });
+        }
     }
 }
 
@@ -48,7 +74,9 @@ impl<F: Fn(DomUpdate) -> NodeId> TreeSink for TreeBuilder<F> {
     where
         F: 'a;
 
-    fn finish(self) -> Self::Output {}
+    fn finish(self) -> Self::Output {
+        self.flush_pending_text();
+    }
 
     fn parse_error(&self, _msg: std::borrow::Cow<'static, str>) {}
 
@@ -96,19 +124,39 @@ impl<F: Fn(DomUpdate) -> NodeId> TreeSink for TreeBuilder<F> {
     fn append(&self, parent: &Self::Handle, child: NodeOrText<Self::Handle>) {
         match child {
             NodeOrText::AppendNode(node) => {
+                // A node ends the current text run: commit it first so DOM order
+                // (text then node) is preserved.
+                self.flush_pending_text();
                 self.emit(DomUpdate::AppendChild {
                     parent: *parent,
                     child: node,
                 });
             }
             NodeOrText::AppendText(text) => {
-                let text_node = self.emit(DomUpdate::CreateNode(NodeData::Text(
-                    text.to_string().into_boxed_str(),
-                )));
-                self.emit(DomUpdate::AppendChild {
-                    parent: *parent,
-                    child: text_node,
-                });
+                // Coalesce with the in-progress run if it targets the same parent;
+                // otherwise flush the old run and start a new one. (Adjacent text
+                // tokens to one parent are never interrupted by a text append to a
+                // different parent without an intervening node append, which also
+                // flushes — so same-parent buffering is sufficient.)
+                let mut pending = self.pending_text.borrow_mut();
+                match pending.as_mut() {
+                    Some((p, buf)) if *p == *parent => buf.push_str(&text),
+                    _ => {
+                        let prev = pending.replace((*parent, text.to_string()));
+                        drop(pending);
+                        if let Some((prev_parent, prev_text)) = prev {
+                            if !prev_text.is_empty() {
+                                let node = self.emit(DomUpdate::CreateNode(NodeData::Text(
+                                    prev_text.into_boxed_str(),
+                                )));
+                                self.emit(DomUpdate::AppendChild {
+                                    parent: prev_parent,
+                                    child: node,
+                                });
+                            }
+                        }
+                    }
+                }
             }
         }
     }

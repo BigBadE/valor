@@ -125,6 +125,7 @@ pub fn classify(prop_id: &PropertyId<'static>) -> Option<PropertyGroup> {
         | PropertyId::BorderBottomWidth
         | PropertyId::BorderLeftWidth
         | PropertyId::BorderWidth
+        | PropertyId::AspectRatio
         | PropertyId::BoxSizing(..) => Some(PropertyGroup::BoxModel),
 
         // ── Layout mode (non-inherited) ──────────────────────────
@@ -159,6 +160,7 @@ pub fn classify(prop_id: &PropertyId<'static>) -> Option<PropertyGroup> {
         | PropertyId::Overflow
         | PropertyId::OverflowX
         | PropertyId::OverflowY
+        | PropertyId::VerticalAlign
         | PropertyId::BorderSpacing => Some(PropertyGroup::Layout),
 
         // ── Position (non-inherited) ─────────────────────────────
@@ -174,6 +176,7 @@ pub fn classify(prop_id: &PropertyId<'static>) -> Option<PropertyGroup> {
         | PropertyId::Inset
         | PropertyId::InsetBlock
         | PropertyId::InsetInline
+        | PropertyId::Transform(..)
         | PropertyId::ZIndex => Some(PropertyGroup::Position),
 
         _ => None,

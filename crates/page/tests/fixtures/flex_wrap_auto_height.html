@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>flex wrap auto cross-size from content</title>
+  <style>
+    /* 3 items of 50px in a 120px wrap container → 2 rows. Container cross size
+       (height) must come from content row heights (50 + 30), not collapse via
+       the stretch self-cycle. Items have no explicit height. */
+    .wrap { display: flex; flex-wrap: wrap; width: 120px; }
+    .item { width: 50px; }
+    .b30 { height: 30px; }
+    .b50 { height: 50px; }
+  </style>
+</head>
+<body style="margin: 0;">
+  <div class="wrap">
+    <div class="item"><div class="b30"></div></div>
+    <div class="item"><div class="b50"></div></div>
+    <div class="item"><div class="b30"></div></div>
+  </div>
+</body>
+</html>

@@ -224,6 +224,17 @@ fn no_deps() -> Arc<[Key]> {
     Arc::from(Vec::new())
 }
 
+/// True if the element's `white-space` suppresses line wrapping (`nowrap` or
+/// `pre`). Such text is measured on a single line (no `max_width`). The read is
+/// recorded as a dependency by the `StylerAccess` impl, so a change reflows.
+fn white_space_no_wrap(styler: &dyn StylerAccess) -> bool {
+    use lightningcss::properties::text::WhiteSpace;
+    matches!(
+        styler.get_css_property(&PropertyId::WhiteSpace),
+        Some(Property::WhiteSpace(WhiteSpace::NoWrap | WhiteSpace::Pre))
+    )
+}
+
 /// One in-progress force on the current thread: the entry being computed and
 /// the set of entries it has read so far. Becomes the entry's `deps`.
 struct ForceFrame {
@@ -407,6 +418,22 @@ pub trait StylerAccess: Send + Sync {
     /// stylers not backed by a DOM node (e.g. test mocks).
     fn get_attribute(&self, _name: &str) -> Option<Box<str>> {
         None
+    }
+
+    /// The element's lowercase tag name (e.g. `"br"`, `"hr"`), or `None` for text
+    /// nodes and stylers not backed by a DOM element. Used by layout for the few
+    /// elements whose behavior isn't expressible in the CSS cascade (a forced
+    /// line break, etc.). The default returns `None`.
+    fn tag_name(&self) -> Option<Box<str>> {
+        None
+    }
+
+    /// Whether this element forces a line break *after* itself while still sitting
+    /// on the current line — i.e. `<br>`. Distinct from a block-level child (which
+    /// returns `None` from the inline main-size query and gets its own line). The
+    /// default returns `false`.
+    fn forces_line_break_after(&self) -> bool {
+        false
     }
 
     /// Measure text with the node's font properties.
@@ -1666,9 +1693,31 @@ impl ResolveContext {
             }
 
             let max_width = match mode {
-                MeasureMode::FitAvailable => Some(self.containing_block_width(styler)),
+                // InlineBoxHeight must wrap (like FitAvailable) to span all lines.
+                // `white-space: nowrap`/`pre` suppress wrapping → measure on one
+                // line (max_width = None) so the run keeps its full width and
+                // single-line height instead of wrapping to the container.
+                MeasureMode::FitAvailable | MeasureMode::InlineBoxHeight
+                    if !white_space_no_wrap(styler) =>
+                {
+                    Some(self.containing_block_width(styler))
+                }
+                // `white-space: pre`/`pre-wrap` preserve newlines as forced line
+                // breaks, so text containing one must be measured multi-line (the
+                // single-line path reports just one line-height). A very large
+                // wrap width counts the explicit `\n` breaks without introducing
+                // any soft wrapping.
+                MeasureMode::FitAvailable | MeasureMode::InlineBoxHeight
+                    if text.contains('\n') =>
+                {
+                    Some(1.0e7)
+                }
+                MeasureMode::FitAvailable | MeasureMode::InlineBoxHeight => None,
                 MeasureMode::MinContent => Some(0.0), // height at narrowest
-                MeasureMode::MaxContent | MeasureMode::Baseline => None,
+                MeasureMode::MaxContent
+                | MeasureMode::Baseline
+                | MeasureMode::HalfLeading
+                | MeasureMode::Descent => None,
             };
 
             let m = styler.measure_text(&text, max_width)?;
@@ -1676,6 +1725,24 @@ impl ResolveContext {
             return Some(Subpixel::from_f32(match (axis, mode) {
                 (MeasureAxis::Width, _) => m.width,
                 (MeasureAxis::Height, MeasureMode::Baseline) => m.ascent,
+                // The glyph-box span: first line's glyph top to last line's glyph
+                // bottom. For 1 line this is `ascent + descent`; for N lines it is
+                // `total_height - line_height + (ascent + descent)` (the run is the
+                // line box minus the top half-leading of the first line and the
+                // bottom half-leading of the last).
+                (MeasureAxis::Height, MeasureMode::InlineBoxHeight) => {
+                    m.height - m.line_height + m.ascent + m.descent
+                }
+                // Half the gap between the line box (`line_height`) and the glyph
+                // box, clamped ≥ 0. Chrome floors the top half-leading (the odd
+                // pixel goes below the text).
+                (MeasureAxis::Height, MeasureMode::HalfLeading) => {
+                    ((m.line_height - m.ascent - m.descent) / 2.0).max(0.0).floor()
+                }
+                // Descent below the baseline (raw glyph metric, paired with
+                // `Baseline`'s ascent). Explicit `line-height` leading is added by
+                // the strut, not the run, so this stays the glyph descent.
+                (MeasureAxis::Height, MeasureMode::Descent) => m.descent,
                 (MeasureAxis::Height, _) => m.height,
             }));
         }
@@ -1855,6 +1922,13 @@ impl ResolveContext {
             }
 
             lines.last_mut().unwrap().push(idx);
+
+            // A `<br>` sits on the current line, then forces everything after it
+            // onto a new line (a break *after*, unlike a block child's own line).
+            if child.forces_line_break_after() {
+                lines.push(Vec::new());
+                line_used = 0.0;
+            }
         }
 
         // Remove trailing empty line (from block-item flush).
@@ -1992,7 +2066,15 @@ impl ResolveContext {
                 }
             }
 
-            let line_val = aggregate_values(params.within_line_agg, &item_values);
+            let mut line_val = aggregate_values(params.within_line_agg, &item_values);
+            // Apply the per-line strut floor (the block's font metrics), so a
+            // text-less line is still at least the strut's height.
+            if let Some(floor) = params.per_line_floor
+                && let Some(f) = self.resolve(floor, node, styler)
+                && f > line_val
+            {
+                line_val = f;
+            }
             line_values.push(line_val);
         }
 
@@ -2157,7 +2239,13 @@ impl ResolveContext {
                     item_values.push(val);
                 }
             }
-            let line_val = aggregate_values(params.within_line_agg, &item_values);
+            let mut line_val = aggregate_values(params.within_line_agg, &item_values);
+            if let Some(floor) = params.per_line_floor
+                && let Some(f) = self.resolve(floor, parent_node, parent.as_ref())
+                && f > line_val
+            {
+                line_val = f;
+            }
             line_values.push(line_val);
         }
 

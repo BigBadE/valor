@@ -158,6 +158,67 @@ fn js_style_mutation_reflows_sibling() {
     );
 }
 
+/// Revealing a `display:none` *ancestor* via JS must lay out its whole subtree.
+///
+/// `display:none` prunes the entire subtree from the box tree (not just the
+/// element carrying it), so a nested child starts with no box. When JS flips
+/// the ancestor to `display:block`, the descendant must gain a box — i.e. the
+/// subtree-pruning decision has to be invalidated and recomputed for every
+/// descendant, not just the toggled element. This guards the ancestor-walk in
+/// `size_query` against going stale on dynamic reveal (the common SPA pattern
+/// of shipping content hidden and un-hiding it after hydration).
+#[test]
+fn js_unhide_ancestor_lays_out_subtree() {
+    let html = "<html><head><style>html,body{margin:0;padding:0}\
+        .box{width:100px;height:30px}</style></head><body>\
+        <div id=\"p\" style=\"display:none\">\
+        <div class=\"box\" id=\"child\"></div>\
+        </div>\
+        </body></html>";
+
+    let browser = Browser::default();
+    let page = browser.new_page_headless();
+    let collector = Arc::new(LayoutCollector {
+        layout: Mutex::new(LayoutState::new(
+            page.styler.clone(),
+            page.db.clone(),
+            VW,
+            VH,
+        )),
+    });
+    browser
+        .subscriptions()
+        .add_subscriber(Box::new(CollectorSubscriber(collector.clone())));
+    page.load_html(stream::iter(vec![html.to_owned()]));
+
+    let child = find_by_id(&page.tree, "child");
+    let before = collector.layout.lock().expect("lock").get_node(child);
+    assert_eq!(
+        before.width, None,
+        "baseline: child of display:none ancestor has no box; got {before:?}"
+    );
+
+    // Reveal the ancestor.
+    let mut engine = JsEngine::new().expect("engine");
+    engine
+        .attach_dom(
+            page.tree.clone(),
+            page.styler.clone(),
+            page.subscriptions.clone(),
+        )
+        .expect("attach_dom");
+    engine
+        .eval("document.getElementById('p').style.display = 'block';")
+        .expect("eval");
+
+    let after = collector.layout.lock().expect("lock").get_node(child);
+    assert_eq!(
+        after.width,
+        Some(px(100)),
+        "child must lay out after ancestor revealed; got {after:?}"
+    );
+}
+
 /// `classList.add(...)` applies a stylesheet rule and reflows.
 #[test]
 fn js_classlist_add_applies_rule() {

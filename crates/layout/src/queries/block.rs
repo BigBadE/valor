@@ -91,6 +91,13 @@ fn inline_main_size_query(styler: &dyn StylerAccess) -> Option<&'static Formula>
     ) {
         return Some(inline_width!());
     }
+    // An inline-block is an atomic inline: it sits *on* the line (contributing
+    // its own border-box width to the line advance) rather than forcing a break
+    // the way a block-level child does. `DisplayType` folds inline-block to
+    // `Block`, so detect it explicitly.
+    if super::is_inline_block(styler) {
+        return super::size::size_query(styler, Axis::Horizontal);
+    }
     // Block-level child: return None to force line break.
     None
 }
@@ -118,6 +125,410 @@ fn block_child_height_query(styler: &dyn StylerAccess) -> Option<&'static Formul
         // Block-level children use height with sibling margin collapse.
         Some(_) => collapsed_margin_box_height(styler),
     }
+}
+
+/// Per-child ascent (height above the line's baseline) for the baseline-aware
+/// line-box model. Text/inline → font ascent; an inline-block (default
+/// `vertical-align: baseline`) sits with its bottom margin edge on the baseline,
+/// so its whole margin-box height is ascent; a block child (forces its own line)
+/// contributes its full margin-collapsed height as ascent, 0 descent.
+fn block_child_ascent_query(styler: &dyn StylerAccess) -> Option<&'static Formula> {
+    if styler.is_intrinsic() {
+        return Some(inline_baseline!());
+    }
+    // `<br>` carries the line's font metrics so it spans the full line box and
+    // its baseline matches the strut (sits at the line top, y = 0).
+    if styler.forces_line_break_after() {
+        return Some(&STRUT_ASCENT);
+    }
+    match super::DisplayType::of_element(styler) {
+        None => None,
+        Some(super::DisplayType::Inline) => Some(compute!(inline_item_va_ascent)),
+        Some(_) => {
+            if super::is_inline_block(styler) {
+                Some(compute!(inline_item_va_ascent))
+            } else {
+                collapsed_margin_box_height(styler)
+            }
+        }
+    }
+}
+
+/// Ascent of an inline-block for baseline alignment. Per CSS, its baseline is the
+/// baseline of its last in-flow line box (its inline content), offset by the top
+/// margin/border/padding; if it has no in-flow line box (empty or replaced), the
+/// baseline is the bottom margin edge, i.e. the full margin-box height.
+fn inline_block_ascent(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
+    if let Some(inner) = resolve(inline_baseline!(), node, styler) {
+        let mt = resolve(css_prop!(MarginTop), node, styler).unwrap_or(Subpixel::ZERO);
+        let bt = resolve(css_prop!(BorderTopWidth), node, styler).unwrap_or(Subpixel::ZERO);
+        let pt = resolve(css_prop!(PaddingTop), node, styler).unwrap_or(Subpixel::ZERO);
+        return Some(inner + mt + bt + pt);
+    }
+    margin_box_size_query(styler, Axis::Vertical).and_then(|f| resolve(f, node, styler))
+}
+
+/// Descent of an inline-block below its baseline = margin-box height − ascent
+/// (clamped ≥ 0), so a box whose baseline sits above its bottom contributes the
+/// remainder below the line's baseline.
+fn inline_block_descent(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
+    let margin_box = margin_box_size_query(styler, Axis::Vertical)
+        .and_then(|f| resolve(f, node, styler))
+        .unwrap_or(Subpixel::ZERO);
+    let ascent = inline_block_ascent(node, styler, resolve).unwrap_or(Subpixel::ZERO);
+    Some((margin_box - ascent).max(Subpixel::ZERO))
+}
+
+/// The element's `vertical-align` keyword (default `baseline`). `Length`/`%`
+/// values are treated as baseline for now.
+fn vertical_align_kw(
+    styler: &dyn StylerAccess,
+) -> lightningcss::properties::font::VerticalAlignKeyword {
+    use lightningcss::properties::font::{VerticalAlign, VerticalAlignKeyword};
+    match styler.get_css_property(&PropertyId::VerticalAlign) {
+        Some(lightningcss::properties::Property::VerticalAlign(VerticalAlign::Keyword(k))) => k,
+        _ => VerticalAlignKeyword::Baseline,
+    }
+}
+
+/// The item's baseline-relative ascent/descent (before `vertical-align`): an
+/// inline-block uses its internal baseline / margin box; an inline element uses
+/// its inline content's baseline.
+fn item_base_a_d(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> (Subpixel, Subpixel) {
+    if super::is_inline_block(styler) {
+        (
+            inline_block_ascent(node, styler, resolve).unwrap_or(Subpixel::ZERO),
+            inline_block_descent(node, styler, resolve).unwrap_or(Subpixel::ZERO),
+        )
+    } else {
+        (
+            resolve(inline_baseline!(), node, styler).unwrap_or(Subpixel::ZERO),
+            resolve(inline_descent!(), node, styler).unwrap_or(Subpixel::ZERO),
+        )
+    }
+}
+
+/// Parent line's font metrics (ascent, descent, x-height) in px — the reference
+/// box `vertical-align` aligns against. Measured on the parent ("x").
+fn parent_font_metrics(styler: &dyn StylerAccess) -> (Subpixel, Subpixel, Subpixel) {
+    let parent = styler.related(SingleRelationship::Parent);
+    parent.measure_text("x", None).map_or(
+        (Subpixel::ZERO, Subpixel::ZERO, Subpixel::ZERO),
+        |m| {
+            (
+                Subpixel::from_f32(m.ascent),
+                Subpixel::from_f32(m.descent),
+                Subpixel::from_f32(m.x_height),
+            )
+        },
+    )
+}
+
+/// `vertical-align`-adjusted ascent (distance the item rises above the line's
+/// baseline). `middle`/`text-top`/`text-bottom` are exact; `baseline` and the
+/// not-yet-modeled `top`/`bottom`/`sub`/`super` fall back to the box's own
+/// baseline ascent.
+fn inline_item_va_ascent(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
+    use lightningcss::properties::font::VerticalAlignKeyword as K;
+    let (ba, bd) = item_base_a_d(node, styler, resolve);
+    let height = ba + bd;
+    let two = Subpixel::raw(2);
+    Some(match vertical_align_kw(styler) {
+        K::Middle => {
+            let (.., px) = parent_font_metrics(styler);
+            height / two + px / two
+        }
+        K::TextTop => parent_font_metrics(styler).0,
+        K::TextBottom => (height - parent_font_metrics(styler).1).max(Subpixel::ZERO),
+        _ => ba,
+    })
+}
+
+/// `vertical-align`-adjusted descent (distance the item drops below the baseline).
+fn inline_item_va_descent(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
+    use lightningcss::properties::font::VerticalAlignKeyword as K;
+    let (ba, bd) = item_base_a_d(node, styler, resolve);
+    let height = ba + bd;
+    let two = Subpixel::raw(2);
+    Some(match vertical_align_kw(styler) {
+        K::Middle => {
+            let (.., px) = parent_font_metrics(styler);
+            (height / two - px / two).max(Subpixel::ZERO)
+        }
+        K::TextTop => (height - parent_font_metrics(styler).0).max(Subpixel::ZERO),
+        K::TextBottom => parent_font_metrics(styler).1,
+        _ => bd,
+    })
+}
+
+/// Per-child descent (depth below the line's baseline) for the baseline-aware
+/// line-box model. Text/inline → font descent; inline-block and block children
+/// have their baseline at the bottom margin edge, so descent is 0.
+fn block_child_descent_query(styler: &dyn StylerAccess) -> Option<&'static Formula> {
+    if styler.is_intrinsic() {
+        return Some(inline_descent!());
+    }
+    if styler.forces_line_break_after() {
+        return Some(&STRUT_DESCENT);
+    }
+    match super::DisplayType::of_element(styler) {
+        None => None,
+        Some(super::DisplayType::Inline) => Some(compute!(inline_item_va_descent)),
+        Some(_) => {
+            if super::is_inline_block(styler) {
+                Some(compute!(inline_item_va_descent))
+            } else {
+                Some(&ZERO_GAP)
+            }
+        }
+    }
+}
+
+/// The gate for the baseline-aware line-box (IFC) model: *every* child is
+/// inline-level (text, inline, or inline-block) AND at least one child is a real
+/// inline *element* (an inline element or an inline-block) — i.e. the block holds
+/// mixed inline content that must share line boxes, not just a single text run.
+///
+/// A block-level child would need an anonymous block box around the inline run
+/// (not modeled) and would wrongly pick up the per-line strut, so mixed
+/// block/inline blocks keep the prior model. A block whose only content is a lone
+/// text run also keeps the prior model (block offset already places it correctly)
+/// — so the overwhelmingly common single-text-run block is byte-identical.
+pub(crate) fn block_has_atomic_inline(styler: &dyn StylerAccess) -> bool {
+    let mut has_inline_element = false;
+    for child in styler.related_iter(MultiRelationship::Children) {
+        let child = child.as_ref();
+        if child.is_intrinsic() {
+            continue; // text run
+        }
+        if super::is_inline_block(child) {
+            has_inline_element = true;
+            continue;
+        }
+        match super::DisplayType::of_element(child) {
+            None => continue,                                 // display:none
+            Some(super::DisplayType::Inline) => has_inline_element = true,
+            Some(_) => return false,                          // block-level child
+        }
+    }
+    has_inline_element
+}
+
+/// The inline formatting context *strut*: a phantom inline box on every line box
+/// carrying the block's own font metrics. Its ascent/descent (with `line-height`
+/// leading split half above / half below, Chrome floors the top) keep every line
+/// at least `line-height` tall — including text-less lines of bare inline-blocks,
+/// and lines whose `line-height` exceeds the glyph box.
+fn strut_metrics(styler: &dyn StylerAccess) -> Option<(Subpixel, Subpixel)> {
+    let m = styler.measure_text("x", None)?;
+    let leading = (m.line_height - m.ascent - m.descent).max(0.0);
+    let top = (leading / 2.0).floor();
+    let bottom = leading - top;
+    Some((
+        Subpixel::from_f32(m.ascent + top),
+        Subpixel::from_f32(m.descent + bottom),
+    ))
+}
+
+fn strut_ascent(_node: NodeId, styler: &dyn StylerAccess, _r: &mut ResolveFn<'_>) -> Option<Subpixel> {
+    strut_metrics(styler).map(|(a, _)| a)
+}
+
+fn strut_descent(_node: NodeId, styler: &dyn StylerAccess, _r: &mut ResolveFn<'_>) -> Option<Subpixel> {
+    strut_metrics(styler).map(|(_, d)| d)
+}
+
+static STRUT_ASCENT: Formula = Formula::Compute(strut_ascent);
+static STRUT_DESCENT: Formula = Formula::Compute(strut_descent);
+
+fn br_height_fn(
+    _node: NodeId,
+    styler: &dyn StylerAccess,
+    _r: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
+    strut_metrics(styler).map(|(a, d)| a + d)
+}
+
+/// A `<br>`'s own box height = the font's line box (ascent + descent + leading),
+/// matching Chrome (which gives the break element the line-height it sits on).
+pub(crate) fn br_height() -> &'static Formula {
+    compute!(br_height_fn)
+}
+
+/// The line's max ascent over the inline-level items sharing the current item's
+/// line (same line assignment as the height aggregation).
+macro_rules! line_max_ascent_formula {
+    () => {
+        line_item_aggregate!(
+            agg: Max,
+            rel: OrderedChildren,
+            query: block_child_ascent_query,
+            item_main_size: inline_main_size_query,
+            available_main: &CONTENT_WIDTH,
+            gap: &ZERO_GAP,
+        )
+    };
+}
+
+/// Σ over the previous lines of the line's max ascent (strut-floored) — the upper
+/// half of the height of everything above the current item's line.
+macro_rules! prev_lines_ascent_formula {
+    () => {
+        prev_lines_aggregate!(
+            line_agg: Sum,
+            within_line_agg: Max,
+            item_main_size: inline_main_size_query,
+            item_value: block_child_ascent_query,
+            available_main: &CONTENT_WIDTH,
+            gap: &ZERO_GAP,
+            line_gap: &ZERO_GAP,
+            per_line_floor: Some(&STRUT_ASCENT),
+        )
+    };
+}
+
+/// Σ over the previous lines of the line's max descent (strut-floored).
+macro_rules! prev_lines_descent_formula {
+    () => {
+        prev_lines_aggregate!(
+            line_agg: Sum,
+            within_line_agg: Max,
+            item_main_size: inline_main_size_query,
+            item_value: block_child_descent_query,
+            available_main: &CONTENT_WIDTH,
+            gap: &ZERO_GAP,
+            line_gap: &ZERO_GAP,
+            per_line_floor: Some(&STRUT_DESCENT),
+        )
+    };
+}
+
+/// Vertical offset of an inline-level item within a baseline-aligned line box:
+/// `Σ previous-lines height  +  (lineBaseline − ownAscent)`, where the line
+/// baseline is `max(items' ascents, strut ascent)`, so every item on the line
+/// shares one baseline (a tall inline-block pushes shorter text down to it) and
+/// wrapped lines stack below the lines above (each at least the strut height).
+fn inline_item_baseline_y(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
+    let prev_ascent =
+        resolve(prev_lines_ascent_formula!(), node, styler).unwrap_or(Subpixel::ZERO);
+    let prev_descent =
+        resolve(prev_lines_descent_formula!(), node, styler).unwrap_or(Subpixel::ZERO);
+
+    // The current line's baseline = max ascent over its items AND the strut
+    // (the block's font, which carries any `line-height` leading). So with a
+    // large `line-height` the baseline drops by the half-leading, and items align
+    // to it.
+    let items_ascent =
+        resolve(line_max_ascent_formula!(), node, styler).unwrap_or(Subpixel::ZERO);
+    let parent = styler.related(SingleRelationship::Parent);
+    let strut_ascent =
+        resolve(&STRUT_ASCENT, parent.node_id(), parent.as_ref()).unwrap_or(Subpixel::ZERO);
+    let line_baseline = items_ascent.max(strut_ascent);
+
+    let own_ascent = block_child_ascent_query(styler)
+        .and_then(|f| resolve(f, node, styler))
+        .unwrap_or(Subpixel::ZERO);
+    Some(prev_ascent + prev_descent + line_baseline - own_ascent)
+}
+
+/// Baseline-aligned vertical offset formula for an inline-level item on a line
+/// box that contains an atomic inline (see [`inline_item_baseline_y`]).
+pub(crate) fn inline_baseline_offset_v() -> &'static Formula {
+    compute!(inline_item_baseline_y)
+}
+
+/// Border-box width of an inline-level item, for summing line advance.
+fn size_query_h(styler: &dyn StylerAccess) -> Option<&'static Formula> {
+    size_query(styler, Axis::Horizontal)
+}
+
+/// Sum of the widths of the item's previous siblings *on the same line* (the same
+/// line assignment as the height/baseline), so a wrapped item restarts at x = 0
+/// on its line rather than carrying the full prefix sum across all siblings.
+macro_rules! line_prev_width_formula {
+    () => {
+        line_item_aggregate!(
+            agg: Sum,
+            rel: PrevSiblings,
+            query: size_query_h,
+            item_main_size: inline_main_size_query,
+            available_main: &CONTENT_WIDTH,
+            gap: &ZERO_GAP,
+        )
+    };
+}
+
+/// `text-indent` contribution to an inline-level item's x, composed additively
+/// with its normal offset. Non-zero only for the block's *first* inline-level
+/// child (text / inline / inline-block), which starts the first line; nested
+/// inline content and block-level children get 0.
+pub(crate) fn first_line_indent_px(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Subpixel {
+    let prev = styler.related(SingleRelationship::PrevSibling);
+    if prev.node_id() != node {
+        return Subpixel::ZERO;
+    }
+    let inline_level = styler.is_intrinsic()
+        || super::is_inline_block(styler)
+        || matches!(
+            super::DisplayType::of_element(styler),
+            Some(super::DisplayType::Inline)
+        );
+    if !inline_level {
+        return Subpixel::ZERO;
+    }
+    let parent = styler.related(SingleRelationship::Parent);
+    if !matches!(
+        super::DisplayType::of(parent.as_ref()),
+        Some(super::DisplayType::Block)
+    ) {
+        return Subpixel::ZERO;
+    }
+    // `text-indent` is a property of the block container (it indents the block's
+    // first line). Read it from the parent block, not the inline child.
+    resolve(css_prop!(TextIndent), parent.node_id(), parent.as_ref()).unwrap_or(Subpixel::ZERO)
+}
+
+fn inline_item_x(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
+    let prefix = resolve(line_prev_width_formula!(), node, styler).unwrap_or(Subpixel::ZERO);
+    Some(prefix + first_line_indent_px(node, styler, resolve))
+}
+
+/// Wrap-aware horizontal offset for an inline-level item in a line box with an
+/// atomic inline: the prefix sum of same-line previous siblings' widths.
+pub(crate) fn inline_item_x_offset() -> &'static Formula {
+    compute!(inline_item_x)
 }
 
 /// Height contribution of a block child, accounting for sibling margin collapse.
@@ -167,7 +578,7 @@ fn fused_collapsed_margin_box_height(
 /// line-breaking). Fused into a single `Compute` — the former 4-deep `BinOp`
 /// chain (`width − padding − border`) materialized ~4 entries per container;
 /// running the subtraction inline collapses them to one.
-static CONTENT_WIDTH: Formula = Formula::Compute(fused_content_width);
+pub(crate) static CONTENT_WIDTH: Formula = Formula::Compute(fused_content_width);
 
 fn fused_content_width(
     node: NodeId,
@@ -206,6 +617,41 @@ macro_rules! children_height_formula {
     };
 }
 
+/// Σ over lines of the line's max ascent — the upper half of the baseline-aware
+/// line-box height (paired with [`children_descent_formula`]).
+macro_rules! children_ascent_formula {
+    () => {
+        line_aggregate!(
+            line_agg: Sum,
+            within_line_agg: Max,
+            item_main_size: inline_main_size_query,
+            item_value: block_child_ascent_query,
+            available_main: &CONTENT_WIDTH,
+            gap: &ZERO_GAP,
+            line_gap: &ZERO_GAP,
+            per_line_floor: Some(&STRUT_ASCENT),
+        )
+    };
+}
+
+/// Σ over lines of the line's max descent — the lower half of the baseline-aware
+/// line-box height. `line-box height = Σ maxAscent + Σ maxDescent` (sum
+/// distributes over the per-line `maxAscent + maxDescent`).
+macro_rules! children_descent_formula {
+    () => {
+        line_aggregate!(
+            line_agg: Sum,
+            within_line_agg: Max,
+            item_main_size: inline_main_size_query,
+            item_value: block_child_descent_query,
+            available_main: &CONTENT_WIDTH,
+            gap: &ZERO_GAP,
+            line_gap: &ZERO_GAP,
+            per_line_floor: Some(&STRUT_DESCENT),
+        )
+    };
+}
+
 /// Block border-box height = children line-aggregate height − collapsed
 /// first/last child margins (where they collapse through this box) + vertical
 /// padding and border.
@@ -214,7 +660,25 @@ fn fused_block_height(
     styler: &dyn StylerAccess,
     resolve: &mut ResolveFn<'_>,
 ) -> Option<Subpixel> {
-    let mut height = resolve(children_height_formula!(), node, styler).unwrap_or(Subpixel::ZERO);
+    // Baseline-aware line box when the block contains an atomic inline
+    // (inline-block): line-box height = Σ maxAscent + Σ maxDescent, so a text
+    // run's descent below a taller inline-block's baseline extends the line.
+    // Margin collapsing doesn't apply to inline content, so skip those
+    // adjustments on this path.
+    let mut height = if block_has_atomic_inline(styler) {
+        let ascent = resolve(children_ascent_formula!(), node, styler).unwrap_or(Subpixel::ZERO);
+        let descent = resolve(children_descent_formula!(), node, styler).unwrap_or(Subpixel::ZERO);
+        return Some(
+            ascent
+                + descent
+                + resolve(css_prop!(PaddingTop), node, styler).unwrap_or(Subpixel::ZERO)
+                + resolve(css_prop!(PaddingBottom), node, styler).unwrap_or(Subpixel::ZERO)
+                + resolve(css_prop!(BorderTopWidth), node, styler).unwrap_or(Subpixel::ZERO)
+                + resolve(css_prop!(BorderBottomWidth), node, styler).unwrap_or(Subpixel::ZERO),
+        );
+    } else {
+        resolve(children_height_formula!(), node, styler).unwrap_or(Subpixel::ZERO)
+    };
     if has_collapsing_first_child(styler) {
         height -= resolve(
             aggregate!(Max, Children, first_child_margin_top_query, Axis::Vertical),
@@ -444,7 +908,8 @@ fn fused_block_offset_x(
         }
     }
 
-    resolve(css_prop!(MarginLeft), node, styler).or(Some(Subpixel::ZERO))
+    let margin_left = resolve(css_prop!(MarginLeft), node, styler).unwrap_or(Subpixel::ZERO);
+    Some(margin_left + first_line_indent_px(node, styler, resolve))
 }
 
 /// Batch: each child's prefix sum of preceding siblings' vertical margin-box

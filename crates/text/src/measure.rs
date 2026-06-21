@@ -19,6 +19,8 @@ pub struct TextMetrics {
     pub ascent: f32,
     /// Descent below baseline in pixels (rounded).
     pub descent: f32,
+    /// x-height in pixels (for `vertical-align: middle`).
+    pub x_height: f32,
 }
 
 /// Result of measuring text that may wrap across multiple lines.
@@ -36,31 +38,45 @@ pub struct WrappedTextMetrics {
     pub ascent: f32,
     /// Descent below baseline in pixels (rounded).
     pub descent: f32,
+    /// x-height in pixels (for `vertical-align: middle`).
+    pub x_height: f32,
 }
 
 /// Resolve font metrics, falling back to CSS default 1.2 line-height.
+/// Returns `(line_height, ascent, descent, x_height)`.
 fn resolve_metrics(
     font_system: &mut FontSystem,
     attrs: &Attrs<'_>,
     font_size: f32,
-) -> (f32, f32, f32) {
+) -> (f32, f32, f32, f32) {
     get_font_metrics(font_system, attrs, font_size).map_or_else(
         || {
             let fallback_height = (font_size * 1.2).round();
-            (fallback_height, font_size, 0.0)
+            (fallback_height, font_size, 0.0, font_size * 0.5)
         },
-        |metrics| (metrics.line_height, metrics.ascent, metrics.descent),
+        |metrics| {
+            (
+                metrics.line_height,
+                metrics.ascent,
+                metrics.descent,
+                metrics.x_height,
+            )
+        },
     )
 }
 
 /// Measure a single line of text (no wrapping).
 ///
-/// Returns the advance width and the Chrome-compatible line height.
+/// Returns the advance width and the Chrome-compatible line height. When
+/// `line_height_override` is `Some(px)`, the CSS `line-height` value replaces the
+/// font's natural line height — the line box (and thus a single-line element's
+/// content height) becomes `px` instead of the font metric.
 pub fn measure_text(
     font_system: &mut FontSystem,
     text: &str,
     attrs: &Attrs<'_>,
     font_size: f32,
+    line_height_override: Option<f32>,
 ) -> TextMetrics {
     // Zero (or negative) font-size yields zero-area text; cosmic-text's `Buffer`
     // asserts a non-zero line height, so return empty metrics before shaping.
@@ -70,10 +86,13 @@ pub fn measure_text(
             height: 0.0,
             ascent: 0.0,
             descent: 0.0,
+            x_height: 0.0,
         };
     }
 
-    let (line_height, ascent, descent) = resolve_metrics(font_system, attrs, font_size);
+    let (font_line_height, ascent, descent, x_height) =
+        resolve_metrics(font_system, attrs, font_size);
+    let line_height = line_height_override.unwrap_or(font_line_height);
 
     // cosmic-text asserts a non-zero line height; a degenerate font can report
     // zero metrics even at a positive font-size. Shape with a positive height
@@ -100,6 +119,7 @@ pub fn measure_text(
         height: line_height,
         ascent,
         descent,
+        x_height,
     }
 }
 
@@ -112,18 +132,24 @@ pub fn measure_text_width(
     attrs: &Attrs<'_>,
     font_size: f32,
 ) -> f32 {
-    measure_text(font_system, text, attrs, font_size).width
+    // Width is independent of line-height, so no override is needed here.
+    measure_text(font_system, text, attrs, font_size, None).width
 }
 
 /// Measure text that may wrap within `max_width` pixels.
 ///
 /// Uses word-or-glyph wrapping (same as CSS `overflow-wrap: break-word`).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "text shaping inputs (font system, text, attrs, size, wrap width, line-height) are each distinct"
+)]
 pub fn measure_text_wrapped(
     font_system: &mut FontSystem,
     text: &str,
     attrs: &Attrs<'_>,
     font_size: f32,
     max_width: f32,
+    line_height_override: Option<f32>,
 ) -> WrappedTextMetrics {
     // Zero (or negative) font-size yields zero-area text; cosmic-text's `Buffer`
     // asserts a non-zero line height, so return empty metrics before shaping.
@@ -135,12 +161,18 @@ pub fn measure_text_wrapped(
             line_height: 0.0,
             ascent: 0.0,
             descent: 0.0,
+            x_height: 0.0,
         };
     }
 
-    let (line_height, ascent, descent) = resolve_metrics(font_system, attrs, font_size);
+    let (font_line_height, ascent, descent, x_height) =
+        resolve_metrics(font_system, attrs, font_size);
+    let line_height = line_height_override.unwrap_or(font_line_height);
 
-    let glyph_height = ascent + descent;
+    // With an explicit CSS line-height, every line (including the last) is that
+    // tall — Chrome's "last line = glyph height" rule only applies to the
+    // font-natural line box. Keep them equal so total height = lines × lh.
+    let glyph_height = line_height_override.unwrap_or(ascent + descent);
 
     // See `measure_text`: clamp the shaping line height positive (cosmic-text
     // asserts non-zero) without affecting reported metrics.
@@ -148,7 +180,10 @@ pub fn measure_text_wrapped(
     let mut buffer = Buffer::new(font_system, metrics);
 
     buffer.set_size(font_system, Some(max_width), None);
-    buffer.set_wrap(font_system, Wrap::WordOrGlyph);
+    // CSS default `overflow-wrap: normal`: break only at soft-wrap opportunities
+    // (spaces), never inside a word — a long word overflows rather than breaking
+    // mid-glyph. (`Wrap::WordOrGlyph` would emulate `overflow-wrap: break-word`.)
+    buffer.set_wrap(font_system, Wrap::Word);
     buffer.set_text(font_system, text, attrs, Shaping::Advanced, None);
     buffer.shape_until_scroll(font_system, false);
 
@@ -195,5 +230,6 @@ pub fn measure_text_wrapped(
         line_height,
         ascent,
         descent,
+        x_height,
     }
 }

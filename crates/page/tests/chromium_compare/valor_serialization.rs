@@ -471,6 +471,7 @@ fn format_display(display: &lightningcss::properties::display::Display) -> Strin
             DisplayKeyword::TableCaption => "table-caption".to_string(),
             _ => "block".to_string(),
         },
+        Display::Pair(pair) if pair.is_list_item => "list-item".to_string(),
         Display::Pair(pair) => match (&pair.outside, &pair.inside) {
             (DisplayOutside::Block, DisplayInside::Flow) => "block".to_string(),
             (DisplayOutside::Inline, DisplayInside::Flow) => "inline".to_string(),

@@ -136,15 +136,23 @@ fn cell_preferred_width(
     cell: &dyn StylerAccess,
     resolve: &mut ResolveFn<'_>,
 ) -> Subpixel {
-    if cell.get_css_property(&PropertyId::Width).is_some() {
-        return resolve(css_val!(Width), node, cell).unwrap_or(Subpixel::ZERO);
+    let base = if cell.get_css_property(&PropertyId::Width).is_some() {
+        resolve(css_val!(Width), node, cell).unwrap_or(Subpixel::ZERO)
+    } else {
+        let content = resolve(max_content_width!(), node, cell).unwrap_or(Subpixel::ZERO);
+        let pl = resolve(css_prop!(PaddingLeft), node, cell).unwrap_or(Subpixel::ZERO);
+        let pr = resolve(css_prop!(PaddingRight), node, cell).unwrap_or(Subpixel::ZERO);
+        let bl = resolve(css_prop!(BorderLeftWidth), node, cell).unwrap_or(Subpixel::ZERO);
+        let br = resolve(css_prop!(BorderRightWidth), node, cell).unwrap_or(Subpixel::ZERO);
+        content + pl + pr + bl + br
+    };
+    // `min-width` is a floor on the cell's preferred (column) width. Treated as
+    // border-box here, consistent with how explicit `width` is handled above.
+    if cell.get_css_property(&PropertyId::MinWidth).is_some() {
+        let min_w = resolve(css_prop!(MinWidth), node, cell).unwrap_or(Subpixel::ZERO);
+        return base.max(min_w);
     }
-    let content = resolve(max_content_width!(), node, cell).unwrap_or(Subpixel::ZERO);
-    let pl = resolve(css_prop!(PaddingLeft), node, cell).unwrap_or(Subpixel::ZERO);
-    let pr = resolve(css_prop!(PaddingRight), node, cell).unwrap_or(Subpixel::ZERO);
-    let bl = resolve(css_prop!(BorderLeftWidth), node, cell).unwrap_or(Subpixel::ZERO);
-    let br = resolve(css_prop!(BorderRightWidth), node, cell).unwrap_or(Subpixel::ZERO);
-    content + pl + pr + bl + br
+    base
 }
 
 /// A cell's preferred border-box height: explicit `height` (border-box), else
@@ -183,6 +191,10 @@ struct GridCell {
 /// keeping the width and height axes from cycling through each other.
 struct Slots {
     cells: Vec<GridCell>,
+    /// Row stylers in visual order (index = grid row). Kept so row heights can
+    /// honor a row's own explicit `height` — including empty spacer rows that
+    /// have no cells to derive a height from.
+    rows: Vec<Styler>,
     cell_at: HashMap<NodeId, usize>,
     row_index: HashMap<NodeId, usize>,
     n_cols: usize,
@@ -283,6 +295,7 @@ fn build_slots(table: &dyn StylerAccess) -> Slots {
 
     Slots {
         cells,
+        rows,
         cell_at,
         row_index,
         n_cols,
@@ -350,6 +363,16 @@ fn row_heights(slots: &Slots, resolve: &mut ResolveFn<'_>) -> Vec<Subpixel> {
                 pref - current,
                 &mut heights[cell.row..cell.row + cell.rowspan],
             );
+        }
+    }
+    // A row's own explicit `height` is a floor on its computed height (Chrome:
+    // row height = max(tallest cell, explicit height)). Empty spacer rows, which
+    // contribute no cells above, take their height entirely from this.
+    for (row_i, row) in slots.rows.iter().enumerate() {
+        if row.get_css_property(&PropertyId::Height).is_some() {
+            let explicit =
+                resolve(css_val!(Height), row.node_id(), row.as_ref()).unwrap_or(Subpixel::ZERO);
+            heights[row_i] = heights[row_i].max(explicit);
         }
     }
     heights

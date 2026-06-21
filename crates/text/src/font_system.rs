@@ -116,6 +116,9 @@ pub struct FontMetricsData {
     pub descent: f32,
     /// Line height in px (ascent + descent + leading, each rounded separately).
     pub line_height: f32,
+    /// x-height in px (height of the lowercase "x"), used by `vertical-align:
+    /// middle`. Falls back to `ascent * 0.5` when the font lacks an OS/2 table.
+    pub x_height: f32,
 }
 
 /// Extract font metrics by shaping a reference character at the given
@@ -134,6 +137,7 @@ pub fn get_font_metrics(
             ascent: 0.0,
             descent: 0.0,
             line_height: 0.0,
+            x_height: 0.0,
         });
     }
     // Use a large enough line_height so shaping is not constrained.
@@ -157,9 +161,21 @@ pub fn get_font_metrics(
         .map_or(0.0, |line_h| (line_h - ascent - descent).max(0.0).round());
     let line_height = ascent + descent + leading;
 
+    // x-height from the matched font's OS/2 table (via swash), scaled to px.
+    // Fall back to a 0.5×ascent approximation when unavailable.
+    let x_height = buffer
+        .layout_runs()
+        .next()
+        .and_then(|run| run.glyphs.first().map(|g| g.font_id))
+        .and_then(|font_id| font_sys.get_font(font_id, attrs.weight.into()))
+        .map(|font| font.as_swash().metrics(&[]).scale(font_size).x_height)
+        .filter(|xh| *xh > 0.0)
+        .unwrap_or(ascent * 0.5);
+
     Some(FontMetricsData {
         ascent,
         descent,
         line_height,
+        x_height,
     })
 }

@@ -25,46 +25,70 @@ pub fn matches_selector_list(
 
 /// Check if a single selector matches an element.
 fn matches_selector(tree: &DomTree, node_id: NodeId, selector: &Selector<'_>) -> bool {
-    // Selectors are stored in matching order (right-to-left).
-    // We need to match from the rightmost compound selector first.
-    let mut current_node = node_id;
-    let mut iter = selector.iter_raw_match_order().peekable();
-
-    // Match the first (rightmost) compound selector
-    loop {
-        match iter.peek() {
-            None => return true, // Matched everything
-            Some(Component::Combinator(comb)) => {
-                // Move past combinator and find next element based on combinator type
-                let comb = *comb;
-                iter.next();
-                match find_next_element(tree, current_node, comb) {
-                    Some(next) => current_node = next,
-                    None => return false,
-                }
-            }
-            Some(_) => {
-                // Match simple selector component
-                let component = iter.next().unwrap();
-                if !matches_component(tree, current_node, component) {
-                    return false;
-                }
-            }
-        }
-    }
+    // Selectors are stored in matching order (right-to-left): the rightmost
+    // compound's simple components first, then a combinator, then the next
+    // compound's components, and so on.
+    let components: Vec<&Component<'_>> = selector.iter_raw_match_order().collect();
+    matches_from(tree, node_id, &components)
 }
 
-/// Find the next element to match based on the combinator.
-fn find_next_element(tree: &DomTree, node_id: NodeId, combinator: Combinator) -> Option<NodeId> {
-    match combinator {
-        Combinator::Child => parent_element(tree, node_id),
-        Combinator::Descendant => parent_element(tree, node_id),
-        Combinator::NextSibling => prev_sibling_element(tree, node_id),
-        Combinator::LaterSibling => prev_sibling_element(tree, node_id),
-        Combinator::PseudoElement | Combinator::SlotAssignment | Combinator::Part => None,
-        // Deep combinators (deprecated shadow DOM piercing)
-        Combinator::DeepDescendant | Combinator::Deep => parent_element(tree, node_id),
+/// Match `components` (in right-to-left match order) against `node_id`, with
+/// backtracking across the *loose* combinators.
+///
+/// The rightmost compound (the leading simple components, up to the first
+/// combinator) must match `node_id` directly. At a combinator the remaining
+/// selector is matched against candidate elements:
+///   * `Child` / `NextSibling` are *tight* — exactly one candidate (the parent /
+///     the immediately-preceding sibling).
+///   * `Descendant` / `LaterSibling` are *loose* — any ancestor / any earlier
+///     sibling qualifies, so every candidate is tried until one matches. The
+///     previous implementation only checked the first candidate, so a descendant
+///     selector failed whenever its ancestor was not the *immediate* parent
+///     (e.g. `.votelinks a` through an intervening `<center>`).
+fn matches_from(tree: &DomTree, node_id: NodeId, components: &[&Component<'_>]) -> bool {
+    for (i, component) in components.iter().enumerate() {
+        let Component::Combinator(comb) = component else {
+            // A simple component of the current compound: must match here.
+            if !matches_component(tree, node_id, component) {
+                return false;
+            }
+            continue;
+        };
+        // Reached the combinator joining this compound to the next; match the
+        // remainder against the appropriate candidate element(s).
+        let rest = &components[i + 1..];
+        return match comb {
+            Combinator::Child => {
+                parent_element(tree, node_id).is_some_and(|p| matches_from(tree, p, rest))
+            }
+            Combinator::Descendant | Combinator::DeepDescendant | Combinator::Deep => {
+                let mut current = node_id;
+                while let Some(ancestor) = parent_element(tree, current) {
+                    if matches_from(tree, ancestor, rest) {
+                        return true;
+                    }
+                    current = ancestor;
+                }
+                false
+            }
+            Combinator::NextSibling => {
+                prev_sibling_element(tree, node_id).is_some_and(|s| matches_from(tree, s, rest))
+            }
+            Combinator::LaterSibling => {
+                let mut current = node_id;
+                while let Some(sibling) = prev_sibling_element(tree, current) {
+                    if matches_from(tree, sibling, rest) {
+                        return true;
+                    }
+                    current = sibling;
+                }
+                false
+            }
+            Combinator::PseudoElement | Combinator::SlotAssignment | Combinator::Part => false,
+        };
     }
+    // Exhausted all components with every simple matching → full match.
+    true
 }
 
 /// Match a single component against an element.
