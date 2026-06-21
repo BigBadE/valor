@@ -173,7 +173,7 @@ impl DisplayType {
                     // out as block flow: items stack and fill width, so the
                     // content is visible with correct heights (just not columns) —
                     // strictly closer to Chrome than vanishing.
-                    DisplayInside::Grid => Some(Self::Block),
+                    DisplayInside::Grid => Some(Self::Grid),
                     DisplayInside::Table => Some(Self::Table),
                     DisplayInside::Flow if matches!(pair.outside, DisplayOutside::Inline) => {
                         Some(Self::Inline)
@@ -200,7 +200,7 @@ impl DisplayType {
                     Some(flex::flex_size(*dir, axis, styler))
                 }
             }
-            Self::Grid => Some(grid::grid_size(axis)),
+            Self::Grid => Some(grid::grid_size(styler, axis)),
             Self::Table | Self::TableRowGroup | Self::TableRow | Self::TableCell => {
                 Some(table::table_size(self, axis))
             }

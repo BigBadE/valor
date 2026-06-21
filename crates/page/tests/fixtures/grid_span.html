@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Grid item spanning</title>
+  <style>
+    .grid {
+      display: grid;
+      grid-template-columns: 80px 80px 80px;
+      grid-template-rows: 40px 40px;
+      gap: 10px;
+      width: 260px;
+    }
+    .cell { background: #3498db; }
+    .wide { grid-column: span 2; background: #e74c3c; }
+    .tall { grid-row: span 2; background: #2ecc71; }
+  </style>
+</head>
+<body>
+  <div class="grid">
+    <div class="cell wide">a</div>
+    <div class="cell tall">b</div>
+    <div class="cell">c</div>
+    <div class="cell">d</div>
+  </div>
+</body>
+</html>

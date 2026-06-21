@@ -12,57 +12,9 @@
 
 use lightningcss::properties::position::Position;
 use lightningcss::properties::{Property, PropertyId};
-use rewrite_core::{
-    Axis, Formula, MultiRelationship, NodeId, SingleRelationship, StylerAccess, Subpixel,
-};
+use rewrite_core::{Axis, Formula, NodeId, SingleRelationship, StylerAccess, Subpixel};
 
 use super::DisplayType;
-
-/// Imperative batch: assign every child of a container its prefix-sum offset
-/// along `axis` — `offset(child_i) = Σ size(child_k)` for `k < i`. A single
-/// O(n) left-to-right pass over the container's children replaces the per-item
-/// `aggregate!(Sum, PrevSiblings, size_query)` (which re-summed all preceding
-/// siblings, making a container O(n²)). Each item reads its value from the
-/// shared batch cache in O(1); the batch depends on the container's child set
-/// and on each child's size, so a size change recomputes the batch once and the
-/// equality cutoff stops unaffected offsets from propagating further.
-fn prefix_size_offset(
-    axis: Axis,
-    styler: &dyn StylerAccess,
-    resolve: &mut dyn FnMut(&'static Formula, NodeId, &dyn StylerAccess) -> Option<Subpixel>,
-) -> Option<Vec<(NodeId, Subpixel)>> {
-    let parent = styler.related(SingleRelationship::Parent);
-    let children = parent.related_iter(MultiRelationship::Children);
-    let mut out = Vec::with_capacity(children.len());
-    let mut running = Subpixel::ZERO;
-    for child in &children {
-        out.push((child.node_id(), running));
-        if let Some(formula) = super::size::size_query(child.as_ref(), axis)
-            && let Some(size) = resolve(formula, child.node_id(), child.as_ref())
-        {
-            running += size;
-        }
-    }
-    Some(out)
-}
-
-/// Horizontal prefix-sum offset batch (see [`prefix_size_offset`]).
-pub(crate) fn prefix_size_offset_h(
-    _node: NodeId,
-    styler: &dyn StylerAccess,
-    resolve: &mut dyn FnMut(&'static Formula, NodeId, &dyn StylerAccess) -> Option<Subpixel>,
-) -> Option<Vec<(NodeId, Subpixel)>> {
-    prefix_size_offset(Axis::Horizontal, styler, resolve)
-}
-
-/// Vertical prefix-sum offset batch (see [`prefix_size_offset`]).
-pub(crate) fn prefix_size_offset_v(
-    _node: NodeId,
-    styler: &dyn StylerAccess,
-    resolve: &mut dyn FnMut(&'static Formula, NodeId, &dyn StylerAccess) -> Option<Subpixel>,
-) -> Option<Vec<(NodeId, Subpixel)>> {
-    prefix_size_offset(Axis::Vertical, styler, resolve)
-}
 
 /// Determine the CSS `position` value for a node.
 fn position_of(styler: &dyn StylerAccess) -> Position {

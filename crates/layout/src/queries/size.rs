@@ -162,6 +162,22 @@ fn size_query_unclamped(styler: &dyn StylerAccess, axis: Axis) -> Option<&'stati
         }
     }
 
+    // Grid item detection: a child of a grid container is sized to its grid
+    // area (the grid algorithm honors an explicit `width`/`height` internally).
+    // Out-of-flow children do not participate in grid sizing.
+    if matches!(parent_display, Some(DisplayType::Grid)) {
+        let is_out_of_flow = matches!(
+            styler.get_css_property(&PropertyId::Position),
+            Some(lightningcss::properties::Property::Position(
+                lightningcss::properties::position::Position::Absolute
+                    | lightningcss::properties::position::Position::Fixed
+            ))
+        );
+        if !is_out_of_flow {
+            return Some(super::grid::grid_item_size(axis));
+        }
+    }
+
     // Table-internal boxes (cells, rows, row groups) ignore their own explicit
     // `width`/`height` for the resolved box size — the table algorithm derives a
     // cell's size from its column/row, which may exceed the cell's own request.
@@ -422,7 +438,7 @@ fn keyword_size_formula(
 /// Whether an explicit `width`/`height` value is `auto` — not a definite size,
 /// so it must NOT short-circuit aspect-ratio / content sizing (e.g. `height:
 /// auto` on an image with an implicit aspect-ratio derives the height instead).
-fn is_auto_size(prop: &lightningcss::properties::Property<'static>) -> bool {
+pub(crate) fn is_auto_size(prop: &lightningcss::properties::Property<'static>) -> bool {
     use lightningcss::properties::Property::{Height, Width};
     use lightningcss::properties::size::Size;
     matches!(prop, Width(Size::Auto) | Height(Size::Auto))

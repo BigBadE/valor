@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Grid fr units</title>
+  <style>
+    .grid {
+      display: grid;
+      grid-template-columns: 1fr 2fr 1fr;
+      grid-template-rows: 60px;
+      width: 800px;
+    }
+    .cell { background: #3498db; }
+  </style>
+</head>
+<body>
+  <div class="grid">
+    <div class="cell" style="background:#e74c3c;">a</div>
+    <div class="cell">b</div>
+    <div class="cell" style="background:#2ecc71;">c</div>
+  </div>
+</body>
+</html>
