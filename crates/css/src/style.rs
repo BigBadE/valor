@@ -1,7 +1,7 @@
 //! CSS style application - matches selectors against DOM and stores properties.
 
 use crate::ParsedRule;
-use crate::selectors::{BucketKey, selector_list_keys};
+use crate::selectors::{BucketKey, selector_list_attr_names, selector_list_keys};
 use dashmap::DashMap;
 use lightningcss::declaration::DeclarationBlock;
 use lightningcss::properties::custom::TokenList;
@@ -150,6 +150,13 @@ pub struct Styler {
     /// JS phase. `Mutex` because the styler is shared (`Arc`) with layout threads,
     /// though only the single JS thread ever queues.
     pending_restyle: std::sync::Mutex<Vec<NodeId>>,
+    /// Lowercased attribute names any selector references via an `[attr]`
+    /// condition (collected as rules are added). An attribute write whose name is
+    /// not here — and is not `class`/`id`/`style` — cannot change any selector's
+    /// match, so its restyle is skipped (see [`Self::attribute_affects_style`]).
+    /// The safe form of incremental matching: no work for a write that provably
+    /// can't affect style (the framework `data-`/`aria-*` churn pattern).
+    referenced_attrs: dashmap::DashSet<Box<str>, FxBuildHasher>,
 }
 
 impl Styler {
@@ -171,6 +178,7 @@ impl Styler {
             db,
             subscriptions,
             pending_restyle: std::sync::Mutex::new(Vec::new()),
+            referenced_attrs: dashmap::DashSet::with_hasher(FxBuildHasher),
         }
     }
 
@@ -183,6 +191,29 @@ impl Styler {
             .lock()
             .expect("pending_restyle lock")
             .push(node);
+    }
+
+    /// Whether writing attribute `name` could change any selector's match (and
+    /// so needs a re-cascade). `class`/`id` drive the bucket index and `style`
+    /// the inline cascade, so they always do; any other attribute matters only
+    /// if some selector references it via `[attr]` (incl. UA rules like
+    /// `[hidden]`). A write to an attribute no rule mentions — the common
+    /// `data-`/`aria-*` framework churn — is skipped. Presentational attributes
+    /// (`width`/`colspan`/…) aren't re-applied by the JS restyle path anyway, so
+    /// skipping them is behavior-preserving.
+    pub fn attribute_affects_style(&self, name: &str) -> bool {
+        if name.eq_ignore_ascii_case("class")
+            || name.eq_ignore_ascii_case("id")
+            || name.eq_ignore_ascii_case("style")
+        {
+            return true;
+        }
+        if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            self.referenced_attrs
+                .contains(name.to_ascii_lowercase().as_str())
+        } else {
+            self.referenced_attrs.contains(name)
+        }
     }
 
     /// Re-cascade everything queued since the last flush, deduplicated: each node
@@ -388,6 +419,11 @@ impl Styler {
         let rule_idx = self.rules.count();
         let keys = match &rule {
             ParsedRule::Stylesheet { selectors, .. } => {
+                // Record any attribute names this rule's selectors reference, so a
+                // JS attribute write can tell whether it could change a match.
+                for name in selector_list_attr_names(selectors) {
+                    self.referenced_attrs.insert(name.into_boxed_str());
+                }
                 Some(selector_list_keys(selectors, &self.tree.interner))
             }
             ParsedRule::Inline { .. } => None,

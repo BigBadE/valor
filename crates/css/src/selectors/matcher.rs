@@ -386,11 +386,7 @@ fn matches_pseudo_class(tree: &DomTree, node_id: NodeId, pc: &PseudoClass<'_>) -
     match pc {
         PseudoClass::Link | PseudoClass::AnyLink(_) => {
             (tag_str.eq_ignore_ascii_case("a") || tag_str.eq_ignore_ascii_case("area"))
-                && tree
-                    .interner
-                    .get("href")
-                    .and_then(|k| attributes.get(&k))
-                    .is_some()
+                && tree.has_node_attribute(node_id, "href")
         }
         PseudoClass::Visited => false, // Never match :visited for privacy
         // Dynamic interaction state, tracked per-node on the DOM tree. These are
@@ -403,52 +399,23 @@ fn matches_pseudo_class(tree: &DomTree, node_id: NodeId, pc: &PseudoClass<'_>) -
         PseudoClass::FocusWithin => focus_within(tree, node_id),
         PseudoClass::Enabled => !is_disabled(tree, node_id),
         PseudoClass::Disabled => is_disabled(tree, node_id),
-        PseudoClass::Checked => tree
-            .interner
-            .get("checked")
-            .and_then(|k| attributes.get(&k))
-            .is_some(),
+        PseudoClass::Checked => tree.has_node_attribute(node_id, "checked"),
         PseudoClass::Indeterminate => false,
         PseudoClass::ReadOnly(_) => {
             // Form elements with readonly attribute, or non-editable elements
             let is_form = matches!(tag_str.to_ascii_lowercase().as_str(), "input" | "textarea");
-            !is_form
-                || tree
-                    .interner
-                    .get("readonly")
-                    .and_then(|k| attributes.get(&k))
-                    .is_some()
+            !is_form || tree.has_node_attribute(node_id, "readonly")
         }
         PseudoClass::ReadWrite(_) => {
             let is_form = matches!(tag_str.to_ascii_lowercase().as_str(), "input" | "textarea");
-            is_form
-                && tree
-                    .interner
-                    .get("readonly")
-                    .and_then(|k| attributes.get(&k))
-                    .is_none()
+            is_form && !tree.has_node_attribute(node_id, "readonly")
         }
-        PseudoClass::Required => tree
-            .interner
-            .get("required")
-            .and_then(|k| attributes.get(&k))
-            .is_some(),
-        PseudoClass::Optional => tree
-            .interner
-            .get("required")
-            .and_then(|k| attributes.get(&k))
-            .is_none(),
+        PseudoClass::Required => tree.has_node_attribute(node_id, "required"),
+        PseudoClass::Optional => !tree.has_node_attribute(node_id, "required"),
         PseudoClass::Default => {
             // :default matches the default button in a form or default option
-            tree.interner
-                .get("checked")
-                .and_then(|k| attributes.get(&k))
-                .is_some()
-                || tree
-                    .interner
-                    .get("selected")
-                    .and_then(|k| attributes.get(&k))
-                    .is_some()
+            tree.has_node_attribute(node_id, "checked")
+                || tree.has_node_attribute(node_id, "selected")
         }
         PseudoClass::Valid
         | PseudoClass::Invalid
@@ -586,7 +553,7 @@ fn is_html_element(_tree: &DomTree, _node_id: NodeId) -> bool {
 }
 
 fn is_disabled(tree: &DomTree, node_id: NodeId) -> bool {
-    let NodeData::Element { tag, attributes } = &tree.nodes[node_id.0 as usize] else {
+    let NodeData::Element { tag, .. } = &tree.nodes[node_id.0 as usize] else {
         return false;
     };
     let tag_str = tree.interner.resolve(tag);
@@ -594,12 +561,9 @@ fn is_disabled(tree: &DomTree, node_id: NodeId) -> bool {
         tag_str.to_ascii_lowercase().as_str(),
         "button" | "input" | "select" | "textarea"
     );
-    is_form
-        && tree
-            .interner
-            .get("disabled")
-            .and_then(|k| attributes.get(&k))
-            .is_some()
+    // Override-aware so a JS `setAttribute('disabled')` is seen, not just the
+    // parsed attribute.
+    is_form && tree.has_node_attribute(node_id, "disabled")
 }
 
 fn is_empty(tree: &DomTree, node_id: NodeId) -> bool {

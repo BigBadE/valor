@@ -651,7 +651,9 @@ impl DomBindings {
         if let Some(node) = self.node(handle) {
             self.tree.set_attribute(node, name, "");
             self.touch();
-            if self.should_restyle(node) {
+            // Skip the restyle if no selector references this attribute — the
+            // write can't change any match (see `Styler::attribute_affects_style`).
+            if self.styler.attribute_affects_style(name) && self.should_restyle(node) {
                 self.styler.queue_restyle(node);
             }
         }
@@ -923,7 +925,9 @@ impl DomBindings {
         if let Some(node) = self.node(handle) {
             self.tree.set_attribute(node, name, value);
             self.touch();
-            if self.should_restyle(node) {
+            // Skip the restyle if no selector references this attribute — the
+            // write can't change any match (see `Styler::attribute_affects_style`).
+            if self.styler.attribute_affects_style(name) && self.should_restyle(node) {
                 self.styler.queue_restyle(node);
             }
         }

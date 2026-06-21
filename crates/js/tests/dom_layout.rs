@@ -206,6 +206,104 @@ fn js_classlist_add_applies_rule() {
     );
 }
 
+/// `setAttribute` of an attribute a selector references (`[data-tall]`) applies
+/// the rule and reflows — the attribute-relevance restyle filter must treat it
+/// as relevant (only attributes no selector mentions are skipped).
+#[test]
+fn js_setattribute_attr_selector_applies_rule() {
+    let html = "<html><head><style>html,body{margin:0;padding:0}[data-tall]{height:80px}</style></head><body>\
+        <div id=\"a\"></div>\
+        <div id=\"b\" style=\"height:10px\"></div>\
+        </body></html>";
+
+    let browser = Browser::default();
+    let page = browser.new_page_headless();
+    let collector = Arc::new(LayoutCollector {
+        layout: Mutex::new(LayoutState::new(
+            page.styler.clone(),
+            page.db.clone(),
+            VW,
+            VH,
+        )),
+    });
+    browser
+        .subscriptions()
+        .add_subscriber(Box::new(CollectorSubscriber(collector.clone())));
+    page.load_html(stream::iter(vec![html.to_owned()]));
+
+    let b = find_by_id(&page.tree, "b");
+
+    let mut engine = JsEngine::new().expect("engine");
+    engine
+        .attach_dom(
+            page.tree.clone(),
+            page.styler.clone(),
+            page.subscriptions.clone(),
+        )
+        .expect("attach_dom");
+
+    // setAttribute of a selector-referenced attribute must pull in the rule.
+    engine
+        .eval("document.querySelector('#a').setAttribute('data-tall', '1');")
+        .expect("eval");
+
+    let b_after = collector.layout.lock().expect("lock").get_node(b);
+    assert_eq!(
+        b_after.y,
+        Some(px(80)),
+        "#b reflowed to y=80 after setAttribute('data-tall'); got {b_after:?}"
+    );
+}
+
+/// `setAttribute('disabled')` applies a `:disabled` rule — the relevance filter
+/// must treat the `disabled` attribute as relevant because `:disabled` reads it
+/// directly (not via an `[attr]` selector).
+#[test]
+fn js_setattribute_disabled_pseudo_applies_rule() {
+    let html = "<html><head><style>html,body{margin:0;padding:0}input{display:block;height:10px}\
+        input:disabled{height:80px}</style></head><body>\
+        <input id=\"a\">\
+        <div id=\"b\" style=\"height:10px\"></div>\
+        </body></html>";
+
+    let browser = Browser::default();
+    let page = browser.new_page_headless();
+    let collector = Arc::new(LayoutCollector {
+        layout: Mutex::new(LayoutState::new(
+            page.styler.clone(),
+            page.db.clone(),
+            VW,
+            VH,
+        )),
+    });
+    browser
+        .subscriptions()
+        .add_subscriber(Box::new(CollectorSubscriber(collector.clone())));
+    page.load_html(stream::iter(vec![html.to_owned()]));
+
+    let b = find_by_id(&page.tree, "b");
+
+    let mut engine = JsEngine::new().expect("engine");
+    engine
+        .attach_dom(
+            page.tree.clone(),
+            page.styler.clone(),
+            page.subscriptions.clone(),
+        )
+        .expect("attach_dom");
+
+    engine
+        .eval("document.querySelector('#a').setAttribute('disabled', '');")
+        .expect("eval");
+
+    let b_after = collector.layout.lock().expect("lock").get_node(b);
+    assert_eq!(
+        b_after.y,
+        Some(px(80)),
+        "#b reflowed to y=80 after setAttribute('disabled') (:disabled rule); got {b_after:?}"
+    );
+}
+
 /// Build a page + engine wired to a layout collector. Returns everything the
 /// caller needs to drive JS and read layout.
 fn setup(html: &str, browser: &Browser) -> (Arc<LayoutCollector>, JsEngine) {
