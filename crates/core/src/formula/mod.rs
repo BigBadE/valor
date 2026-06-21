@@ -20,7 +20,7 @@ mod macros;
 mod resolver;
 
 pub use resolver::{
-    ResolveContext, StylerAccess, StylerFactory, css_sentinel, record_children_read,
+    FloatSide, ResolveContext, StylerAccess, StylerFactory, css_sentinel, record_children_read,
     record_css_read, record_viewport_height_read, record_viewport_width_read,
 };
 

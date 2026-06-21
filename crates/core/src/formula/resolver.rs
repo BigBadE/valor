@@ -345,6 +345,13 @@ pub fn record_viewport_height_read() {
     record_dep((NodeId::ROOT, VIEWPORT_H_SENTINEL));
 }
 
+/// Which side an element floats to (`float: left | right`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FloatSide {
+    Left,
+    Right,
+}
+
 /// Trait for the interface the resolver needs from a styler.
 ///
 /// This covers both the resolver's needs (property resolution, tree
@@ -434,6 +441,13 @@ pub trait StylerAccess: Send + Sync {
     /// default returns `false`.
     fn forces_line_break_after(&self) -> bool {
         false
+    }
+
+    /// The element's `float` value (`left`/`right`), or `None` for `none`/unset.
+    /// `float` is not a typed property in the CSS parser, so the implementation
+    /// reads it as an unknown custom property. The default returns `None`.
+    fn float_side(&self) -> Option<FloatSide> {
+        None
     }
 
     /// Measure text with the node's font properties.

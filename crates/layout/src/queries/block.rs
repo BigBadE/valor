@@ -113,6 +113,12 @@ fn block_child_height_query(styler: &dyn StylerAccess) -> Option<&'static Formul
     if styler.is_intrinsic() {
         return Some(inline_height!());
     }
+    // A float is out of normal flow: it does not contribute to its container's
+    // content height (the container does not expand to enclose floats — that is
+    // why `clear`/clearfix exist). Its own box is still laid out and positioned.
+    if styler.float_side().is_some() {
+        return Some(constant!(Subpixel::ZERO));
+    }
     // `display:none` children contribute no height. Returning `None` here (rather
     // than letting the height resolve to None via the child's separately-cached
     // size entry) makes a `display` toggle reflow the container: the
@@ -949,6 +955,12 @@ fn margin_box_prefix_v(
         // the child's display, so toggling `display:none` reflows the siblings
         // below — and `DisplayType::of` (intrinsic-aware) keeps text nodes in.
         if super::DisplayType::of(child.as_ref()).is_none() {
+            continue;
+        }
+        // A float is out of normal flow: it takes the current flow position (so it
+        // and the following in-flow sibling share this `running` y) but does not
+        // advance the cursor.
+        if child.float_side().is_some() {
             continue;
         }
         if let Some(formula) = margin_box_size_query(child.as_ref(), Axis::Vertical)

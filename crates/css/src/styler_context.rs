@@ -9,7 +9,7 @@ use lightningcss::properties::display::{Display, DisplayInside, DisplayOutside};
 use lightningcss::properties::{Property, PropertyId};
 use lightningcss::vendor_prefix::VendorPrefix;
 use rewrite_core::{
-    Database, MultiRelationship, NodeId, SingleRelationship, StylerAccess, Subpixel,
+    Database, FloatSide, MultiRelationship, NodeId, SingleRelationship, StylerAccess, Subpixel,
     TextMeasurement,
 };
 use rewrite_html::NodeData;
@@ -366,6 +366,27 @@ impl StylerAccess for NodeStylerContext {
             Some(rewrite_html::NodeData::Element { tag, .. })
                 if self.styler.tree().interner.resolve(tag).eq_ignore_ascii_case("br")
         )
+    }
+
+    fn float_side(&self) -> Option<FloatSide> {
+        use lightningcss::properties::custom::{CustomPropertyName, Token, TokenOrValue};
+        use lightningcss::values::ident::Ident;
+        // `float` is an unknown custom property in this lightningcss; read it by
+        // its name and inspect the raw token list for the `left`/`right` keyword.
+        let pid = PropertyId::Custom(CustomPropertyName::Unknown(Ident("float".into())));
+        let Property::Custom(custom) = self.get_css_property(&pid)? else {
+            return None;
+        };
+        for token in &custom.value.0 {
+            if let TokenOrValue::Token(Token::Ident(kw)) = token {
+                return match kw.as_ref() {
+                    "left" => Some(FloatSide::Left),
+                    "right" => Some(FloatSide::Right),
+                    _ => None,
+                };
+            }
+        }
+        None
     }
 
     fn is_last_element_child(&self) -> bool {

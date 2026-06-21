@@ -179,6 +179,16 @@ pub fn classify(prop_id: &PropertyId<'static>) -> Option<PropertyGroup> {
         | PropertyId::Transform(..)
         | PropertyId::ZIndex => Some(PropertyGroup::Position),
 
+        // `float` and `clear` are not typed properties in this lightningcss
+        // version — they arrive as unknown custom properties. Route them to the
+        // Layout group so they survive storage (the box tree reads them via
+        // `Property::Custom` inspection).
+        PropertyId::Custom(name)
+            if matches!(name.as_ref(), "float" | "clear") =>
+        {
+            Some(PropertyGroup::Layout)
+        }
+
         _ => None,
     }
 }

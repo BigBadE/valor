@@ -13,7 +13,7 @@ pub mod types;
 pub use css::*;
 pub use db::*;
 pub use formula::{
-    Aggregation, DependencyFlags, Formula, FormulaDependency, FormulaList, ImperativeFn,
+    Aggregation, DependencyFlags, FloatSide, Formula, FormulaDependency, FormulaList, ImperativeFn,
     LineAggregateParams, LineItemAggregateParams, MeasureAxis, MeasureMode, Operation,
     PrevLinesAggregateParams, QueryFn, ResolveContext, StylerAccess, StylerFactory,
     TextMeasurement, apply_operation, css_sentinel, record_children_read, record_css_read,
