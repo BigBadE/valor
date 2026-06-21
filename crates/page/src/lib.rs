@@ -319,6 +319,10 @@ impl<'br> Page<'br> {
                     // Flush low-confidence rules now that all stylesheets are loaded.
                     self.styler.flush();
 
+                    // Generate ::before/::after boxes now that the cascade is
+                    // settled — synthetic children styled by the pseudo rules.
+                    self.styler.inject_pseudo_elements();
+
                     let t4 = Instant::now();
 
                     // Timing output for debugging (slow loads, or always when

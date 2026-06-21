@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>::before block box pushes content down</title>
+  <style>
+    .box { width: 200px; }
+    .box::before { content: ""; display: block; height: 20px; }
+    .box::after { content: ""; display: block; height: 30px; }
+    .inner { height: 40px; }
+  </style>
+</head>
+<body>
+  <div class="box">
+    <div class="inner">x</div>
+  </div>
+</body>
+</html>

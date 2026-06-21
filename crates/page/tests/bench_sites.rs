@@ -299,6 +299,9 @@ fn load_site(url: &str) -> Outcome {
                         && let Some(rewrite_html::NodeData::Element { tag, .. }) =
                             page.tree.get_node(parent)
                         && is_renderable_tag(page.tree.interner.resolve(tag))
+                        // Generated content (::before/::after text) is not in
+                        // Chrome's innerText; don't let it inflate text parity.
+                        && !page.tree.interner.resolve(tag).starts_with("::")
                         && layout.get_node(parent).width.is_some()
                     {
                         text_len += text.split_whitespace().map(|w| w.len() + 1).sum::<usize>();
@@ -307,7 +310,11 @@ fn load_site(url: &str) -> Outcome {
                 }
                 Some(rewrite_html::NodeData::Element { tag, .. }) => {
                     let tag = page.tree.interner.resolve(tag);
+                    // Synthetic ::before/::after boxes have no counterpart in
+                    // Chrome's `body *` query — exclude so they don't inflate
+                    // Valor's laid/renderable counts above Chrome.
                     if !is_renderable_tag(tag)
+                        || tag.starts_with("::")
                         || !is_connected(&page.tree, id)
                         || inside_svg(&page.tree, id)
                     {

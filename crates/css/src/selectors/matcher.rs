@@ -23,6 +23,51 @@ pub fn matches_selector_list(
         .any(|sel| matches_selector(tree, node_id, sel))
 }
 
+/// Which generated-content pseudo-element a selector targets.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PseudoKind {
+    Before,
+    After,
+}
+
+/// If `selector` targets `::before`/`::after` AND its element part matches
+/// `node_id`, return which pseudo-element. The pseudo-element component (and its
+/// `PseudoElement` combinator separator) is stripped and the remaining compound
+/// selector is matched against the element normally. Selectors targeting other
+/// pseudo-elements, or none, return `None`.
+pub fn matches_pseudo(
+    tree: &DomTree,
+    node_id: NodeId,
+    selector: &Selector<'_>,
+) -> Option<PseudoKind> {
+    use lightningcss::selector::PseudoElement;
+    let mut kind: Option<PseudoKind> = None;
+    let mut rest: Vec<&Component<'_>> = Vec::new();
+    for component in selector.iter_raw_match_order() {
+        match component {
+            Component::PseudoElement(pe) => {
+                kind = Some(match pe {
+                    PseudoElement::Before => PseudoKind::Before,
+                    PseudoElement::After => PseudoKind::After,
+                    // Other pseudo-elements aren't generated content; bail so the
+                    // rule is treated as non-matching for injection.
+                    _ => return None,
+                });
+            }
+            // The synthetic combinator separating the originating compound from
+            // the pseudo-element; drop it so the element part stays contiguous.
+            Component::Combinator(Combinator::PseudoElement) => {}
+            other => rest.push(other),
+        }
+    }
+    let kind = kind?;
+    if matches_from(tree, node_id, &rest) {
+        Some(kind)
+    } else {
+        None
+    }
+}
+
 /// Check if a single selector matches an element.
 fn matches_selector(tree: &DomTree, node_id: NodeId, selector: &Selector<'_>) -> bool {
     // Selectors are stored in matching order (right-to-left): the rightmost

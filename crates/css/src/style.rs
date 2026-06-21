@@ -1,10 +1,12 @@
 //! CSS style application - matches selectors against DOM and stores properties.
 
 use crate::ParsedRule;
-use crate::selectors::{BucketKey, selector_list_attr_names, selector_list_keys};
+use crate::selectors::{
+    BucketKey, PseudoKind, matches_pseudo, selector_list_attr_names, selector_list_keys,
+};
 use dashmap::DashMap;
 use lightningcss::declaration::DeclarationBlock;
-use lightningcss::properties::custom::TokenList;
+use lightningcss::properties::custom::{Token, TokenList, TokenOrValue};
 use lightningcss::properties::{Property, PropertyId};
 use lightningcss::rules::CssRule;
 use lightningcss::stylesheet::{ParserOptions, StyleSheet};
@@ -526,6 +528,152 @@ impl Styler {
         }
         if let Some(timer) = timer {
             prof::record(timer.elapsed().as_nanos() as u64, 1);
+        }
+    }
+
+    /// Generate `::before` / `::after` boxes (CSS generated content).
+    ///
+    /// For each element matching a `::before`/`::after` rule whose cascaded
+    /// `content` resolves to a string (not `none`/`normal`, and not an
+    /// unsupported `url()`/`counter()`/`attr()`), synthesize an anonymous inline
+    /// element — tag `::before`/`::after`, a marker that matches no selector and
+    /// (carrying no `display`) defaults to `display:inline` — holding the content
+    /// text, inserted as the element's first/last child and styled with the
+    /// pseudo rule's declarations. Inheritance (color/font) flows from the
+    /// originating element automatically, since the pseudo is a real child.
+    ///
+    /// Run ONCE after the cascade has flushed and before layout. Chrome exposes
+    /// no pseudo node through `childNodes`, so the synthetic nodes are excluded
+    /// from the test serialization — the verified behavior is that generated
+    /// content correctly occupies space and shifts the surrounding real content.
+    pub fn inject_pseudo_elements(&self) {
+        // Snapshot the node count so the synthetic nodes we append aren't
+        // themselves scanned as origins.
+        let count = self.tree.nodes.count();
+        for i in 0..count {
+            let node = NodeId(i as u32);
+            if !matches!(self.tree.get_node(node), Some(NodeData::Element { .. })) {
+                continue;
+            }
+            for kind in [PseudoKind::Before, PseudoKind::After] {
+                if let Some((decls, content)) = self.cascade_pseudo(node, kind) {
+                    self.create_pseudo(node, kind, &decls, &content);
+                }
+            }
+        }
+    }
+
+    /// Cascade every rule matching `node`'s `kind` pseudo-element and return its
+    /// `(winning declarations sans content, content string)`, or `None` when no
+    /// rule matches or `content` is absent / `none` / `normal` / unsupported (all
+    /// of which generate no box).
+    fn cascade_pseudo(
+        &self,
+        node: NodeId,
+        kind: PseudoKind,
+    ) -> Option<(Vec<Property<'static>>, String)> {
+        // Matching pseudo rules, with their cascade key (specificity, source idx).
+        let mut matched: Vec<(Specificity, usize)> = Vec::new();
+        for idx in self.candidate_rules(node) {
+            if let ParsedRule::Stylesheet { selectors, .. } = &self.rules[idx]
+                && selectors
+                    .0
+                    .iter()
+                    .any(|sel| matches_pseudo(&self.tree, node, sel) == Some(kind))
+            {
+                matched.push((self.rules[idx].specificity(), idx));
+            }
+        }
+        if matched.is_empty() {
+            return None;
+        }
+        // Ascending cascade order so a later/higher rule overwrites an earlier.
+        matched.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+
+        let mut winning: Vec<Property<'static>> = Vec::new();
+        let mut content: Option<String> = None;
+        // Normal declarations first, then important (important always wins).
+        for important in [false, true] {
+            for (_, idx) in &matched {
+                let props = self.rules[*idx].properties();
+                let list = if important {
+                    &props.important
+                } else {
+                    &props.normal
+                };
+                for prop in list {
+                    if is_content_property(prop) {
+                        // Re-evaluate content at this cascade step: a higher rule
+                        // setting `content:none` correctly suppresses the box.
+                        content = extract_content_string(prop);
+                        continue;
+                    }
+                    let id = prop.property_id();
+                    winning.retain(|q| q.property_id() != id);
+                    winning.push(prop.clone());
+                }
+            }
+        }
+        Some((winning, content?))
+    }
+
+    /// Create one synthetic pseudo-element box for `origin` and notify layout.
+    fn create_pseudo(
+        &self,
+        origin: NodeId,
+        kind: PseudoKind,
+        decls: &[Property<'static>],
+        content: &str,
+    ) {
+        let tag_name = match kind {
+            PseudoKind::Before => "::before",
+            PseudoKind::After => "::after",
+        };
+        let tag = self.tree.interner.get_or_intern(tag_name);
+        let pseudo = self.tree.apply_update(rewrite_html::DomUpdate::CreateNode(
+            NodeData::Element {
+                tag,
+                attributes: HashMap::new(),
+            },
+        ));
+        self.ensure_matched_slot(pseudo);
+
+        // The generated text is a real child so it measures with the pseudo's
+        // (inherited) font. An empty string still makes a box, just no text.
+        let text_node = if content.is_empty() {
+            None
+        } else {
+            let t = self
+                .tree
+                .apply_update(rewrite_html::DomUpdate::CreateNode(NodeData::Text(
+                    content.into(),
+                )));
+            self.ensure_matched_slot(t);
+            self.tree.insert_before(pseudo, t, None);
+            Some(t)
+        };
+
+        for prop in decls {
+            self.db.set_property(pseudo, prop.clone(), Specificity::INLINE);
+        }
+
+        // ::before → DOM-first child (insert before the current first child);
+        // ::after → DOM-last child (append).
+        let reference = match kind {
+            PseudoKind::Before => self.tree.children(origin).last(),
+            PseudoKind::After => None,
+        };
+        self.tree.insert_before(origin, pseudo, reference);
+
+        self.subscriptions.notify_dom(rewrite_core::DomBroadcast::CreateNode {
+            node: pseudo,
+            parent: origin,
+        });
+        if let Some(t) = text_node {
+            self.subscriptions.notify_dom(rewrite_core::DomBroadcast::CreateNode {
+                node: t,
+                parent: pseudo,
+            });
         }
     }
 
@@ -1414,6 +1562,37 @@ fn is_zero_box_default(property: &Property<'static>) -> bool {
 /// Build a `width`/`height` `Property` from an HTML dimension attribute value.
 /// Bare numbers are pixels (`"100"` → `100px`); `"50%"` is a percentage. Returns
 /// `None` for anything else.
+/// Whether `prop` is the `content` property (parsed by lightningcss as an
+/// unknown custom property in this version).
+fn is_content_property(prop: &Property<'static>) -> bool {
+    matches!(prop, Property::Custom(cp) if cp.name.as_ref().eq_ignore_ascii_case("content"))
+}
+
+/// Extract the generated-content string from a `content` declaration. Returns
+/// `Some(text)` for one or more concatenated string tokens (`content:"a" "b"`),
+/// or `None` for `none`/`normal`/`url()`/`counter()`/`attr()` and anything else
+/// that should NOT produce a text box.
+fn extract_content_string(prop: &Property<'static>) -> Option<String> {
+    let Property::Custom(cp) = prop else {
+        return None;
+    };
+    let mut out = String::new();
+    let mut saw_string = false;
+    for token in &cp.value.0 {
+        match token {
+            TokenOrValue::Token(Token::String(s)) => {
+                out.push_str(s);
+                saw_string = true;
+            }
+            // Inter-token whitespace between concatenated strings is not content.
+            TokenOrValue::Token(Token::WhiteSpace(_)) => {}
+            // `none`, `normal`, or any other ident / value: no string box.
+            _ => return None,
+        }
+    }
+    saw_string.then_some(out)
+}
+
 fn dimension_property(name: &str, raw: &str) -> Option<Property<'static>> {
     let raw = raw.trim();
     let value = if raw.ends_with('%') {

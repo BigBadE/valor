@@ -174,6 +174,12 @@ fn serialize_children(node_id: NodeId, ctx: &SerCtx<'_>) -> Vec<JsonValue> {
                 if tag_str == "style" || tag_str == "script" {
                     continue;
                 }
+                // Synthetic ::before/::after boxes (CSS generated content) are not
+                // in Chrome's `childNodes`, so exclude them here too — we verify
+                // their layout EFFECT on real siblings, not the pseudo box itself.
+                if tag_str.starts_with("::") {
+                    continue;
+                }
                 let child_json = serialize_element(child_id, ctx);
                 if !child_json.is_null() {
                     children.push(child_json);
