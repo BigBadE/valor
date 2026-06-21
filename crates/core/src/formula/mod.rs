@@ -257,7 +257,12 @@ pub enum Formula {
     /// - `MinContent`   + `Width`:  narrowest width without overflow
     /// - `MaxContent`   + `Width`:  widest width (no line breaks)
     /// - `Baseline`     + `Height`: distance from top to first baseline
-    InlineMeasure(MeasureAxis, MeasureMode),
+    /// Measure inline (text) content. The optional third operand is a layout-
+    /// supplied *inset* formula (float intrusion) subtracted from the available
+    /// wrap width for the wrapping modes (`FitAvailable`/`InlineBoxHeight`); it
+    /// lets the layout layer make text wrap beside floats without core needing
+    /// float geometry. `None` → no inset (the common case).
+    InlineMeasure(MeasureAxis, MeasureMode, Option<&'static Formula>),
 
     /// Line-breaking aggregate over children.
     ///
@@ -500,7 +505,7 @@ impl Formula {
             Formula::Constant(_)
             | Formula::ViewportWidth
             | Formula::ViewportHeight
-            | Formula::InlineMeasure(_, _)
+            | Formula::InlineMeasure(_, _, _)
             | Formula::Imperative(_)
             | Formula::Compute(_) => {}
         }
@@ -547,7 +552,7 @@ impl Formula {
             // InlineMeasure reads font properties (font-size, font-family,
             // font-weight, font-style) indirectly via measure_text().
             // Report dependency on these so text is re-measured when they change.
-            Formula::InlineMeasure(_, _) => matches!(
+            Formula::InlineMeasure(_, _, _) => matches!(
                 prop_id,
                 PropertyId::FontSize
                     | PropertyId::FontFamily
@@ -650,7 +655,7 @@ impl Formula {
                 lhs.collect_dependency_flags(flags);
                 rhs.collect_dependency_flags(flags);
             }
-            Formula::InlineMeasure(_, _) => {
+            Formula::InlineMeasure(_, _, _) => {
                 flags.insert(DependencyFlags::SELF_CSS);
                 flags.insert(DependencyFlags::CHILDREN);
                 // Font properties are inherited — parent changes affect measurement.

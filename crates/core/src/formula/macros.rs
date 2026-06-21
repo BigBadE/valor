@@ -73,6 +73,7 @@ macro_rules! inline_width {
         static F: $crate::Formula = $crate::Formula::InlineMeasure(
             $crate::MeasureAxis::Width,
             $crate::MeasureMode::FitAvailable,
+            None,
         );
         &F
     }};
@@ -87,6 +88,7 @@ macro_rules! inline_height {
         static F: $crate::Formula = $crate::Formula::InlineMeasure(
             $crate::MeasureAxis::Height,
             $crate::MeasureMode::FitAvailable,
+            None,
         );
         &F
     }};
@@ -101,6 +103,7 @@ macro_rules! min_content_width {
         static F: $crate::Formula = $crate::Formula::InlineMeasure(
             $crate::MeasureAxis::Width,
             $crate::MeasureMode::MinContent,
+            None,
         );
         &F
     }};
@@ -115,6 +118,7 @@ macro_rules! min_content_height {
         static F: $crate::Formula = $crate::Formula::InlineMeasure(
             $crate::MeasureAxis::Height,
             $crate::MeasureMode::MinContent,
+            None,
         );
         &F
     }};
@@ -129,6 +133,7 @@ macro_rules! max_content_width {
         static F: $crate::Formula = $crate::Formula::InlineMeasure(
             $crate::MeasureAxis::Width,
             $crate::MeasureMode::MaxContent,
+            None,
         );
         &F
     }};
@@ -142,6 +147,7 @@ macro_rules! inline_box_height {
         static F: $crate::Formula = $crate::Formula::InlineMeasure(
             $crate::MeasureAxis::Height,
             $crate::MeasureMode::InlineBoxHeight,
+            None,
         );
         &F
     }};
@@ -155,6 +161,7 @@ macro_rules! half_leading {
         static F: $crate::Formula = $crate::Formula::InlineMeasure(
             $crate::MeasureAxis::Height,
             $crate::MeasureMode::HalfLeading,
+            None,
         );
         &F
     }};
@@ -169,6 +176,7 @@ macro_rules! inline_baseline {
         static F: $crate::Formula = $crate::Formula::InlineMeasure(
             $crate::MeasureAxis::Height,
             $crate::MeasureMode::Baseline,
+            None,
         );
         &F
     }};
@@ -182,7 +190,19 @@ macro_rules! inline_descent {
         static F: $crate::Formula = $crate::Formula::InlineMeasure(
             $crate::MeasureAxis::Height,
             $crate::MeasureMode::Descent,
+            None,
         );
+        &F
+    }};
+}
+
+/// Inline measure with a layout-supplied inset (float intrusion) on the wrap
+/// width. `$axis`/`$mode` are `MeasureAxis`/`MeasureMode` values; `$inset` is a
+/// `&'static Formula` resolving the px to subtract from the available width.
+#[macro_export]
+macro_rules! inline_measure_inset {
+    ($axis:expr, $mode:expr, $inset:expr) => {{
+        static F: $crate::Formula = $crate::Formula::InlineMeasure($axis, $mode, Some($inset));
         &F
     }};
 }

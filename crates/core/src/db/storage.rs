@@ -12,6 +12,7 @@ use crate::{NodeId, Specificity};
 use lightningcss::properties::border::LineStyle;
 use lightningcss::properties::{Property, PropertyId};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Central database for CSS property storage.
 ///
@@ -31,6 +32,10 @@ pub struct Database {
     pub position: SparseTree,
     /// DOM tree access for parent lookups.
     tree: Arc<dyn TreeAccess>,
+    /// Set the first time any `float` declaration is stored on THIS document.
+    /// Lets the layout float-intrusion pass skip its work on float-free pages
+    /// (one relaxed load). Per-database so one page's floats never slow another.
+    has_floats: AtomicBool,
 }
 
 impl Database {
@@ -43,7 +48,13 @@ impl Database {
             layout: SparseTree::new(),
             position: SparseTree::new(),
             tree,
+            has_floats: AtomicBool::new(false),
         }
+    }
+
+    /// Whether any `float` declaration has been stored on this document.
+    pub fn has_floats(&self) -> bool {
+        self.has_floats.load(Ordering::Relaxed)
     }
 
     /// Get the sparse tree for a property group.
@@ -78,6 +89,15 @@ impl Database {
         specificity: Specificity,
     ) -> bool {
         let prop_id = property.property_id();
+
+        // Flip the global float flag the first time any `float` declaration is
+        // stored, so the layout float-intrusion pass can skip its document walk
+        // entirely on the (overwhelmingly common) float-free page.
+        if let Property::Custom(custom) = &property
+            && custom.name.as_ref() == "float"
+        {
+            self.has_floats.store(true, Ordering::Relaxed);
+        }
 
         let Some(group) = classify(&prop_id) else {
             return false;

@@ -368,6 +368,10 @@ impl StylerAccess for NodeStylerContext {
         )
     }
 
+    fn has_floats(&self) -> bool {
+        self.db.has_floats()
+    }
+
     fn float_side(&self) -> Option<FloatSide> {
         use lightningcss::properties::custom::{CustomPropertyName, Token, TokenOrValue};
         use lightningcss::values::ident::Ident;

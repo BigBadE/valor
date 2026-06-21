@@ -188,9 +188,15 @@ fn fused_static_offset(
     let parent_pad = resolve(pad, parent.node_id(), parent.as_ref()).unwrap_or(Subpixel::ZERO);
     let parent_border =
         resolve(border, parent.node_id(), parent.as_ref()).unwrap_or(Subpixel::ZERO);
-    let local = local_offset_query(styler, axis)
+    let mut local = local_offset_query(styler, axis)
         .and_then(|formula| resolve(formula, node, styler))
         .unwrap_or(Subpixel::ZERO);
+    // A float to the left shifts the inline start of an adjacent text run. The
+    // matching width narrowing happens in inline measurement (the float inset is
+    // threaded into `InlineMeasure`); here we move the run's x to the float edge.
+    if axis == Axis::Horizontal && styler.is_intrinsic() && styler.has_floats() {
+        local += resolve(&super::float::FLOAT_INSET_LEFT, node, styler).unwrap_or(Subpixel::ZERO);
+    }
     Some(parent_offset + parent_pad + parent_border + local)
 }
 

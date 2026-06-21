@@ -11,6 +11,7 @@ use rewrite_core::{Axis, Formula, SingleRelationship, StylerAccess};
 
 pub mod block;
 pub mod flex;
+pub mod float;
 pub mod grid;
 pub mod offset;
 pub mod property;

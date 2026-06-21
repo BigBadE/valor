@@ -473,6 +473,12 @@ pub trait StylerAccess: Send + Sync {
         None
     }
 
+    /// Whether the document contains any float (a per-document flag). Lets the
+    /// float-intrusion pass skip entirely on float-free pages. Default `false`.
+    fn has_floats(&self) -> bool {
+        false
+    }
+
     /// Measure text with the node's font properties.
     ///
     /// Returns full text metrics (width, height, ascent, descent).
@@ -958,7 +964,7 @@ impl ResolveContext {
                 }
             }
             // Everything else: opaque to the affine analysis, recompute.
-            Formula::InlineMeasure(_, _)
+            Formula::InlineMeasure(..)
             | Formula::LineAggregate(_)
             | Formula::LineItemAggregate(_)
             | Formula::PrevLinesAggregate(_)
@@ -1483,8 +1489,8 @@ impl ResolveContext {
             }
             Formula::Related(rel, query_fn) => self.resolve_related(*rel, *query_fn, styler),
             Formula::Aggregate(agg, list) => self.resolve_aggregate(*agg, list, styler),
-            Formula::InlineMeasure(axis, mode) => {
-                self.resolve_inline_measure(formula, *axis, *mode, styler)
+            Formula::InlineMeasure(axis, mode, inset) => {
+                self.resolve_inline_measure(formula, *axis, *mode, *inset, node, styler)
             }
             Formula::LineAggregate(params) => self.resolve_line_aggregate(params, node, styler),
             Formula::LineItemAggregate(params) => {
@@ -1725,8 +1731,16 @@ impl ResolveContext {
         formula: &'static Formula,
         axis: MeasureAxis,
         mode: MeasureMode,
+        inset: Option<&'static Formula>,
+        node: NodeId,
         styler: &dyn StylerAccess,
     ) -> Option<Subpixel> {
+        // Layout-supplied wrap-width inset (float intrusion), resolved once.
+        // 0 on the common (no-float) path. Subtracted from the available width
+        // in the wrapping modes below so text wraps beside floats.
+        let inset_px = inset
+            .and_then(|f| self.resolve(f, node, styler))
+            .map_or(0.0, |s| s.to_f32());
         // Font reads (inherited) and containing-block-width reads are now
         // captured precisely at the `StylerAccess` boundary: `measure_text`
         // records the font properties it reads, and `containing_block_width`
@@ -1762,7 +1776,7 @@ impl ResolveContext {
                 MeasureMode::FitAvailable | MeasureMode::InlineBoxHeight
                     if !white_space_no_wrap(styler) =>
                 {
-                    Some(self.containing_block_width(styler))
+                    Some((self.containing_block_width(styler) - inset_px).max(0.0))
                 }
                 // `white-space: pre`/`pre-wrap` preserve newlines as forced line
                 // breaks, so text containing one must be measured multi-line (the

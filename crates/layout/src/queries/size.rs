@@ -4,7 +4,8 @@
 
 use lightningcss::properties::PropertyId;
 use rewrite_core::{
-    Axis, Formula, MultiRelationship, NodeId, SingleRelationship, StylerAccess, Subpixel,
+    Axis, Formula, MeasureAxis, MeasureMode, MultiRelationship, NodeId, SingleRelationship,
+    StylerAccess, Subpixel,
 };
 
 use super::DisplayType;
@@ -109,16 +110,42 @@ fn size_query_unclamped(styler: &dyn StylerAccess, axis: Axis) -> Option<&'stati
     // resolver's inline aggregation handles text measurement and line breaking.
     if styler.is_intrinsic() {
         DisplayType::of(styler)?;
+        // When floats exist, route text measurement through the float-aware inset
+        // variant so the run wraps beside a float. Float-free pages (the common
+        // case) keep the plain measure with zero extra work.
+        let floats = styler.has_floats();
         return match axis {
-            Axis::Horizontal => Some(inline_width!()),
+            Axis::Horizontal => Some(if floats {
+                inline_measure_inset!(
+                    MeasureAxis::Width,
+                    MeasureMode::FitAvailable,
+                    &super::float::FLOAT_INSET_TOTAL
+                )
+            } else {
+                inline_width!()
+            }),
             // The text run's OWN rect is the glyph box; the surrounding line box
             // (which sizes the block via `block_child_height_query`) keeps the
             // full `line-height`. With `normal` line-height the two coincide, so
             // only split when an explicit line-height applies.
-            Axis::Vertical if super::has_explicit_line_height(styler) => {
-                Some(inline_box_height!())
-            }
-            Axis::Vertical => Some(inline_height!()),
+            Axis::Vertical if super::has_explicit_line_height(styler) => Some(if floats {
+                inline_measure_inset!(
+                    MeasureAxis::Height,
+                    MeasureMode::InlineBoxHeight,
+                    &super::float::FLOAT_INSET_TOTAL
+                )
+            } else {
+                inline_box_height!()
+            }),
+            Axis::Vertical => Some(if floats {
+                inline_measure_inset!(
+                    MeasureAxis::Height,
+                    MeasureMode::FitAvailable,
+                    &super::float::FLOAT_INSET_TOTAL
+                )
+            } else {
+                inline_height!()
+            }),
         };
     }
 
