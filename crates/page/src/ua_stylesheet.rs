@@ -45,7 +45,9 @@ span, a, em, strong, b, i, u, s, small, big, sub, sup, \
 abbr, cite, code, kbd, samp, var, q, mark, label { \
     display: inline; \
 } \
-br, input, select { display: inline; } \
+br, input { display: inline; } \
+select { display: inline-block; border: 1px solid; align-items: center; } \
+option, optgroup { display: none; } \
 img { display: inline-block; } \
 svg { display: inline-block; } \
 input[type=\"checkbox\"], input[type=\"radio\"] { \

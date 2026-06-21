@@ -3,7 +3,9 @@
 //! Dispatches to block/flex/grid modules based on the element's display mode.
 
 use lightningcss::properties::PropertyId;
-use rewrite_core::{Axis, Formula, NodeId, SingleRelationship, StylerAccess, Subpixel};
+use rewrite_core::{
+    Axis, Formula, MultiRelationship, NodeId, SingleRelationship, StylerAccess, Subpixel,
+};
 
 use super::DisplayType;
 
@@ -90,6 +92,17 @@ fn size_query_unclamped(styler: &dyn StylerAccess, axis: Axis) -> Option<&'stati
             Axis::Horizontal => Some(inline_width!()),
             Axis::Vertical => Some(super::block::br_height()),
         };
+    }
+
+    // `<select>` is a replaced-ish form control: its intrinsic width is the
+    // widest option's text (ceiled) plus a fixed dropdown-arrow region, and its
+    // height is one line box — neither derivable from its (display:none) option
+    // children by the normal flow path.
+    if styler.tag_name().as_deref() == Some("select") {
+        return Some(match axis {
+            Axis::Horizontal => compute!(select_width),
+            Axis::Vertical => compute!(select_height),
+        });
     }
 
     // Intrinsic nodes (text nodes): return InlineWidth/InlineHeight so the
@@ -475,4 +488,56 @@ fn fused_margin_box_height(
     let mt = resolve(css_prop!(MarginTop), node, styler).unwrap_or(Subpixel::ZERO);
     let mb = resolve(css_prop!(MarginBottom), node, styler).unwrap_or(Subpixel::ZERO);
     Some(size + mt + mb)
+}
+
+/// Width of the dropdown-arrow region added to a `<select>`'s widest-option
+/// content width. A fixed pixel constant in Chrome's default menulist appearance
+/// (the option text is ceiled to an integer px first, then this is added).
+const SELECT_ARROW_PX: f32 = 20.0;
+
+/// Vertical control inset added to a `<select>`'s line box (Chrome's default
+/// menulist adds 1px above + 1px below the text).
+const SELECT_VPAD_PX: f32 = 2.0;
+
+/// `<select>` border-box width: `ceil(widest option text) + arrow + padding +
+/// border`. Options are `display:none` so their text is measured directly here
+/// rather than via flow layout.
+fn select_width(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
+    let mut widest = 0.0f32;
+    for option in styler.related_iter(MultiRelationship::Children) {
+        // An option's label is its text content; measure it with the option's
+        // (inherited) font.
+        for text_child in option.related_iter(MultiRelationship::Children) {
+            if let Some(text) = text_child.text_content()
+                && let Some(m) = option.measure_text(&text, None)
+            {
+                widest = widest.max(m.width);
+            }
+        }
+    }
+    let content = widest.ceil() + SELECT_ARROW_PX;
+    let pl = resolve(css_prop!(PaddingLeft), node, styler).unwrap_or(Subpixel::ZERO);
+    let pr = resolve(css_prop!(PaddingRight), node, styler).unwrap_or(Subpixel::ZERO);
+    let bl = resolve(css_prop!(BorderLeftWidth), node, styler).unwrap_or(Subpixel::ZERO);
+    let br = resolve(css_prop!(BorderRightWidth), node, styler).unwrap_or(Subpixel::ZERO);
+    Some(Subpixel::from_f32(content) + pl + pr + bl + br)
+}
+
+/// `<select>` border-box height: one line box (font line-height) + padding +
+/// border.
+fn select_height(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
+    let line_height = styler
+        .measure_text("x", None)
+        .map_or(0.0, |m| m.line_height);
+    let bt = resolve(css_prop!(BorderTopWidth), node, styler).unwrap_or(Subpixel::ZERO);
+    let bb = resolve(css_prop!(BorderBottomWidth), node, styler).unwrap_or(Subpixel::ZERO);
+    Some(Subpixel::from_f32(line_height + SELECT_VPAD_PX) + bt + bb)
 }

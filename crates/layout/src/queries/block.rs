@@ -163,6 +163,17 @@ fn inline_block_ascent(
     styler: &dyn StylerAccess,
     resolve: &mut ResolveFn<'_>,
 ) -> Option<Subpixel> {
+    // `<select>` shows its selected option's text; its baseline is that text's
+    // baseline (border-top + control inset + font ascent), even though the
+    // option elements are `display:none`.
+    if styler.tag_name().as_deref() == Some("select") {
+        let bt = resolve(css_prop!(BorderTopWidth), node, styler).unwrap_or(Subpixel::ZERO);
+        let ascent = styler
+            .measure_text("x", None)
+            .map_or(Subpixel::ZERO, |m| Subpixel::from_f32(m.ascent));
+        // Half the vertical control inset sits above the text.
+        return Some(bt + Subpixel::from_f32(1.0) + ascent);
+    }
     if let Some(inner) = resolve(inline_baseline!(), node, styler) {
         let mt = resolve(css_prop!(MarginTop), node, styler).unwrap_or(Subpixel::ZERO);
         let bt = resolve(css_prop!(BorderTopWidth), node, styler).unwrap_or(Subpixel::ZERO);
