@@ -17,6 +17,7 @@ use rewrite_core::{
     Axis, FloatSide, Formula, MultiRelationship, NodeId, SingleRelationship, StylerAccess, Subpixel,
 };
 use lightningcss::properties::PropertyId;
+use lightningcss::properties::position::Position;
 
 use super::offset::offset_query;
 use super::size::{content_size_query, size_query};
@@ -65,13 +66,47 @@ fn nearest_block_ancestor(styler: &dyn StylerAccess) -> Styler {
     }
 }
 
-/// Collect every floated element in the document (walking from the root). Gated
-/// callers ensure this only runs when floats exist.
-fn collect_floats(from: &dyn StylerAccess) -> Vec<Styler> {
-    // Find the document root.
-    let mut root = from.related(SingleRelationship::Parent);
+/// Whether `styler` establishes a new block formatting context — floats are
+/// contained within it, so a float outside cannot affect content inside and
+/// vice versa. Used to scope the float search (correctness + perf).
+fn establishes_bfc(styler: &dyn StylerAccess) -> bool {
+    use lightningcss::properties::Property;
+    use lightningcss::properties::display::{Display, DisplayInside, DisplayOutside};
+    use lightningcss::properties::overflow::OverflowKeyword;
+    if styler.float_side().is_some() {
+        return true;
+    }
+    if let Some(Property::Position(Position::Absolute | Position::Fixed)) =
+        styler.get_css_property(&PropertyId::Position)
+    {
+        return true;
+    }
+    if let Some(Property::OverflowY(kw)) = styler.get_css_property(&PropertyId::OverflowY) {
+        if !matches!(kw, OverflowKeyword::Visible) {
+            return true;
+        }
+    }
+    matches!(
+        styler.get_css_property(&PropertyId::Display),
+        Some(Property::Display(Display::Pair(pair)))
+            if !matches!(pair.inside, DisplayInside::Flow)
+                || matches!(pair.outside, DisplayOutside::Inline)
+    )
+}
+
+/// Collect the floated elements that can affect `text` (id `before`): those in
+/// the same block formatting context that precede it in document order. The
+/// search is scoped to the nearest BFC root and prunes subtrees that begin
+/// after the text (node ids ≈ document order for parsed HTML), so it visits
+/// only earlier same-context content rather than the whole document.
+fn collect_floats(text: &dyn StylerAccess, before: NodeId) -> Vec<Styler> {
+    // Nearest BFC root (or the document root).
+    let mut root = text.related(SingleRelationship::Parent);
     let mut guard = 1024;
     loop {
+        if establishes_bfc(root.as_ref()) {
+            break;
+        }
         let parent = root.related(SingleRelationship::Parent);
         guard -= 1;
         if parent.node_id() == root.node_id() || guard == 0 {
@@ -79,7 +114,8 @@ fn collect_floats(from: &dyn StylerAccess) -> Vec<Styler> {
         }
         root = parent;
     }
-    // DFS, bounded against a malformed tree.
+    // DFS the BFC subtree, skipping any subtree that starts at/after the text
+    // (it is entirely later in document order and cannot float behind it).
     let mut out = Vec::new();
     let mut stack = vec![root];
     let mut budget = 100_000usize;
@@ -89,9 +125,11 @@ fn collect_floats(from: &dyn StylerAccess) -> Vec<Styler> {
         }
         budget -= 1;
         for child in node.related_iter(MultiRelationship::Children) {
-            stack.push(child);
+            if child.node_id().0 < before.0 {
+                stack.push(child);
+            }
         }
-        if node.float_side().is_some() {
+        if node.float_side().is_some() && node.node_id().0 < before.0 {
             out.push(node);
         }
     }
@@ -135,12 +173,7 @@ fn float_inset(
 
     let mut left = Subpixel::ZERO;
     let mut right = Subpixel::ZERO;
-    for float in collect_floats(text) {
-        // A float only affects content after it in document order (≈ node id for
-        // parsed HTML).
-        if float.node_id().0 >= text_id.0 {
-            continue;
-        }
+    for float in collect_floats(text, text_id) {
         let fid = float.node_id();
         let fy = offset_query(float.as_ref(), Axis::Vertical)
             .and_then(|f| resolve(f, fid, float.as_ref()))
