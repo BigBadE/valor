@@ -24,10 +24,23 @@ pub fn matches_selector_list(
 }
 
 /// Which generated-content pseudo-element a selector targets.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum PseudoKind {
     Before,
     After,
+}
+
+/// The `::before`/`::after` pseudo-element a selector targets, if any — a
+/// node-free check (no element matching). Lets the injection pass collect the
+/// handful of generated-content rules once instead of testing every rule
+/// against every element.
+pub fn selector_pseudo_kind(selector: &Selector<'_>) -> Option<PseudoKind> {
+    use lightningcss::selector::PseudoElement;
+    selector.iter_raw_match_order().find_map(|c| match c {
+        Component::PseudoElement(PseudoElement::Before) => Some(PseudoKind::Before),
+        Component::PseudoElement(PseudoElement::After) => Some(PseudoKind::After),
+        _ => None,
+    })
 }
 
 /// If `selector` targets `::before`/`::after` AND its element part matches

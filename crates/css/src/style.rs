@@ -3,6 +3,7 @@
 use crate::ParsedRule;
 use crate::selectors::{
     BucketKey, PseudoKind, matches_pseudo, selector_list_attr_names, selector_list_keys,
+    selector_pseudo_kind,
 };
 use dashmap::DashMap;
 use lightningcss::declaration::DeclarationBlock;
@@ -547,18 +548,45 @@ impl Styler {
     /// from the test serialization — the verified behavior is that generated
     /// content correctly occupies space and shifts the surrounding real content.
     pub fn inject_pseudo_elements(&self) {
-        // Snapshot the node count so the synthetic nodes we append aren't
-        // themselves scanned as origins.
-        let count = self.tree.nodes.count();
-        for i in 0..count {
-            let node = NodeId(i as u32);
-            if !matches!(self.tree.get_node(node), Some(NodeData::Element { .. })) {
+        // Collect the (usually few) `::before`/`::after` rules ONCE via a
+        // node-free scan of the rule list. Most pages have none → return before
+        // touching any node; the rest test only these rules per element instead
+        // of re-gathering and scanning every element's full candidate-rule set
+        // (which was O(elements × all-matching-rules) — seconds on a big page
+        // with a large stylesheet like Wikipedia).
+        // Rule-centric (like `add_rule`): for each generated-content rule, test
+        // only its candidate elements (those carrying the rule's subject bucket
+        // key), not every element. This is O(Σ candidates) rather than
+        // O(elements × pseudo-rules) — the latter cost seconds on a large page
+        // with many `::before`/`::after` rules (e.g. Wikipedia's skin).
+        //
+        // Collect, per (origin, kind), the matching pseudo-rule indices.
+        let mut hits: HashMap<(NodeId, PseudoKind), Vec<usize>> = HashMap::new();
+        for idx in 0..self.rules.count() {
+            let ParsedRule::Stylesheet { selectors, .. } = &self.rules[idx] else {
+                continue;
+            };
+            if !selectors.0.iter().any(|s| selector_pseudo_kind(s).is_some()) {
                 continue;
             }
-            for kind in [PseudoKind::Before, PseudoKind::After] {
-                if let Some((decls, content)) = self.cascade_pseudo(node, kind) {
-                    self.create_pseudo(node, kind, &decls, &content);
+            let keys = selector_list_keys(selectors, &self.tree.interner);
+            for node in self.candidate_nodes(&keys) {
+                for sel in &selectors.0 {
+                    if let Some(kind) = matches_pseudo(&self.tree, node, sel) {
+                        hits.entry((node, kind)).or_default().push(idx);
+                    }
                 }
+            }
+        }
+        if hits.is_empty() {
+            return;
+        }
+
+        for ((node, kind), mut rule_idxs) in hits {
+            rule_idxs.sort_unstable();
+            rule_idxs.dedup();
+            if let Some((decls, content)) = self.cascade_pseudo(&rule_idxs) {
+                self.create_pseudo(node, kind, &decls, &content);
             }
         }
     }
@@ -569,21 +597,14 @@ impl Styler {
     /// of which generate no box).
     fn cascade_pseudo(
         &self,
-        node: NodeId,
-        kind: PseudoKind,
+        rule_idxs: &[usize],
     ) -> Option<(Vec<Property<'static>>, String)> {
-        // Matching pseudo rules, with their cascade key (specificity, source idx).
-        let mut matched: Vec<(Specificity, usize)> = Vec::new();
-        for idx in self.candidate_rules(node) {
-            if let ParsedRule::Stylesheet { selectors, .. } = &self.rules[idx]
-                && selectors
-                    .0
-                    .iter()
-                    .any(|sel| matches_pseudo(&self.tree, node, sel) == Some(kind))
-            {
-                matched.push((self.rules[idx].specificity(), idx));
-            }
-        }
+        // `rule_idxs` are the pseudo rules already known to match this
+        // (origin, kind). Cascade them by (specificity, source order).
+        let mut matched: Vec<(Specificity, usize)> = rule_idxs
+            .iter()
+            .map(|&idx| (self.rules[idx].specificity(), idx))
+            .collect();
         if matched.is_empty() {
             return None;
         }
@@ -1283,6 +1304,7 @@ impl Styler {
             })
             .collect();
 
+
         // Phase 1b (sequential, cheap): map each distinct signature to a
         // representative node, and resolve that representative's winners once.
         let mut rep: HashMap<&[usize], NodeId> = HashMap::new();
@@ -1320,6 +1342,7 @@ impl Styler {
             })
             .collect();
 
+
         // Notify changed properties sequentially (gated no-op during flush).
         for (node_id, winner) in changed {
             self.subscriptions.notify_property(node_id, winner);
@@ -1328,6 +1351,7 @@ impl Styler {
         // Substitute `var()` now that the full cascade (incl. custom properties)
         // is known, overwriting any unparsed placeholders with concrete values.
         self.resolve_variables();
+
 
         // All stylesheets parsed: the cascade is now final, so every node's
         // layout may be forced.

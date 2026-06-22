@@ -39,6 +39,12 @@ fn rightmost_key(sel: &Selector, interner: &ThreadedRodeo) -> Option<BucketKey> 
     let mut class: Option<Spur> = None;
     for comp in sel.iter_raw_match_order() {
         match comp {
+            // The pseudo-element separator (`el::before`) is not a real
+            // combinator: the originating element IS the subject, so keep
+            // scanning past it to find `el`'s class/tag/id. Without this a
+            // `.foo::before` rule buckets as universal (the break below fires
+            // before reaching `.foo`) and is tested against every node.
+            Component::Combinator(parcel_selectors::parser::Combinator::PseudoElement) => {}
             // End of the subject compound — anything past here is an ancestor
             // / sibling constraint, not a condition on the subject itself.
             Component::Combinator(_) => break,
