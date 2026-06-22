@@ -548,6 +548,15 @@ fn text_offset_v_half_leading(
 /// CSS 2.2 §9.2.1.1), use block stacking relative to the nearest block
 /// container ancestor.
 fn local_offset_query(styler: &dyn StylerAccess, axis: Axis) -> Option<&'static Formula> {
+    // A `float: right` element sits flush to its containing block's content
+    // right edge (its vertical position is the normal block flow). `float: left`
+    // keeps its normal-flow x (= margin-left), so only right needs an override.
+    if axis == Axis::Horizontal
+        && matches!(styler.float_side(), Some(rewrite_core::FloatSide::Right))
+    {
+        return Some(&super::float::FLOAT_RIGHT_X);
+    }
+
     // Block-in-inline: position as a block child of the block container.
     if super::is_block_in_inline(styler) {
         return Some(super::block::block_offset(styler, axis));

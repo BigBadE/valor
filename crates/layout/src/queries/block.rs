@@ -717,11 +717,45 @@ fn fused_block_height(
         )
         .unwrap_or(Subpixel::ZERO);
     }
+    // A block that establishes a BFC grows to enclose its floated descendants
+    // (CSS 2.2 §10.6.7 — the `overflow:hidden` clearfix). Floats are out of flow
+    // so they don't contribute to `children_height`; take the lower of the
+    // in-flow content height and the deepest contained float as the floor.
+    if styler.has_floats() && establishes_float_containing_bfc(styler) {
+        let contain = resolve(&super::float::FLOAT_CONTAIN_BOTTOM, node, styler)
+            .unwrap_or(Subpixel::ZERO);
+        height = height.max(contain);
+    }
+
     let pt = resolve(css_prop!(PaddingTop), node, styler).unwrap_or(Subpixel::ZERO);
     let pb = resolve(css_prop!(PaddingBottom), node, styler).unwrap_or(Subpixel::ZERO);
     let bt = resolve(css_prop!(BorderTopWidth), node, styler).unwrap_or(Subpixel::ZERO);
     let bb = resolve(css_prop!(BorderBottomWidth), node, styler).unwrap_or(Subpixel::ZERO);
     Some(height + pt + pb + bt + bb)
+}
+
+/// Whether a block establishes a block formatting context that *contains* its
+/// floats: `overflow` ≠ visible, `display: flow-root`, a float itself, or an
+/// absolutely/fixed-positioned box. (Flex/grid/table use their own layout and
+/// don't reach this block-height path.)
+fn establishes_float_containing_bfc(styler: &dyn StylerAccess) -> bool {
+    use lightningcss::properties::Property;
+    use lightningcss::properties::display::{Display, DisplayInside};
+    use lightningcss::properties::position::Position;
+    if has_bfc_overflow(styler) || styler.float_side().is_some() {
+        return true;
+    }
+    if matches!(
+        styler.get_css_property(&PropertyId::Position),
+        Some(Property::Position(Position::Absolute | Position::Fixed))
+    ) {
+        return true;
+    }
+    matches!(
+        styler.get_css_property(&PropertyId::Display),
+        Some(Property::Display(Display::Pair(pair)))
+            if matches!(pair.inside, DisplayInside::FlowRoot)
+    )
 }
 
 // ============================================================================

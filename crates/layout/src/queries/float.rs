@@ -31,6 +31,33 @@ type Styler = Box<dyn StylerAccess>;
 pub static FLOAT_INSET_LEFT: Formula = Formula::Compute(float_inset_left);
 /// Total (left + right) inset floats impose — subtracted from the wrap width.
 pub static FLOAT_INSET_TOTAL: Formula = Formula::Compute(float_inset_total);
+/// How far the lowest contained float reaches below a BFC root's content top
+/// (≥ 0). A block that establishes a BFC grows its content height to at least
+/// this so it encloses its floats (CSS 2.2 §10.6.7 — the modern
+/// `overflow:hidden` clearfix). Zero when the root contains no floats.
+pub static FLOAT_CONTAIN_BOTTOM: Formula = Formula::Compute(float_contain_bottom);
+/// Local x (within the containing block's content box) of a `float: right`
+/// element: flush to the content right edge — `content-width − border-box-width
+/// − margin-right`. (A `float: left` keeps its normal x = margin-left.)
+pub static FLOAT_RIGHT_X: Formula = Formula::Compute(float_right_local_x);
+
+fn float_right_local_x(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
+    let parent = styler.related(SingleRelationship::Parent);
+    let pcw = content_size_query(parent.as_ref(), Axis::Horizontal)
+        .and_then(|f| resolve(f, parent.node_id(), parent.as_ref()))
+        .unwrap_or(Subpixel::ZERO);
+    let fw = size_query(styler, Axis::Horizontal)
+        .and_then(|f| resolve(f, node, styler))
+        .unwrap_or(Subpixel::ZERO);
+    let mr = styler
+        .get_property(&PropertyId::MarginRight)
+        .unwrap_or(Subpixel::ZERO);
+    Some((pcw - fw - mr).max(Subpixel::ZERO))
+}
 
 fn float_inset_left(node: NodeId, styler: &dyn StylerAccess, resolve: &mut ResolveFn<'_>) -> Option<Subpixel> {
     Some(float_inset(node, styler, resolve).0)
@@ -204,4 +231,67 @@ fn float_inset(
         }
     }
     (left, right)
+}
+
+/// Distance from a BFC root's content top to the bottom margin edge of the
+/// lowest float it contains (≥ 0; zero if it contains none). Walks the root's
+/// subtree, scoped to its own BFC: a float is counted but not descended into,
+/// and a nested BFC (its own root) is skipped entirely since it contains its
+/// own floats. Used to grow the root's content height so floats don't spill out.
+fn float_contain_bottom(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
+    if !styler.has_floats() {
+        return Some(Subpixel::ZERO);
+    }
+
+    // Absolute content-top of this root (border-box top + border + padding).
+    let root_top = offset_query(styler, Axis::Vertical)
+        .and_then(|f| resolve(f, node, styler))
+        .unwrap_or(Subpixel::ZERO);
+    let pt = styler
+        .get_property(&PropertyId::PaddingTop)
+        .unwrap_or(Subpixel::ZERO);
+    let bt = styler
+        .get_property(&PropertyId::BorderTopWidth)
+        .unwrap_or(Subpixel::ZERO);
+    let content_top = root_top + pt + bt;
+
+    let mut max_bottom = content_top;
+    let mut stack: Vec<Styler> = styler.related_iter(MultiRelationship::Children);
+    let mut budget = 100_000usize;
+    while let Some(n) = stack.pop() {
+        if budget == 0 {
+            break;
+        }
+        budget -= 1;
+
+        if n.float_side().is_some() {
+            // The float's margin-box bottom (absolute).
+            let fid = n.node_id();
+            let fy = offset_query(n.as_ref(), Axis::Vertical)
+                .and_then(|f| resolve(f, fid, n.as_ref()))
+                .unwrap_or(Subpixel::ZERO);
+            let fh = size_query(n.as_ref(), Axis::Vertical)
+                .and_then(|f| resolve(f, fid, n.as_ref()))
+                .unwrap_or(Subpixel::ZERO);
+            let mb = n
+                .get_property(&PropertyId::MarginBottom)
+                .unwrap_or(Subpixel::ZERO);
+            max_bottom = max_bottom.max(fy + fh + mb);
+            // Don't descend into the float (it contains its own floats).
+            continue;
+        }
+        // A nested BFC root contains its own floats — don't descend.
+        if establishes_bfc(n.as_ref()) {
+            continue;
+        }
+        for child in n.related_iter(MultiRelationship::Children) {
+            stack.push(child);
+        }
+    }
+
+    Some(max_bottom - content_top)
 }
