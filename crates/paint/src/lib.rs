@@ -248,7 +248,7 @@ pub type ImageStore = HashMap<NodeId, DecodedImage>;
 type Rgba = (u8, u8, u8, f32);
 
 /// A float rectangle in device pixels.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct RectF {
     x: f32,
     y: f32,
@@ -258,16 +258,50 @@ struct RectF {
 
 /// A rounded-rectangle clip region (for `overflow` and rounded image/content
 /// clipping). `coverage` is the anti-aliased inside-ness of a sample point.
+/// Maximum nested clip depth tracked exactly; deeper clips replace the
+/// innermost entry (overflow nesting this deep is vanishingly rare).
+const CLIP_MAX: usize = 8;
+
+/// An intersection of rounded-rect clips (the active overflow ancestors). A
+/// sample's coverage is the product of each clip's coverage, so nested
+/// `overflow:hidden` boxes all constrain descendants. Kept `Copy` (inline
+/// array) so it threads cheaply through the paint walk.
 #[derive(Clone, Copy)]
 struct Clip {
-    rect: RectF,
-    radii: [f32; 4],
+    rects: [(RectF, [f32; 4]); CLIP_MAX],
+    len: usize,
 }
 
 impl Clip {
-    fn coverage(&self, px: f32, py: f32) -> f32 {
-        round_rect_coverage(px, py, self.rect, self.radii)
+    fn single(rect: RectF, radii: [f32; 4]) -> Self {
+        let mut rects = [(RectF::default(), [0.0; 4]); CLIP_MAX];
+        rects[0] = (rect, radii);
+        Self { rects, len: 1 }
     }
+
+    /// A new clip that also intersects `rect`/`radii`.
+    fn push(mut self, rect: RectF, radii: [f32; 4]) -> Self {
+        let idx = self.len.min(CLIP_MAX - 1);
+        self.rects[idx] = (rect, radii);
+        self.len = (self.len + 1).min(CLIP_MAX);
+        self
+    }
+
+    fn coverage(&self, px: f32, py: f32) -> f32 {
+        let mut cov = 1.0;
+        for &(rect, radii) in &self.rects[..self.len] {
+            cov *= round_rect_coverage(px, py, rect, radii);
+            if cov <= 0.0 {
+                return 0.0;
+            }
+        }
+        cov
+    }
+}
+
+/// Extend an optional clip with another rounded rect (intersection).
+fn clip_with(clip: Option<Clip>, rect: RectF, radii: [f32; 4]) -> Clip {
+    clip.map_or_else(|| Clip::single(rect, radii), |c| c.push(rect, radii))
 }
 
 /// Signed distance from a point to a rounded rect's edge (negative inside).
@@ -1474,7 +1508,7 @@ fn paint_element(node: NodeId, ctx: &mut Ctx<'_>, canvas: &mut Canvas) {
         // Replaced content (clipped to the box's rounded rect + ancestor).
         if let Some(img) = ctx.images.get(&node) {
             let img_clip = if has_radius(radii) {
-                Some(Clip { rect, radii })
+                Some(clip_with(clip, rect, radii))
             } else {
                 clip
             };
@@ -1498,11 +1532,10 @@ fn paint_element(node: NodeId, ctx: &mut Ctx<'_>, canvas: &mut Canvas) {
             clip.as_ref(),
         );
 
-        // An `overflow != visible` box clips its descendants to its box.
+        // An `overflow != visible` box clips its descendants to its box,
+        // intersected with any ancestor clips already in effect.
         if clips_overflow(&ctx.db, node) {
-            // Nested clips keep the innermost box (inner ⊆ outer for the
-            // common case); exact multi-clip intersection is deferred.
-            child_clip = Some(Clip { rect, radii });
+            child_clip = Some(clip_with(ctx.clip, rect, radii));
         }
     }
     let saved = ctx.clip;
