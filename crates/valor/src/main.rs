@@ -18,6 +18,8 @@ use rewrite_css::Property;
 use rewrite_page::Browser;
 use rewrite_renderer::LayoutState;
 
+mod window;
+
 /// Drives a `LayoutState` from DOM/style broadcasts (mirrors the real renderer
 /// wiring) and finalizes the deferred layout pass when parsing completes.
 struct LayoutCollector {
@@ -72,12 +74,22 @@ fn env_u32(key: &str, default: u32) -> u32 {
 }
 
 fn main() {
-    let mut args = std::env::args().skip(1);
-    let Some(target) = args.next() else {
-        eprintln!("usage: valor <url-or-file> [output.png]");
+    // `--window` opens a live scrollable window; otherwise a PNG is written.
+    let mut window_mode = false;
+    let mut positional: Vec<String> = Vec::new();
+    for arg in std::env::args().skip(1) {
+        if arg == "--window" || arg == "-w" {
+            window_mode = true;
+        } else {
+            positional.push(arg);
+        }
+    }
+    let mut positional = positional.into_iter();
+    let Some(target) = positional.next() else {
+        eprintln!("usage: valor [--window] <url-or-file> [output.png]");
         std::process::exit(2);
     };
-    let out = args
+    let out = positional
         .next()
         .unwrap_or_else(|| "valor_render.png".to_string());
 
@@ -130,7 +142,6 @@ fn main() {
     }
     let img_h = doc_bottom.min(env_u32("VALOR_MAX_H", 8000));
 
-    eprintln!("painting {vw}×{img_h} ({node_count} nodes) → {out}");
     let canvas = rewrite_paint::paint_page(
         &page.tree,
         page.styler.clone(),
@@ -139,9 +150,17 @@ fn main() {
         vw,
         img_h,
     );
-    if let Err(e) = canvas.write_png(std::path::Path::new(&out)) {
-        eprintln!("failed to write {out}: {e}");
-        std::process::exit(1);
+
+    if window_mode {
+        drop(layout);
+        eprintln!("opening window {vw}×{vh} (doc {img_h}px, {node_count} nodes) — arrows/PgUp/PgDn to scroll, Esc to quit");
+        window::run(canvas, vw, vh);
+    } else {
+        eprintln!("painting {vw}×{img_h} ({node_count} nodes) → {out}");
+        if let Err(e) = canvas.write_png(std::path::Path::new(&out)) {
+            eprintln!("failed to write {out}: {e}");
+            std::process::exit(1);
+        }
+        eprintln!("wrote {out}");
     }
-    eprintln!("wrote {out}");
 }
