@@ -254,6 +254,52 @@ fn main() {
     }
     let img_h = doc_bottom.min(env_u32("VALOR_MAX_H", 8000));
 
+    // `VALOR_DUMP=1` prints each element's tag/id and laid-out box — a quick way
+    // to spot collapsed/mispositioned boxes on real pages.
+    if std::env::var("VALOR_DUMP").is_ok() {
+        for n in 0..node_count {
+            let node = NodeId(n);
+            let NodeData::Element { tag, .. } = page.tree.get_node(node).unwrap() else {
+                continue;
+            };
+            let tag = page.tree.interner.resolve(tag);
+            let id = page.tree.node_attribute(node, "id").unwrap_or_default();
+            let b = layout.get_node(node);
+            let f = |v: Option<rewrite_core::Subpixel>| {
+                v.map_or("-".to_string(), |s| format!("{:.0}", s.to_f32()))
+            };
+            use lightningcss::properties::{Property as LProp, PropertyId as LId};
+            let pos = match page.db.get_property(node, &LId::Position) {
+                Some(LProp::Position(p)) => format!("{p:?}"),
+                _ => "Static".to_string(),
+            };
+            let disp = match page.db.get_property(node, &LId::Display) {
+                Some(LProp::Display(d)) => format!("{d:?}"),
+                _ => "?".to_string(),
+            };
+            let xf = match page.db.get_property(node, &LId::Transform(Default::default())) {
+                Some(LProp::Transform(t, _)) => format!("{t:?}"),
+                _ => "none".to_string(),
+            };
+            let left = match page.db.get_property(node, &LId::Left) {
+                Some(LProp::Left(l)) => format!("{l:?}"),
+                _ => "auto".to_string(),
+            };
+            eprintln!(
+                "n{n} <{tag}{}> x={} y={} w={} h={} pos={pos} disp={disp} left={left} xf={xf}",
+                if id.is_empty() {
+                    String::new()
+                } else {
+                    format!(" #{id}")
+                },
+                f(b.x),
+                f(b.y),
+                f(b.width),
+                f(b.height),
+            );
+        }
+    }
+
     let canvas = rewrite_paint::paint_page(
         &page.tree,
         page.styler.clone(),

@@ -23,5 +23,11 @@ url = "2"
 winit = "0.30"
 softbuffer = "0.4"
 
+[features]
+# JavaScript execution (V8) is ON by default — real pages need it. Build with
+# `--no-default-features` for a JS-free render.
+default = ["js"]
+js = ["rewrite_page/js"]
+
 [lints]
 workspace = true
