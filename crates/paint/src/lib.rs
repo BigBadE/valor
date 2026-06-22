@@ -731,8 +731,61 @@ fn gradient_color_at(stops: &[(f32, Rgba)], t: f32) -> Rgba {
     last.1
 }
 
-/// Fill a rounded rect with a linear gradient (clipped). Radial/conic and
-/// repeating gradients fall back to a single linear pass (clamped).
+/// Fill a rounded rect with a radial gradient (circle, from the box center,
+/// farthest-corner radius — the common case; explicit shape/size/position are
+/// not parsed yet). Clipped to the rounded box.
+fn fill_radial_gradient(
+    canvas: &mut Canvas,
+    rect: RectF,
+    radii: [f32; 4],
+    rg: &lightningcss::values::gradient::RadialGradient,
+    clip: Option<&Clip>,
+) {
+    let (cx, cy) = (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
+    // Farthest-corner radius from the center.
+    let corners = [
+        (rect.x, rect.y),
+        (rect.x + rect.w, rect.y),
+        (rect.x, rect.y + rect.h),
+        (rect.x + rect.w, rect.y + rect.h),
+    ];
+    let radius = corners
+        .iter()
+        .map(|(x, y)| ((x - cx).powi(2) + (y - cy).powi(2)).sqrt())
+        .fold(0.0_f32, f32::max);
+    if radius <= 0.0 {
+        return;
+    }
+    let stops = resolve_stops(&rg.items, radius);
+    if stops.is_empty() {
+        return;
+    }
+    let x0 = rect.x.floor() as i32 - 1;
+    let y0 = rect.y.floor() as i32 - 1;
+    let x1 = (rect.x + rect.w).ceil() as i32 + 1;
+    let y1 = (rect.y + rect.h).ceil() as i32 + 1;
+    for py in y0..y1 {
+        for px in x0..x1 {
+            let (sx, sy) = (px as f32 + 0.5, py as f32 + 0.5);
+            let mut cov = round_rect_coverage(sx, sy, rect, radii);
+            if cov <= 0.0 {
+                continue;
+            }
+            if let Some(clip) = clip {
+                cov *= clip.coverage(sx, sy);
+                if cov <= 0.0 {
+                    continue;
+                }
+            }
+            let t = (((sx - cx).powi(2) + (sy - cy).powi(2)).sqrt() / radius).clamp(0.0, 1.0);
+            let c = gradient_color_at(&stops, t);
+            canvas.blend(px, py, c.0, c.1, c.2, c.3 * cov);
+        }
+    }
+}
+
+/// Fill a rounded rect with a linear gradient (clipped). Conic gradients fall
+/// back to a single linear pass; repeating gradients are clamped.
 fn fill_linear_gradient(
     canvas: &mut Canvas,
     rect: RectF,
@@ -1161,8 +1214,14 @@ fn paint_element(node: NodeId, ctx: &mut Ctx<'_>, canvas: &mut Canvas) {
         // Background gradient (paints over the background color).
         if let Some(grad) = background_gradient(&ctx.db, node) {
             use lightningcss::values::gradient::Gradient;
-            if let Gradient::Linear(lg) | Gradient::RepeatingLinear(lg) = &grad {
-                fill_linear_gradient(canvas, rect, radii, lg, clip.as_ref());
+            match &grad {
+                Gradient::Linear(lg) | Gradient::RepeatingLinear(lg) => {
+                    fill_linear_gradient(canvas, rect, radii, lg, clip.as_ref());
+                }
+                Gradient::Radial(rg) | Gradient::RepeatingRadial(rg) => {
+                    fill_radial_gradient(canvas, rect, radii, rg, clip.as_ref());
+                }
+                _ => {}
             }
         }
         // Replaced content (clipped to the box's rounded rect + ancestor).
