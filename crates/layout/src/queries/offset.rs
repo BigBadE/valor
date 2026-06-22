@@ -77,7 +77,8 @@ fn offset_with_translate_h(
     styler: &dyn StylerAccess,
     resolve: &mut dyn FnMut(&'static Formula, NodeId, &dyn StylerAccess) -> Option<Subpixel>,
 ) -> Option<Subpixel> {
-    let base = positioned_offset(styler, Axis::Horizontal).and_then(|f| resolve(f, node, styler))?;
+    let base =
+        positioned_offset(styler, Axis::Horizontal).and_then(|f| resolve(f, node, styler))?;
     Some(base + transform_translate(node, styler, resolve, Axis::Horizontal))
 }
 
@@ -555,6 +556,16 @@ fn local_offset_query(styler: &dyn StylerAccess, axis: Axis) -> Option<&'static 
     let parent = styler.related(SingleRelationship::Parent);
     let parent_display = DisplayType::of(parent.as_ref())?;
 
+    // Multi-column item: an in-flow child of a multicol container is positioned
+    // by the balancing pass (its column's x, its within-column y), not by normal
+    // block stacking. Gated on `has_columns` so non-multicol pages skip the probe.
+    if styler.has_columns()
+        && !super::multicol::is_out_of_flow(styler)
+        && super::multicol::is_multicol_container(parent.as_ref())
+    {
+        return Some(super::multicol::item_offset(axis));
+    }
+
     // Inline formatting context with an atomic inline on the line (checked before
     // the inline-block routing below, which would otherwise claim both axes): an
     // inline-level item — text, inline, or inline-block — is laid out by the
@@ -620,10 +631,7 @@ fn local_offset_query(styler: &dyn StylerAccess, axis: Axis) -> Option<&'static 
     // A text run whose `line-height` exceeds its glyph box sits half-leading
     // below the line-box top (so the text is vertically centered in the line).
     // `size_query` returns the glyph height for such a run; offset it to match.
-    if axis == Axis::Vertical
-        && styler.is_intrinsic()
-        && super::has_explicit_line_height(styler)
-    {
+    if axis == Axis::Vertical && styler.is_intrinsic() && super::has_explicit_line_height(styler) {
         return Some(compute!(text_offset_v_half_leading));
     }
 

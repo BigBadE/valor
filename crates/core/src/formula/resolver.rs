@@ -479,6 +479,13 @@ pub trait StylerAccess: Send + Sync {
         false
     }
 
+    /// Whether the document contains any multi-column container (a per-document
+    /// flag). Lets the layout multicol routing skip its per-node container probe
+    /// on multicol-free pages. Default `false`.
+    fn has_columns(&self) -> bool {
+        false
+    }
+
     /// Measure text with the node's font properties.
     ///
     /// Returns full text metrics (width, height, ascent, descent).
@@ -1783,9 +1790,7 @@ impl ResolveContext {
                 // single-line path reports just one line-height). A very large
                 // wrap width counts the explicit `\n` breaks without introducing
                 // any soft wrapping.
-                MeasureMode::FitAvailable | MeasureMode::InlineBoxHeight
-                    if text.contains('\n') =>
-                {
+                MeasureMode::FitAvailable | MeasureMode::InlineBoxHeight if text.contains('\n') => {
                     Some(1.0e7)
                 }
                 MeasureMode::FitAvailable | MeasureMode::InlineBoxHeight => None,
@@ -1813,7 +1818,9 @@ impl ResolveContext {
                 // box, clamped ≥ 0. Chrome floors the top half-leading (the odd
                 // pixel goes below the text).
                 (MeasureAxis::Height, MeasureMode::HalfLeading) => {
-                    ((m.line_height - m.ascent - m.descent) / 2.0).max(0.0).floor()
+                    ((m.line_height - m.ascent - m.descent) / 2.0)
+                        .max(0.0)
+                        .floor()
                 }
                 // Descent below the baseline (raw glyph metric, paired with
                 // `Baseline`'s ascent). Explicit `line-height` leading is added by

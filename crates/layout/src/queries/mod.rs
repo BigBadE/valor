@@ -13,6 +13,7 @@ pub mod block;
 pub mod flex;
 pub mod float;
 pub mod grid;
+pub mod multicol;
 pub mod offset;
 pub mod property;
 pub mod size;

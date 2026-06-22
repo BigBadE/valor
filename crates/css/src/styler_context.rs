@@ -372,6 +372,10 @@ impl StylerAccess for NodeStylerContext {
         self.db.has_floats()
     }
 
+    fn has_columns(&self) -> bool {
+        self.db.has_columns()
+    }
+
     fn float_side(&self) -> Option<FloatSide> {
         use lightningcss::properties::custom::{CustomPropertyName, Token, TokenOrValue};
         use lightningcss::values::ident::Ident;
@@ -457,7 +461,9 @@ impl StylerAccess for NodeStylerContext {
         // correct too) but expects the value in EM, hence px / font-size.
         rewrite_core::record_css_read(self.node, &PropertyId::LetterSpacing);
         let letter_spacing_em = css_letter_spacing_px(
-            self.db.get_property(self.node, &PropertyId::LetterSpacing).as_ref(),
+            self.db
+                .get_property(self.node, &PropertyId::LetterSpacing)
+                .as_ref(),
             self,
         )
         .map_or(0.0, |px| if font_size > 0.0 { px / font_size } else { 0.0 });

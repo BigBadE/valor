@@ -205,6 +205,17 @@ fn size_query_unclamped(styler: &dyn StylerAccess, axis: Axis) -> Option<&'stati
         }
     }
 
+    // Multi-column item detection: an in-flow child of a multicol container is
+    // sized to the column width (the algorithm honors an explicit `width`
+    // internally) and its natural block height. Gated on the per-document
+    // `has_columns` flag so multicol-free pages skip the container probe.
+    if styler.has_columns()
+        && !super::multicol::is_out_of_flow(styler)
+        && super::multicol::is_multicol_container(parent.as_ref())
+    {
+        return Some(super::multicol::item_size(axis));
+    }
+
     // Table-internal boxes (cells, rows, row groups) ignore their own explicit
     // `width`/`height` for the resolved box size — the table algorithm derives a
     // cell's size from its column/row, which may exceed the cell's own request.
@@ -255,6 +266,18 @@ fn size_query_unclamped(styler: &dyn StylerAccess, axis: Axis) -> Option<&'stati
                 }
             });
         }
+    }
+
+    // Multi-column container with auto height: the height is the balanced
+    // column height (tallest column) plus vertical padding/border, not the
+    // normal block stack of its children. Width stays the block fill (handled by
+    // the default Block path below). An explicit height was already returned
+    // above. Gated on `has_columns` so non-multicol pages skip the probe.
+    if axis == Axis::Vertical
+        && styler.has_columns()
+        && super::multicol::is_multicol_container(styler)
+    {
+        return Some(super::multicol::container_height());
     }
 
     // aspect-ratio (CSS Sizing 4 §4.1): with no explicit height but a definite
@@ -308,13 +331,16 @@ fn size_query_unclamped(styler: &dyn StylerAccess, axis: Axis) -> Option<&'stati
 
 /// True if `box-sizing: border-box` (the specified width/height is the border
 /// box). Default is `content-box`, so absence returns false.
-fn is_border_box(styler: &dyn StylerAccess) -> bool {
+pub(crate) fn is_border_box(styler: &dyn StylerAccess) -> bool {
     use lightningcss::properties::size::BoxSizing;
     matches!(
         styler.get_css_property(&PropertyId::BoxSizing(
             lightningcss::vendor_prefix::VendorPrefix::None
         )),
-        Some(lightningcss::properties::Property::BoxSizing(BoxSizing::BorderBox, _))
+        Some(lightningcss::properties::Property::BoxSizing(
+            BoxSizing::BorderBox,
+            _
+        ))
     )
 }
 
@@ -331,8 +357,8 @@ fn is_absolutely_positioned(styler: &dyn StylerAccess) -> bool {
 
 /// True if an inset is a definite length/percentage (not `auto`/absent).
 fn inset_definite(styler: &dyn StylerAccess, prop_id: &PropertyId<'static>) -> bool {
-    use lightningcss::values::length::LengthPercentageOrAuto::LengthPercentage as LP;
     use lightningcss::properties::Property::{Bottom, Left, Right, Top};
+    use lightningcss::values::length::LengthPercentageOrAuto::LengthPercentage as LP;
     matches!(
         styler.get_css_property(prop_id),
         Some(Left(LP(_)) | Right(LP(_)) | Top(LP(_)) | Bottom(LP(_)))

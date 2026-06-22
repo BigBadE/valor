@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Multicol balancing (non-uniform heights, exact packing)</title>
+  <!--
+    Two columns balance to height 60. Items [50,10,30,30] pack exactly:
+    col0 = [50, 10], col1 = [30, 30] — no fragmentation, so each item is a
+    single box (Chrome's fragment-union rect equals the box). This exercises
+    the greedy balancing with non-uniform item heights.
+  -->
+  <style>
+    .cols {
+      column-count: 2;
+      column-gap: 20px;
+      width: 220px;
+    }
+    .item { background: #3498db; }
+  </style>
+</head>
+<body>
+  <div class="cols">
+    <div class="item" style="height:50px;background:#e74c3c;"></div>
+    <div class="item" style="height:10px;"></div>
+    <div class="item" style="height:30px;background:#2ecc71;"></div>
+    <div class="item" style="height:30px;background:#f1c40f;"></div>
+  </div>
+</body>
+</html>

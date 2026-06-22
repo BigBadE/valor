@@ -36,6 +36,11 @@ pub struct Database {
     /// Lets the layout float-intrusion pass skip its work on float-free pages
     /// (one relaxed load). Per-database so one page's floats never slow another.
     has_floats: AtomicBool,
+    /// Set the first time any multi-column declaration (`column-count` /
+    /// `column-width` / `columns`) is stored on THIS document. Lets the layout
+    /// multicol routing skip its per-node container probe on the (overwhelmingly
+    /// common) multicol-free page. Per-database, like [`Self::has_floats`].
+    has_columns: AtomicBool,
 }
 
 impl Database {
@@ -49,12 +54,18 @@ impl Database {
             position: SparseTree::new(),
             tree,
             has_floats: AtomicBool::new(false),
+            has_columns: AtomicBool::new(false),
         }
     }
 
     /// Whether any `float` declaration has been stored on this document.
     pub fn has_floats(&self) -> bool {
         self.has_floats.load(Ordering::Relaxed)
+    }
+
+    /// Whether any multi-column declaration has been stored on this document.
+    pub fn has_columns(&self) -> bool {
+        self.has_columns.load(Ordering::Relaxed)
     }
 
     /// Get the sparse tree for a property group.
@@ -97,6 +108,19 @@ impl Database {
             && custom.name.as_ref() == "float"
         {
             self.has_floats.store(true, Ordering::Relaxed);
+        }
+
+        // Likewise flip the multicol flag the first time a `column-count` /
+        // `column-width` / `columns` declaration is stored (the multicol-defining
+        // properties; `column-gap` alone is shared with flex/grid and does NOT
+        // make a multicol container).
+        if let Property::Custom(custom) = &property
+            && matches!(
+                custom.name.as_ref(),
+                "column-count" | "column-width" | "columns"
+            )
+        {
+            self.has_columns.store(true, Ordering::Relaxed);
         }
 
         let Some(group) = classify(&prop_id) else {
