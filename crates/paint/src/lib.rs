@@ -295,6 +295,31 @@ fn round_rect_coverage(px: f32, py: f32, rect: RectF, radii: [f32; 4]) -> f32 {
     (0.5 - round_rect_sdf(px, py, rect, radii)).clamp(0.0, 1.0)
 }
 
+/// Error function, max abs error ~1.5e-7 (Abramowitz & Stegun 7.1.26).
+fn erf(x: f32) -> f32 {
+    let sign = x.signum();
+    let x = x.abs();
+    let t = 1.0 / (1.0 + 0.327_591_1 * x);
+    let y = 1.0
+        - (((((1.061_405_4 * t - 1.453_152) * t) + 1.421_413_7) * t - 0.284_496_74) * t
+            + 0.254_829_6)
+            * t
+            * (-x * x).exp();
+    sign * y
+}
+
+/// Shadow coverage at signed distance `d` (positive = inside the shadow shape)
+/// for a CSS blur radius. The umbra→penumbra falloff is the convolution of a
+/// hard edge with a Gaussian of σ = blur/2, i.e. an error-function profile.
+/// `blur == 0` is a hard edge.
+fn shadow_edge(d: f32, blur: f32) -> f32 {
+    let sigma = blur * 0.5;
+    if sigma <= 0.0 {
+        return if d >= 0.0 { 1.0 } else { 0.0 };
+    }
+    0.5 * (1.0 + erf(d / (sigma * std::f32::consts::SQRT_2)))
+}
+
 /// A 2D affine transform about an origin: forward linear matrix `m = [a,b,c,d]`
 /// (maps `(x,y)→(a·x+c·y, b·x+d·y)`), its inverse `inv`, the `origin` in canvas
 /// coords, and the source `src` rect (for the dest AABB).
@@ -453,18 +478,17 @@ fn paint_outer_shadow(
         (radii[2] + spread).max(0.0),
         (radii[3] + spread).max(0.0),
     ];
-    let pad = blur.ceil() as i32 + 1;
+    // The Gaussian penumbra reaches ~3σ = 1.5·blur beyond the shape edge.
+    let pad = (blur * 1.5).ceil() as i32 + 1;
     let x0 = srect.x.floor() as i32 - pad;
     let y0 = srect.y.floor() as i32 - pad;
     let x1 = (srect.x + srect.w).ceil() as i32 + pad;
     let y1 = (srect.y + srect.h).ceil() as i32 + pad;
-    let ramp = blur.max(1.0);
     for py in y0..y1 {
         for px in x0..x1 {
             let d = round_rect_sdf(px as f32 + 0.5, py as f32 + 0.5, srect, sradii);
-            // Smooth falloff: 1 well inside, 0 ~blur outside the edge.
-            let t = (0.5 - d / ramp).clamp(0.0, 1.0);
-            let cov = t * t * (3.0 - 2.0 * t);
+            // Gaussian edge: full inside the shape, fading over the blur radius.
+            let cov = shadow_edge(-d, blur);
             if cov <= 0.0 {
                 continue;
             }
@@ -505,7 +529,6 @@ fn paint_inset_shadow(
     let y0 = rect.y.floor() as i32 - 1;
     let x1 = (rect.x + rect.w).ceil() as i32 + 1;
     let y1 = (rect.y + rect.h).ceil() as i32 + 1;
-    let ramp = blur.max(1.0);
     let degenerate = irect.w <= 0.0 || irect.h <= 0.0;
     for py in y0..y1 {
         for px in x0..x1 {
@@ -521,14 +544,12 @@ fn paint_inset_shadow(
                     continue;
                 }
             }
-            // SDF to inner boundary: >0 outside (full shadow), <0 inside (fades).
-            // A fully collapsed inner rect means the whole box is in shadow.
+            // SDF to inner boundary: >0 outside (full shadow), <0 inside (fades
+            // over the blur radius). A collapsed inner rect = whole box shadowed.
             let cov = if degenerate {
                 1.0
             } else {
-                let d = round_rect_sdf(sx, sy, irect, iradii);
-                let t = (d / ramp + 0.5).clamp(0.0, 1.0);
-                t * t * (3.0 - 2.0 * t)
+                shadow_edge(round_rect_sdf(sx, sy, irect, iradii), blur)
             };
             if cov <= 0.0 {
                 continue;
