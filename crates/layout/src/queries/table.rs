@@ -17,12 +17,20 @@
 //! group). So each row/group rebuilds the grid once instead of once per cell
 //! query, and every individual cell/row reads its value in O(1).
 //!
+//! `border-collapse: collapse` is modeled for the common uniform-border case:
+//! border-spacing is dropped, cells tile flush, and each edge's collapsed border
+//! (the wider of the table's and the edge cells' borders) contributes half its
+//! width outside the grid — so the grid is inset by half the outer border and
+//! cell content by half its own border. Per-edge border *conflict resolution*
+//! for non-uniform borders (style/color priority) is approximated by the
+//! representative-cell border.
+//!
 //! Not yet modeled (cells/tables that use these fall back to approximate
-//! behaviour): `border-collapse: collapse`, `<col>`/`<colgroup>` sizing,
-//! `<caption>`, percentage column widths, and `table-layout: fixed`. Column/row
-//! distribution of over-wide spanning cells is an equal split, which matches
-//! Chromium when the spanned tracks are empty or equal but can differ from its
-//! proportional redistribution otherwise.
+//! behaviour): `<col>`/`<colgroup>` sizing, `<caption>`, percentage column
+//! widths, and `table-layout: fixed`. Column/row distribution of over-wide
+//! spanning cells is an equal split, which matches Chromium when the spanned
+//! tracks are empty or equal but can differ from its proportional
+//! redistribution otherwise.
 
 use std::collections::HashMap;
 
@@ -124,6 +132,54 @@ fn table_spacing(table: &dyn StylerAccess) -> (Subpixel, Subpixel) {
     }
 }
 
+/// Whether the table uses `border-collapse: collapse`. The property is untyped
+/// in this lightningcss (read as an unknown custom property, like `float`); in
+/// the collapsed model border-spacing is dropped and adjacent borders merge.
+fn border_collapse(table: &dyn StylerAccess) -> bool {
+    use lightningcss::properties::Property;
+    use lightningcss::properties::custom::{CustomPropertyName, Token, TokenOrValue};
+    use lightningcss::values::ident::Ident;
+    let pid = PropertyId::Custom(CustomPropertyName::Unknown(Ident("border-collapse".into())));
+    let Some(Property::Custom(custom)) = table.get_css_property(&pid) else {
+        return false;
+    };
+    custom.value.0.iter().any(|t| {
+        matches!(t, TokenOrValue::Token(Token::Ident(kw)) if kw.as_ref() == "collapse")
+    })
+}
+
+/// The half-border insets `(left, top, right, bottom)` the collapsed-borders
+/// model adds around the cell grid: on each edge the table's own border and the
+/// edge cells' borders collapse to the wider one, and half of it sits outside
+/// the cell box (centered on the table's outer grid line). Uniform cell borders
+/// — the overwhelmingly common case — are read from a representative cell; the
+/// table's own border is maxed in per side. Zero when not collapsing.
+fn collapse_offsets(
+    slots: &Slots,
+    table: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> (Subpixel, Subpixel, Subpixel, Subpixel) {
+    if !slots.collapse {
+        return (Subpixel::ZERO, Subpixel::ZERO, Subpixel::ZERO, Subpixel::ZERO);
+    }
+    let tnode = table.node_id();
+    let cell = slots.cells.first();
+    // Per side: max(table border, representative cell border) / 2.
+    let mut side = |table_id, cell_id| {
+        let tb = resolve(table_id, tnode, table).unwrap_or(Subpixel::ZERO);
+        let cb = cell.map_or(Subpixel::ZERO, |c| {
+            resolve(cell_id, c.styler.node_id(), c.styler.as_ref()).unwrap_or(Subpixel::ZERO)
+        });
+        tb.max(cb) / Subpixel::raw(2)
+    };
+    (
+        side(css_prop!(BorderLeftWidth), css_prop!(BorderLeftWidth)),
+        side(css_prop!(BorderTopWidth), css_prop!(BorderTopWidth)),
+        side(css_prop!(BorderRightWidth), css_prop!(BorderRightWidth)),
+        side(css_prop!(BorderBottomWidth), css_prop!(BorderBottomWidth)),
+    )
+}
+
 // ===========================================================================
 // Preferred (content) cell sizes — independent of the resolved column/row.
 // ===========================================================================
@@ -201,6 +257,8 @@ struct Slots {
     n_rows: usize,
     hs: Subpixel,
     vs: Subpixel,
+    /// `border-collapse: collapse` — spacing dropped, borders merged.
+    collapse: bool,
 }
 
 /// Whether grid slot `(row, col)` is already occupied by an earlier (spanning)
@@ -228,7 +286,14 @@ fn mark_slot(occ: &mut [Vec<bool>], row: usize, col: usize) {
 /// mutation (adding/removing a group, row, or cell) invalidates the memoized
 /// grid and the batches built on it.
 fn build_slots(table: &dyn StylerAccess) -> Slots {
-    let (hs, vs) = table_spacing(table);
+    let collapse = border_collapse(table);
+    // Collapsed borders drop border-spacing entirely; the gap between cells is
+    // the shared (merged) border, modeled via the half-border insets.
+    let (hs, vs) = if collapse {
+        (Subpixel::ZERO, Subpixel::ZERO)
+    } else {
+        table_spacing(table)
+    };
     record_children_read(table.node_id());
 
     // Rows in visual order, descending through row groups.
@@ -302,6 +367,7 @@ fn build_slots(table: &dyn StylerAccess) -> Slots {
         n_rows,
         hs,
         vs,
+        collapse,
     }
 }
 
@@ -567,6 +633,14 @@ fn table_box_width(
 ) -> Option<Subpixel> {
     let slots = build_slots(styler);
     let cols = column_widths(&slots, resolve);
+    // Collapsed model: cells tile flush; the table border-box is Σ columns plus
+    // the half-borders that sit outside the grid (no separate padding/border —
+    // the table border is the collapsed one, and padding is ignored).
+    if slots.collapse {
+        let (hl, _, hr, _) = collapse_offsets(&slots, styler, resolve);
+        let sum: Subpixel = cols.iter().fold(Subpixel::ZERO, |a, c| a + *c);
+        return Some(sum + hl + hr);
+    }
     let mut width = slots.hs; // leading outer spacing
     for col in &cols {
         width += *col + slots.hs;
@@ -587,6 +661,11 @@ fn table_box_height(
 ) -> Option<Subpixel> {
     let slots = build_slots(styler);
     let heights = row_heights(&slots, resolve);
+    if slots.collapse {
+        let (_, ht, _, hb) = collapse_offsets(&slots, styler, resolve);
+        let sum: Subpixel = heights.iter().fold(Subpixel::ZERO, |a, h| a + *h);
+        return Some(sum + ht + hb);
+    }
     let mut height = slots.vs; // leading outer spacing
     for row in &heights {
         height += *row + slots.vs;
@@ -625,7 +704,8 @@ fn row_group_height(
     styler: &dyn StylerAccess,
     resolve: &mut ResolveFn<'_>,
 ) -> Option<Subpixel> {
-    let vs = table_of(styler).map_or(Subpixel::ZERO, |table| table_spacing(table.as_ref()).1);
+    // `slots.vs` is 0 under collapse (and the author/UA border-spacing otherwise).
+    let vs = table_of(styler).map_or(Subpixel::ZERO, |table| build_slots(table.as_ref()).vs);
     let mut height = Subpixel::ZERO;
     let mut first = true;
     for row in children_in_order(styler) {
@@ -672,9 +752,45 @@ pub fn table_offset(parent_display: &DisplayType, axis: Axis) -> &'static Formul
 /// between the cell/row height and the content's natural height).
 pub fn cell_content_offset(styler: &dyn StylerAccess, axis: Axis) -> &'static Formula {
     match axis {
-        Axis::Horizontal => super::block::block_offset(styler, Axis::Horizontal),
+        Axis::Horizontal => compute!(cell_content_x),
         Axis::Vertical => compute!(cell_content_y),
     }
+}
+
+/// The leading border (`left` for H, `top` for V) of `content`'s cell, halved,
+/// when the cell's table uses `border-collapse: collapse` — otherwise zero. In
+/// the collapsed model only half of a cell's border lies inside its border box,
+/// so content is inset by half the border (the normal offset path adds the full
+/// border, which this subtracts back off).
+fn collapsed_half_border(content: &dyn StylerAccess, axis: Axis, resolve: &mut ResolveFn<'_>) -> Subpixel {
+    let cell = content.related(SingleRelationship::Parent);
+    let Some(table) = table_of(cell.as_ref()) else {
+        return Subpixel::ZERO;
+    };
+    if !border_collapse(table.as_ref()) {
+        return Subpixel::ZERO;
+    }
+    let id = match axis {
+        Axis::Horizontal => css_prop!(BorderLeftWidth),
+        Axis::Vertical => css_prop!(BorderTopWidth),
+    };
+    resolve(id, cell.node_id(), cell.as_ref()).unwrap_or(Subpixel::ZERO) / Subpixel::raw(2)
+}
+
+/// Horizontal offset of a cell's content: ordinary block flow, less the
+/// collapsed half-border inset (see [`collapsed_half_border`]).
+fn cell_content_x(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
+    let base = resolve(
+        super::block::block_offset(styler, Axis::Horizontal),
+        node,
+        styler,
+    )
+    .unwrap_or(Subpixel::ZERO);
+    Some(base - collapsed_half_border(styler, Axis::Horizontal, resolve))
 }
 
 /// Vertical offset of a cell child: block-flow position plus the cell's centering
@@ -691,7 +807,8 @@ fn cell_content_y(
     )
     .unwrap_or(Subpixel::ZERO);
     let cell = styler.related(SingleRelationship::Parent);
-    Some(block_y + cell_vertical_shift(cell.as_ref(), resolve))
+    let half = collapsed_half_border(styler, Axis::Vertical, resolve);
+    Some(block_y + cell_vertical_shift(cell.as_ref(), resolve) - half)
 }
 
 /// Half the slack between a cell's resolved height (its spanned row height) and
@@ -699,12 +816,20 @@ fn cell_content_y(
 /// center it. Never negative.
 fn cell_vertical_shift(cell: &dyn StylerAccess, resolve: &mut ResolveFn<'_>) -> Subpixel {
     let cell_height = resolve(&CELL_HEIGHT_BATCH, cell.node_id(), cell).unwrap_or(Subpixel::ZERO);
-    let natural = resolve(
+    let mut natural = resolve(
         super::block::block_size(cell, Axis::Vertical),
         cell.node_id(),
         cell,
     )
     .unwrap_or(Subpixel::ZERO);
+    // Under collapse the cell's natural box only includes half its top/bottom
+    // borders, so the content has more room to center within (block_size counts
+    // the full borders).
+    if table_of(cell).is_some_and(|t| border_collapse(t.as_ref())) {
+        let bt = resolve(css_prop!(BorderTopWidth), cell.node_id(), cell).unwrap_or(Subpixel::ZERO);
+        let bb = resolve(css_prop!(BorderBottomWidth), cell.node_id(), cell).unwrap_or(Subpixel::ZERO);
+        natural -= (bt + bb) / Subpixel::raw(2);
+    }
     let slack = cell_height - natural;
     if slack > Subpixel::ZERO {
         slack / Subpixel::raw(2)
@@ -719,7 +844,7 @@ fn row_in_group_y(
     styler: &dyn StylerAccess,
     resolve: &mut ResolveFn<'_>,
 ) -> Option<Subpixel> {
-    let vs = table_of(styler).map_or(Subpixel::ZERO, |table| table_spacing(table.as_ref()).1);
+    let vs = table_of(styler).map_or(Subpixel::ZERO, |table| build_slots(table.as_ref()).vs);
     let mut offset = Subpixel::ZERO;
     for prev in styler.related_iter(MultiRelationship::PrevSiblings) {
         if is_row(prev.as_ref()) {
@@ -733,9 +858,17 @@ fn row_in_group_y(
 fn table_child_x(
     _node: NodeId,
     styler: &dyn StylerAccess,
-    _resolve: &mut ResolveFn<'_>,
+    resolve: &mut ResolveFn<'_>,
 ) -> Option<Subpixel> {
-    Some(table_of(styler).map_or(Subpixel::ZERO, |table| table_spacing(table.as_ref()).0))
+    let Some(table) = table_of(styler) else {
+        return Some(Subpixel::ZERO);
+    };
+    let slots = build_slots(table.as_ref());
+    if slots.collapse {
+        // Inset by the half outer-left border (the grid tiles flush after it).
+        return Some(collapse_offsets(&slots, table.as_ref(), resolve).0);
+    }
+    Some(slots.hs)
 }
 
 /// Vertical offset of a table's direct child (group or direct row): the leading
@@ -745,8 +878,22 @@ fn table_child_y(
     styler: &dyn StylerAccess,
     resolve: &mut ResolveFn<'_>,
 ) -> Option<Subpixel> {
-    let vs = table_of(styler).map_or(Subpixel::ZERO, |table| table_spacing(table.as_ref()).1);
-    let mut offset = vs; // leading outer spacing
+    let table = table_of(styler);
+    // Leading inset: the half outer-top border when collapsing, else the outer
+    // vertical spacing.
+    let (vs, lead) = match &table {
+        Some(t) => {
+            let slots = build_slots(t.as_ref());
+            if slots.collapse {
+                let ht = collapse_offsets(&slots, t.as_ref(), resolve).1;
+                (Subpixel::ZERO, ht)
+            } else {
+                (slots.vs, slots.vs)
+            }
+        }
+        None => (Subpixel::ZERO, Subpixel::ZERO),
+    };
+    let mut offset = lead; // leading outer inset
     for prev in styler.related_iter(MultiRelationship::PrevSiblings) {
         if is_row(prev.as_ref()) {
             offset += read_row_height(prev.as_ref(), resolve) + vs;

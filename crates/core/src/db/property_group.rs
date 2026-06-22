@@ -185,7 +185,9 @@ pub fn classify(prop_id: &PropertyId<'static>) -> Option<PropertyGroup> {
         // version — they arrive as unknown custom properties. Route them to the
         // Layout group so they survive storage (the box tree reads them via
         // `Property::Custom` inspection).
-        PropertyId::Custom(name) if matches!(name.as_ref(), "float" | "clear") => {
+        PropertyId::Custom(name)
+            if matches!(name.as_ref(), "float" | "clear" | "border-collapse") =>
+        {
             Some(PropertyGroup::Layout)
         }
 
