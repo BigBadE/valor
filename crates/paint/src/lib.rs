@@ -242,6 +242,188 @@ fn background_color(db: &Database, node: NodeId) -> Option<Rgba> {
     }
 }
 
+/// The element's first `background-image` gradient, if any.
+fn background_gradient(
+    db: &Database,
+    node: NodeId,
+) -> Option<lightningcss::values::gradient::Gradient> {
+    use lightningcss::values::image::Image;
+    match db.get_property(node, &PropertyId::BackgroundImage) {
+        Some(Property::BackgroundImage(list)) => list.iter().find_map(|img| match img {
+            Image::Gradient(g) => Some((**g).clone()),
+            _ => None,
+        }),
+        _ => None,
+    }
+}
+
+/// The CSS angle (degrees, 0 = to top) of a linear-gradient direction.
+fn linear_angle_deg(dir: &lightningcss::values::gradient::LineDirection) -> f32 {
+    use lightningcss::values::gradient::LineDirection as D;
+    use lightningcss::values::position::{
+        HorizontalPositionKeyword as HK, VerticalPositionKeyword as VK,
+    };
+    match dir {
+        D::Angle(a) => a.to_degrees(),
+        D::Horizontal(HK::Left) => 270.0,
+        D::Horizontal(HK::Right) => 90.0,
+        D::Vertical(VK::Top) => 0.0,
+        D::Vertical(VK::Bottom) => 180.0,
+        D::Corner {
+            horizontal,
+            vertical,
+        } => match (matches!(horizontal, HK::Right), matches!(vertical, VK::Top)) {
+            (true, true) => 45.0,
+            (true, false) => 135.0,
+            (false, false) => 225.0,
+            (false, true) => 315.0,
+        },
+    }
+}
+
+/// A color stop's position as a fraction of the gradient line length `len`.
+fn stop_fraction(lp: &lightningcss::values::length::LengthPercentage, len: f32) -> f32 {
+    use lightningcss::values::length::LengthValue;
+    use lightningcss::values::percentage::DimensionPercentage;
+    match lp {
+        DimensionPercentage::Percentage(p) => p.0,
+        DimensionPercentage::Dimension(LengthValue::Px(px)) if len > 0.0 => px / len,
+        _ => 0.0,
+    }
+}
+
+/// Resolve gradient items to `(position 0..1, color)` stops: missing positions
+/// are spread evenly (first→0, last→1) and clamped monotonic. Hints are ignored.
+fn resolve_stops(
+    items: &[lightningcss::values::gradient::GradientItem<
+        lightningcss::values::length::LengthPercentage,
+    >],
+    len: f32,
+) -> Vec<(f32, Rgba)> {
+    use lightningcss::values::gradient::GradientItem;
+    let mut stops: Vec<(Option<f32>, Rgba)> = items
+        .iter()
+        .filter_map(|item| match item {
+            GradientItem::ColorStop(cs) => {
+                let color = css_rgba(&cs.color, Some((0, 0, 0, 1.0))).unwrap_or((0, 0, 0, 1.0));
+                Some((cs.position.as_ref().map(|p| stop_fraction(p, len)), color))
+            }
+            GradientItem::Hint(_) => None,
+        })
+        .collect();
+    let n = stops.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if stops[0].0.is_none() {
+        stops[0].0 = Some(0.0);
+    }
+    if stops[n - 1].0.is_none() {
+        stops[n - 1].0 = Some(1.0);
+    }
+    let mut i = 0;
+    while i < n {
+        if stops[i].0.is_some() {
+            i += 1;
+            continue;
+        }
+        let start = stops[i - 1].0.unwrap();
+        let mut j = i;
+        while j < n && stops[j].0.is_none() {
+            j += 1;
+        }
+        let end = stops[j].0.unwrap_or(1.0);
+        let span = j - i + 1;
+        for k in i..j {
+            let t = (k - i + 1) as f32 / span as f32;
+            stops[k].0 = Some(start + (end - start) * t);
+        }
+        i = j;
+    }
+    let mut prev = 0.0;
+    stops
+        .into_iter()
+        .map(|(p, c)| {
+            let v = p.unwrap_or(0.0).max(prev);
+            prev = v;
+            (v, c)
+        })
+        .collect()
+}
+
+/// Linear interpolate two colors (sRGB, not gamma-correct — adequate for v1).
+fn lerp_rgba(a: Rgba, b: Rgba, f: f32) -> Rgba {
+    let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * f).round() as u8;
+    (l(a.0, b.0), l(a.1, b.1), l(a.2, b.2), a.3 + (b.3 - a.3) * f)
+}
+
+/// Sample a stop list at `t` (0..1).
+fn gradient_color_at(stops: &[(f32, Rgba)], t: f32) -> Rgba {
+    if stops.is_empty() {
+        return (0, 0, 0, 0.0);
+    }
+    if t <= stops[0].0 {
+        return stops[0].1;
+    }
+    let last = stops[stops.len() - 1];
+    if t >= last.0 {
+        return last.1;
+    }
+    for w in stops.windows(2) {
+        let (p0, c0) = w[0];
+        let (p1, c1) = w[1];
+        if t >= p0 && t <= p1 {
+            let f = if p1 > p0 { (t - p0) / (p1 - p0) } else { 0.0 };
+            return lerp_rgba(c0, c1, f);
+        }
+    }
+    last.1
+}
+
+/// Fill a rounded rect with a linear gradient (clipped). Radial/conic and
+/// repeating gradients fall back to a single linear pass (clamped).
+fn fill_linear_gradient(
+    canvas: &mut Canvas,
+    rect: RectF,
+    radii: [f32; 4],
+    lg: &lightningcss::values::gradient::LinearGradient,
+    clip: Option<&Clip>,
+) {
+    let rad = linear_angle_deg(&lg.direction).to_radians();
+    let (dx, dy) = (rad.sin(), -rad.cos());
+    let len = (rect.w * dx).abs() + (rect.h * dy).abs();
+    if len <= 0.0 {
+        return;
+    }
+    let stops = resolve_stops(&lg.items, len);
+    if stops.is_empty() {
+        return;
+    }
+    let (cx, cy) = (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
+    let x0 = rect.x.floor() as i32 - 1;
+    let y0 = rect.y.floor() as i32 - 1;
+    let x1 = (rect.x + rect.w).ceil() as i32 + 1;
+    let y1 = (rect.y + rect.h).ceil() as i32 + 1;
+    for py in y0..y1 {
+        for px in x0..x1 {
+            let (sx, sy) = (px as f32 + 0.5, py as f32 + 0.5);
+            let mut cov = round_rect_coverage(sx, sy, rect, radii);
+            if cov <= 0.0 {
+                continue;
+            }
+            if let Some(clip) = clip {
+                cov *= clip.coverage(sx, sy);
+                if cov <= 0.0 {
+                    continue;
+                }
+            }
+            let t = (((sx - cx) * dx + (sy - cy) * dy) / len + 0.5).clamp(0.0, 1.0);
+            let c = gradient_color_at(&stops, t);
+            canvas.blend(px, py, c.0, c.1, c.2, c.3 * cov);
+        }
+    }
+}
+
 /// A border side's used width, visibility, and color.
 fn border_side(
     db: &Database,
@@ -515,6 +697,13 @@ fn paint_node(node: NodeId, ctx: &mut Ctx<'_>, canvas: &mut Canvas) {
                         canvas.fill_round_rect(rect, radii, bg, clip.as_ref());
                     } else {
                         canvas.fill_rect(rect.x, rect.y, rect.w, rect.h, bg);
+                    }
+                }
+                // Background gradient (paints over the background color).
+                if let Some(grad) = background_gradient(&ctx.db, node) {
+                    use lightningcss::values::gradient::Gradient;
+                    if let Gradient::Linear(lg) | Gradient::RepeatingLinear(lg) = &grad {
+                        fill_linear_gradient(canvas, rect, radii, lg, clip.as_ref());
                     }
                 }
                 // Replaced content (clipped to the box's rounded rect + ancestor).
