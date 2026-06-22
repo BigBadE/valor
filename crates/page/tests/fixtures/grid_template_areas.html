@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Grid named template areas</title>
+  <style>
+    .g {
+      display: grid;
+      grid-template-columns: 100px 100px;
+      grid-template-rows: 50px 50px;
+      grid-template-areas:
+        "head head"
+        "side main";
+      width: 200px;
+    }
+    .h { grid-area: head; background: #e74c3c; }
+    .s { grid-area: side; background: #2ecc71; }
+    .m { grid-area: main; background: #3498db; }
+  </style>
+</head>
+<body>
+  <div class="g">
+    <div class="h"></div>
+    <div class="s"></div>
+    <div class="m"></div>
+  </div>
+</body>
+</html>

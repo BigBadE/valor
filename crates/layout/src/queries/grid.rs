@@ -329,6 +329,49 @@ fn children_in_order(styler: &dyn StylerAccess) -> Vec<Styler> {
     children
 }
 
+/// Parse `grid-template-areas` into a `name → (row, col, row_span, col_span)`
+/// map (each area is the bounding box of its same-named cells) plus the column
+/// count the template declares. Empty when no named areas are set.
+fn grid_areas(container: &dyn StylerAccess) -> (HashMap<String, (usize, usize, usize, usize)>, usize) {
+    use lightningcss::properties::grid::GridTemplateAreas;
+    let Some(Property::GridTemplateAreas(GridTemplateAreas::Areas { columns, areas })) =
+        container.get_css_property(&PropertyId::GridTemplateAreas)
+    else {
+        return (HashMap::new(), 0);
+    };
+    let cols = (columns as usize).max(1);
+    // Accumulate each name's min/max row & col.
+    let mut bounds: HashMap<String, (usize, usize, usize, usize)> = HashMap::new();
+    for (i, cell) in areas.iter().enumerate() {
+        if let Some(name) = cell {
+            let (r, c) = (i / cols, i % cols);
+            bounds
+                .entry(name.clone())
+                .and_modify(|(r0, c0, r1, c1)| {
+                    *r0 = (*r0).min(r);
+                    *c0 = (*c0).min(c);
+                    *r1 = (*r1).max(r);
+                    *c1 = (*c1).max(c);
+                })
+                .or_insert((r, c, r, c));
+        }
+    }
+    let map = bounds
+        .into_iter()
+        .map(|(name, (r0, c0, r1, c1))| (name, (r0, c0, r1 - r0 + 1, c1 - c0 + 1)))
+        .collect();
+    (map, cols)
+}
+
+/// The named grid area an item is assigned to via `grid-area: <name>` (which
+/// sets its start lines to `GridLine::Area`), if any.
+fn item_area_name(item: &dyn StylerAccess) -> Option<String> {
+    match grid_line(item, PropertyId::GridRowStart) {
+        GridLine::Area { name } => Some(name.0.as_ref().to_string()),
+        _ => None,
+    }
+}
+
 /// Read a `GridLine` placement longhand off an item.
 fn grid_line(item: &dyn StylerAccess, id: PropertyId<'static>) -> GridLine<'static> {
     match item.get_css_property(&id) {
@@ -403,9 +446,13 @@ fn build_plan(container: &dyn StylerAccess) -> GridPlan {
     let col_defs = parse_tracks(&track_sizing(container, Axis::Horizontal), content_w, 0.0);
     let row_defs = parse_tracks(&track_sizing(container, Axis::Vertical), content_w, 0.0);
 
+    // Named grid areas (`grid-template-areas`) declare both a placement map and
+    // a column count, which can exceed the explicit `grid-template-columns`.
+    let (areas, areas_cols) = grid_areas(container);
+
     // Explicit column count drives auto-placement wrapping; default to 1 so a
     // template-less grid stacks items in a single column (implicit rows).
-    let n_cols = col_defs.len().max(1);
+    let n_cols = col_defs.len().max(areas_cols).max(1);
 
     let mut occ: Vec<Vec<bool>> = Vec::new();
     let mut items: Vec<Placed> = Vec::new();
@@ -418,14 +465,22 @@ fn build_plan(container: &dyn StylerAccess) -> GridPlan {
         if !is_grid_item(child.as_ref()) {
             continue;
         }
-        let (col_start, col_span_raw) = placement(
-            &grid_line(child.as_ref(), PropertyId::GridColumnStart),
-            &grid_line(child.as_ref(), PropertyId::GridColumnEnd),
-        );
-        let (row_start, row_span) = placement(
-            &grid_line(child.as_ref(), PropertyId::GridRowStart),
-            &grid_line(child.as_ref(), PropertyId::GridRowEnd),
-        );
+        // `grid-area: <name>` placing the item into a named template area is a
+        // fully-explicit placement; otherwise fall back to line-based placement.
+        let area = item_area_name(child.as_ref()).and_then(|n| areas.get(&n).copied());
+        let (col_start, col_span_raw, row_start, row_span) = if let Some((r, c, rs, cs)) = area {
+            (Some(c), cs, Some(r), rs)
+        } else {
+            let (cs, csp) = placement(
+                &grid_line(child.as_ref(), PropertyId::GridColumnStart),
+                &grid_line(child.as_ref(), PropertyId::GridColumnEnd),
+            );
+            let (rs, rsp) = placement(
+                &grid_line(child.as_ref(), PropertyId::GridRowStart),
+                &grid_line(child.as_ref(), PropertyId::GridRowEnd),
+            );
+            (cs, csp, rs, rsp)
+        };
         let col_span = col_span_raw.min(n_cols).max(1);
 
         let (row, col) = match (row_start, col_start) {
