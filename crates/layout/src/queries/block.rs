@@ -36,8 +36,21 @@ fn is_margin_auto(styler: &dyn StylerAccess, prop_id: &PropertyId<'static>) -> b
     }
 }
 
+/// Whether `width` resolves to a definite value (a length or percentage), as
+/// required for auto-margin centering (CSS 2.2 §10.3.3). A specified but
+/// indefinite width — `auto`, `min/max/fit-content`, `stretch` — does NOT count:
+/// such boxes fill (or shrink-to-fit against) their container, so auto margins
+/// resolve to 0 rather than centering. Treating `width:auto` as "explicit" was
+/// the bug that centered full-width blocks at half the container width.
 fn has_explicit_width(styler: &dyn StylerAccess) -> bool {
-    styler.get_css_property(&PropertyId::Width).is_some()
+    use lightningcss::properties::Property;
+    use lightningcss::properties::size::Size;
+    matches!(
+        styler.get_css_property(&PropertyId::Width),
+        Some(Property::Width(
+            Size::LengthPercentage(_) | Size::FitContentFunction(_)
+        ))
+    )
 }
 
 // ============================================================================

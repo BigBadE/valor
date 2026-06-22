@@ -74,8 +74,18 @@ fn is_auto(styler: &dyn StylerAccess, prop_id: &PropertyId<'static>) -> bool {
     )
 }
 
+/// See [`super::block`]: only a definite `width` (length/percentage) enables
+/// auto-margin centering; `auto`/keyword widths fill or shrink-to-fit, so their
+/// auto margins resolve to 0.
 fn has_explicit_width(styler: &dyn StylerAccess) -> bool {
-    styler.get_css_property(&PropertyId::Width).is_some()
+    use lightningcss::properties::Property;
+    use lightningcss::properties::size::Size;
+    matches!(
+        styler.get_css_property(&PropertyId::Width),
+        Some(Property::Width(
+            Size::LengthPercentage(_) | Size::FitContentFunction(_)
+        ))
+    )
 }
 
 fn is_block(styler: &dyn StylerAccess) -> bool {

@@ -1,0 +1,16 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Auto margins with auto width</title>
+    </head>
+    <body style="margin: 0">
+        <!-- width:auto + margin:auto must NOT center: fills, margins resolve to
+             0, so x=0 and width = container. (Regression: was centered at 50%.) -->
+        <div style="margin: 0 auto; height: 20px">auto width, margin auto</div>
+        <!-- Explicit width:auto keyword behaves the same as omitting width. -->
+        <div style="width: auto; margin: 0 auto; height: 20px">explicit auto</div>
+        <!-- Control: a definite width DOES center. -->
+        <div style="width: 200px; margin: 0 auto; height: 20px">centered</div>
+    </body>
+</html>
