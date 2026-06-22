@@ -741,22 +741,22 @@ fn fill_radial_gradient(
     rg: &lightningcss::values::gradient::RadialGradient,
     clip: Option<&Clip>,
 ) {
-    let (cx, cy) = (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
-    // Farthest-corner radius from the center.
-    let corners = [
-        (rect.x, rect.y),
-        (rect.x + rect.w, rect.y),
-        (rect.x, rect.y + rect.h),
-        (rect.x + rect.w, rect.y + rect.h),
-    ];
-    let radius = corners
-        .iter()
-        .map(|(x, y)| ((x - cx).powi(2) + (y - cy).powi(2)).sqrt())
-        .fold(0.0_f32, f32::max);
-    if radius <= 0.0 {
+    // Center: resolve the gradient position within the box (default center).
+    let cx = rect.x + position_px(&rg.position.x, rect.w);
+    let cy = rect.y + position_px(&rg.position.y, rect.h);
+
+    // Per-axis distances from the center to the box's near/far sides.
+    let dx_far = (cx - rect.x).max(rect.x + rect.w - cx).max(0.0);
+    let dy_far = (cy - rect.y).max(rect.y + rect.h - cy).max(0.0);
+    let dx_close = (cx - rect.x).min(rect.x + rect.w - cx).max(0.0);
+    let dy_close = (cy - rect.y).min(rect.y + rect.h - cy).max(0.0);
+
+    let (rx, ry) = radial_radii(&rg.shape, [dx_close, dy_close, dx_far, dy_far]);
+    if rx <= 0.0 || ry <= 0.0 {
         return;
     }
-    let stops = resolve_stops(&rg.items, radius);
+    // Stops are positioned along the gradient ray (length = rx for sampling).
+    let stops = resolve_stops(&rg.items, rx);
     if stops.is_empty() {
         return;
     }
@@ -777,10 +777,69 @@ fn fill_radial_gradient(
                     continue;
                 }
             }
-            let t = (((sx - cx).powi(2) + (sy - cy).powi(2)).sqrt() / radius).clamp(0.0, 1.0);
+            // Normalized elliptical distance: 1.0 on the ellipse boundary.
+            let nx = (sx - cx) / rx;
+            let ny = (sy - cy) / ry;
+            let t = (nx * nx + ny * ny).sqrt().clamp(0.0, 1.0);
             let c = gradient_color_at(&stops, t);
             canvas.blend(px, py, c.0, c.1, c.2, c.3 * cov);
         }
+    }
+}
+
+/// Resolve a radial gradient's `(rx, ry)` from its ending shape and the box's
+/// `[dx_close, dy_close, dx_far, dy_far]` side distances. Default shape is an
+/// ellipse sized to `farthest-corner` (CSS Images §3.4).
+fn radial_radii(shape: &lightningcss::values::gradient::EndingShape, d: [f32; 4]) -> (f32, f32) {
+    use lightningcss::values::gradient::{Circle, EndingShape, Ellipse, ShapeExtent};
+    use lightningcss::values::length::{Length, LengthValue};
+    let [dxc, dyc, dxf, dyf] = d;
+    // sqrt(2): a corner-extent ellipse keeps the side-ellipse aspect ratio while
+    // passing through the corner, which scales both radii by exactly √2.
+    const SQRT2: f32 = std::f32::consts::SQRT_2;
+    match shape {
+        EndingShape::Circle(Circle::Radius(Length::Value(LengthValue::Px(r)))) => (*r, *r),
+        EndingShape::Circle(Circle::Extent(ext)) => {
+            let r = match ext {
+                ShapeExtent::ClosestSide => dxc.min(dyc),
+                ShapeExtent::FarthestSide => dxf.max(dyf),
+                ShapeExtent::ClosestCorner => (dxc * dxc + dyc * dyc).sqrt(),
+                ShapeExtent::FarthestCorner => (dxf * dxf + dyf * dyf).sqrt(),
+            };
+            (r, r)
+        }
+        EndingShape::Circle(Circle::Radius(_)) => {
+            let r = (dxf * dxf + dyf * dyf).sqrt();
+            (r, r)
+        }
+        EndingShape::Ellipse(Ellipse::Size { x, y }) => {
+            // x/y are LengthPercentage against the box's width/height extents.
+            (lp_px(x, dxf * 2.0), lp_px(y, dyf * 2.0))
+        }
+        EndingShape::Ellipse(Ellipse::Extent(ext)) => match ext {
+            ShapeExtent::ClosestSide => (dxc, dyc),
+            ShapeExtent::FarthestSide => (dxf, dyf),
+            ShapeExtent::ClosestCorner => (dxc * SQRT2, dyc * SQRT2),
+            ShapeExtent::FarthestCorner => (dxf * SQRT2, dyf * SQRT2),
+        },
+    }
+}
+
+/// Resolve a gradient/background position component to pixels within an extent
+/// (`center` → half; `Length`/percentage from the start edge; side keyword with
+/// optional offset). Unknown forms fall back to the center.
+fn position_px<S>(
+    comp: &lightningcss::values::position::PositionComponent<S>,
+    extent: f32,
+) -> f32 {
+    use lightningcss::values::position::PositionComponent;
+    match comp {
+        PositionComponent::Center => extent * 0.5,
+        PositionComponent::Length(lp) => lp_px(lp, extent),
+        // `Side { side, offset }`: we don't know which physical side `S` is, so
+        // approximate from the offset measured from the start edge (covers the
+        // common `left/top <offset>` case; bare side keywords → start edge).
+        PositionComponent::Side { offset, .. } => offset.as_ref().map_or(0.0, |o| lp_px(o, extent)),
     }
 }
 
