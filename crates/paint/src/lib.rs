@@ -74,6 +74,33 @@ impl Canvas {
         }
     }
 
+    /// Source-over fill a rounded rectangle (per-corner radii `[tl,tr,br,bl]`),
+    /// anti-aliased at the corners, optionally intersected with `clip`.
+    fn fill_round_rect(&mut self, rect: RectF, radii: [f32; 4], c: Rgba, clip: Option<&Clip>) {
+        if rect.w <= 0.0 || rect.h <= 0.0 || c.3 <= 0.0 {
+            return;
+        }
+        let x0 = rect.x.floor() as i32 - 1;
+        let y0 = rect.y.floor() as i32 - 1;
+        let x1 = (rect.x + rect.w).ceil() as i32 + 1;
+        let y1 = (rect.y + rect.h).ceil() as i32 + 1;
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let mut cov = round_rect_coverage(px as f32 + 0.5, py as f32 + 0.5, rect, radii);
+                if cov <= 0.0 {
+                    continue;
+                }
+                if let Some(clip) = clip {
+                    cov *= clip.coverage(px as f32 + 0.5, py as f32 + 0.5);
+                    if cov <= 0.0 {
+                        continue;
+                    }
+                }
+                self.blend(px, py, c.0, c.1, c.2, c.3 * cov);
+            }
+        }
+    }
+
     /// Encode the canvas to a PNG file.
     pub fn write_png(&self, path: &std::path::Path) -> std::io::Result<()> {
         let file = std::fs::File::create(path)?;
@@ -101,6 +128,94 @@ pub type ImageStore = HashMap<NodeId, DecodedImage>;
 /// An (r, g, b, alpha-0..1) color.
 type Rgba = (u8, u8, u8, f32);
 
+/// A float rectangle in device pixels.
+#[derive(Clone, Copy)]
+struct RectF {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+/// A rounded-rectangle clip region (for `overflow` and rounded image/content
+/// clipping). `coverage` is the anti-aliased inside-ness of a sample point.
+#[derive(Clone, Copy)]
+struct Clip {
+    rect: RectF,
+    radii: [f32; 4],
+}
+
+impl Clip {
+    fn coverage(&self, px: f32, py: f32) -> f32 {
+        round_rect_coverage(px, py, self.rect, self.radii)
+    }
+}
+
+/// Anti-aliased coverage of a point inside a rounded rect (signed-distance
+/// based; `radii` are `[top-left, top-right, bottom-right, bottom-left]`).
+fn round_rect_coverage(px: f32, py: f32, rect: RectF, radii: [f32; 4]) -> f32 {
+    let (cx, cy) = (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
+    let (hx, hy) = (rect.w * 0.5, rect.h * 0.5);
+    // Per-corner radius selected by quadrant, clamped to the half-extent.
+    let max_r = hx.min(hy).max(0.0);
+    let r = match (px < cx, py < cy) {
+        (true, true) => radii[0],
+        (false, true) => radii[1],
+        (false, false) => radii[2],
+        (true, false) => radii[3],
+    }
+    .clamp(0.0, max_r);
+    let qx = (px - cx).abs() - (hx - r);
+    let qy = (py - cy).abs() - (hy - r);
+    let outside = qx.max(0.0).hypot(qy.max(0.0));
+    let inside = qx.max(qy).min(0.0);
+    let d = inside + outside - r;
+    (0.5 - d).clamp(0.0, 1.0)
+}
+
+/// Resolve a `LengthPercentage` to px against `base` (px + percentage only).
+fn lp_px(lp: &lightningcss::values::length::LengthPercentage, base: f32) -> f32 {
+    use lightningcss::values::length::LengthValue;
+    use lightningcss::values::percentage::DimensionPercentage;
+    match lp {
+        DimensionPercentage::Dimension(LengthValue::Px(px)) => *px,
+        DimensionPercentage::Percentage(p) => base * p.0,
+        _ => 0.0,
+    }
+}
+
+/// The four corner radii in px (`[tl, tr, br, bl]`), each the horizontal radius,
+/// clamped so opposite corners never overlap.
+fn corner_radii(db: &Database, node: NodeId, w: f32, h: f32) -> [f32; 4] {
+    use lightningcss::vendor_prefix::VendorPrefix as VP;
+    let one = |id: PropertyId<'static>| -> f32 {
+        match db.get_property(node, &id) {
+            Some(Property::BorderTopLeftRadius(s, _))
+            | Some(Property::BorderTopRightRadius(s, _))
+            | Some(Property::BorderBottomRightRadius(s, _))
+            | Some(Property::BorderBottomLeftRadius(s, _)) => lp_px(&s.0, w),
+            _ => 0.0,
+        }
+    };
+    let mut r = [
+        one(PropertyId::BorderTopLeftRadius(VP::None)),
+        one(PropertyId::BorderTopRightRadius(VP::None)),
+        one(PropertyId::BorderBottomRightRadius(VP::None)),
+        one(PropertyId::BorderBottomLeftRadius(VP::None)),
+    ];
+    let cap = (w.min(h) * 0.5).max(0.0);
+    for v in &mut r {
+        *v = v.clamp(0.0, cap);
+    }
+    let _ = h;
+    r
+}
+
+/// True if any corner radius is non-zero.
+fn has_radius(r: [f32; 4]) -> bool {
+    r.iter().any(|&v| v > 0.0)
+}
+
 /// Convert a CSS color to `Rgba`, resolving `currentColor` against `current`.
 fn css_rgba(color: &CssColor, current: Option<Rgba>) -> Option<Rgba> {
     match color {
@@ -127,11 +242,8 @@ fn background_color(db: &Database, node: NodeId) -> Option<Rgba> {
     }
 }
 
-/// Paint a single border side if it has width and a visible style. `color_id`'s
-/// value defaults to the element's `color` (CSS border-color initial value).
-#[allow(clippy::too_many_arguments)]
-fn paint_border_side(
-    canvas: &mut Canvas,
+/// A border side's used width, visibility, and color.
+fn border_side(
     db: &Database,
     layout: &LayoutState,
     node: NodeId,
@@ -139,15 +251,13 @@ fn paint_border_side(
     style_id: PropertyId<'static>,
     color_id: PropertyId<'static>,
     fallback: Rgba,
-    rect: (f32, f32, f32, f32),
-) {
+) -> Option<(f32, Rgba)> {
     let width = layout
         .get_property(node, &width_id)
         .map_or(0.0, Subpixel::to_f32);
     if width <= 0.0 {
-        return;
+        return None;
     }
-    // A `none`/`hidden` (or unset) border style paints nothing.
     let visible = matches!(
         db.get_property(node, &style_id),
         Some(Property::BorderTopStyle(s))
@@ -157,7 +267,7 @@ fn paint_border_side(
             if !matches!(s, LineStyle::None | LineStyle::Hidden)
     );
     if !visible {
-        return;
+        return None;
     }
     let color = match db.get_property(node, &color_id) {
         Some(Property::BorderTopColor(c))
@@ -166,76 +276,118 @@ fn paint_border_side(
         | Some(Property::BorderRightColor(c)) => css_rgba(&c, Some(fallback)).unwrap_or(fallback),
         _ => fallback,
     };
-    let _ = width; // width already encoded into `rect`
-    canvas.fill_rect(rect.0, rect.1, rect.2, rect.3, color);
+    Some((width, color))
 }
 
-/// Paint the four borders of an element's border box.
+/// Paint an element's borders. Square borders with no clip take the fast
+/// per-side rect path (honoring per-side colors); rounded or clipped borders are
+/// drawn as a single anti-aliased ring (outer minus inner rounded rect) in the
+/// first present side's color (the common uniform case).
 fn paint_borders(
     canvas: &mut Canvas,
     db: &Database,
     layout: &LayoutState,
     node: NodeId,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
+    rect: RectF,
+    radii: [f32; 4],
+    clip: Option<&Clip>,
 ) {
-    let px = |id| layout.get_property(node, &id).map_or(0.0, Subpixel::to_f32);
-    let (tw, bw, lw, rw) = (
-        px(PropertyId::BorderTopWidth),
-        px(PropertyId::BorderBottomWidth),
-        px(PropertyId::BorderLeftWidth),
-        px(PropertyId::BorderRightWidth),
+    use lightningcss::properties::PropertyId as P;
+    let fb = text_color(db, node);
+    let top = border_side(
+        db,
+        layout,
+        node,
+        P::BorderTopWidth,
+        P::BorderTopStyle,
+        P::BorderTopColor,
+        fb,
     );
-    if tw + bw + lw + rw <= 0.0 {
+    let bottom = border_side(
+        db,
+        layout,
+        node,
+        P::BorderBottomWidth,
+        P::BorderBottomStyle,
+        P::BorderBottomColor,
+        fb,
+    );
+    let left = border_side(
+        db,
+        layout,
+        node,
+        P::BorderLeftWidth,
+        P::BorderLeftStyle,
+        P::BorderLeftColor,
+        fb,
+    );
+    let right = border_side(
+        db,
+        layout,
+        node,
+        P::BorderRightWidth,
+        P::BorderRightStyle,
+        P::BorderRightColor,
+        fb,
+    );
+    if top.is_none() && bottom.is_none() && left.is_none() && right.is_none() {
         return;
     }
-    let fallback = text_color(db, node);
-    paint_border_side(
-        canvas,
-        db,
-        layout,
-        node,
-        PropertyId::BorderTopWidth,
-        PropertyId::BorderTopStyle,
-        PropertyId::BorderTopColor,
-        fallback,
-        (x, y, w, tw),
-    );
-    paint_border_side(
-        canvas,
-        db,
-        layout,
-        node,
-        PropertyId::BorderBottomWidth,
-        PropertyId::BorderBottomStyle,
-        PropertyId::BorderBottomColor,
-        fallback,
-        (x, y + h - bw, w, bw),
-    );
-    paint_border_side(
-        canvas,
-        db,
-        layout,
-        node,
-        PropertyId::BorderLeftWidth,
-        PropertyId::BorderLeftStyle,
-        PropertyId::BorderLeftColor,
-        fallback,
-        (x, y, lw, h),
-    );
-    paint_border_side(
-        canvas,
-        db,
-        layout,
-        node,
-        PropertyId::BorderRightWidth,
-        PropertyId::BorderRightStyle,
-        PropertyId::BorderRightColor,
-        fallback,
-        (x + w - rw, y, rw, h),
-    );
+    let RectF { x, y, w, h } = rect;
+
+    if !has_radius(radii) && clip.is_none() {
+        if let Some((tw, c)) = top {
+            canvas.fill_rect(x, y, w, tw, c);
+        }
+        if let Some((bw, c)) = bottom {
+            canvas.fill_rect(x, y + h - bw, w, bw, c);
+        }
+        if let Some((lw, c)) = left {
+            canvas.fill_rect(x, y, lw, h, c);
+        }
+        if let Some((rw, c)) = right {
+            canvas.fill_rect(x + w - rw, y, rw, h, c);
+        }
+        return;
+    }
+
+    // Rounded / clipped: ring between the outer and inner rounded rects.
+    let tw = top.map_or(0.0, |s| s.0);
+    let bw = bottom.map_or(0.0, |s| s.0);
+    let lw = left.map_or(0.0, |s| s.0);
+    let rw = right.map_or(0.0, |s| s.0);
+    let color = top.or(right).or(bottom).or(left).map_or(fb, |s| s.1);
+    let inner = RectF {
+        x: x + lw,
+        y: y + tw,
+        w: (w - lw - rw).max(0.0),
+        h: (h - tw - bw).max(0.0),
+    };
+    let inner_radii = [
+        (radii[0] - lw.max(tw)).max(0.0),
+        (radii[1] - rw.max(tw)).max(0.0),
+        (radii[2] - rw.max(bw)).max(0.0),
+        (radii[3] - lw.max(bw)).max(0.0),
+    ];
+    let x0 = x.floor() as i32 - 1;
+    let y0 = y.floor() as i32 - 1;
+    let x1 = (x + w).ceil() as i32 + 1;
+    let y1 = (y + h).ceil() as i32 + 1;
+    for py in y0..y1 {
+        for px in x0..x1 {
+            let (sx, sy) = (px as f32 + 0.5, py as f32 + 0.5);
+            let outer = round_rect_coverage(sx, sy, rect, radii);
+            let inner_cov = round_rect_coverage(sx, sy, inner, inner_radii);
+            let mut ring = (outer - inner_cov).max(0.0);
+            if ring <= 0.0 {
+                continue;
+            }
+            if let Some(clip) = clip {
+                ring *= clip.coverage(sx, sy);
+            }
+            canvas.blend(px, py, color.0, color.1, color.2, color.3 * ring);
+        }
+    }
 }
 
 /// Children of `node` in DOM (paint) order. `DomTree::children` yields reverse
@@ -256,6 +408,8 @@ struct Ctx<'a> {
     vw: u32,
     vh: u32,
     swash: SwashCache,
+    /// Active clip (from an `overflow != visible` ancestor), if any.
+    clip: Option<Clip>,
 }
 
 /// Paint a laid-out page into a fresh [`Canvas`]. `images` supplies decoded
@@ -279,13 +433,35 @@ pub fn paint_page(
         vw,
         vh,
         swash: SwashCache::new(),
+        clip: None,
     };
     paint_node(NodeId(0), &mut ctx, &mut canvas);
     canvas
 }
 
-/// Blit `img` scaled (nearest-neighbor) into the device rect `(x, y, w, h)`.
-fn blit_image(canvas: &mut Canvas, img: &DecodedImage, x: f32, y: f32, w: f32, h: f32) {
+/// Whether `overflow` (x or y) clips descendants (anything other than `visible`).
+fn clips_overflow(db: &Database, node: NodeId) -> bool {
+    use lightningcss::properties::overflow::OverflowKeyword;
+    matches!(
+        db.get_property(node, &PropertyId::OverflowX),
+        Some(Property::OverflowX(k)) if !matches!(k, OverflowKeyword::Visible)
+    ) || matches!(
+        db.get_property(node, &PropertyId::OverflowY),
+        Some(Property::OverflowY(k)) if !matches!(k, OverflowKeyword::Visible)
+    )
+}
+
+/// Blit `img` scaled (nearest-neighbor) into the device rect `(x, y, w, h)`,
+/// optionally clipped (e.g. to a rounded box or an `overflow` ancestor).
+fn blit_image(
+    canvas: &mut Canvas,
+    img: &DecodedImage,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    clip: Option<&Clip>,
+) {
     if w <= 0.0 || h <= 0.0 || img.width == 0 || img.height == 0 {
         return;
     }
@@ -304,7 +480,14 @@ fn blit_image(canvas: &mut Canvas, img: &DecodedImage, x: f32, y: f32, w: f32, h
                 img.rgba[i + 2],
                 img.rgba[i + 3],
             );
-            canvas.blend(x0 + dx, y0 + dy, r, g, b, a as f32 / 255.0);
+            let mut alpha = a as f32 / 255.0;
+            if let Some(clip) = clip {
+                alpha *= clip.coverage((x0 + dx) as f32 + 0.5, (y0 + dy) as f32 + 0.5);
+                if alpha <= 0.0 {
+                    continue;
+                }
+            }
+            canvas.blend(x0 + dx, y0 + dy, r, g, b, alpha);
         }
     }
 }
@@ -312,20 +495,68 @@ fn blit_image(canvas: &mut Canvas, img: &DecodedImage, x: f32, y: f32, w: f32, h
 fn paint_node(node: NodeId, ctx: &mut Ctx<'_>, canvas: &mut Canvas) {
     match ctx.tree.get_node(node) {
         Some(NodeData::Element { .. }) => {
-            let b = ctx.layout.get_node(node);
-            if let (Some(x), Some(y), Some(w), Some(h)) = (b.x, b.y, b.width, b.height) {
-                let (xf, yf, wf, hf) = (x.to_f32(), y.to_f32(), w.to_f32(), h.to_f32());
+            let mut child_clip = ctx.clip;
+            if let (Some(x), Some(y), Some(w), Some(h)) = {
+                let b = ctx.layout.get_node(node);
+                (b.x, b.y, b.width, b.height)
+            } {
+                let rect = RectF {
+                    x: x.to_f32(),
+                    y: y.to_f32(),
+                    w: w.to_f32(),
+                    h: h.to_f32(),
+                };
+                let radii = corner_radii(&ctx.db, node, rect.w, rect.h);
+                let clip = ctx.clip;
+
+                // Background fill (rounded + clipped when needed).
                 if let Some(bg) = background_color(&ctx.db, node) {
-                    canvas.fill_rect(xf, yf, wf, hf, bg);
+                    if has_radius(radii) || clip.is_some() {
+                        canvas.fill_round_rect(rect, radii, bg, clip.as_ref());
+                    } else {
+                        canvas.fill_rect(rect.x, rect.y, rect.w, rect.h, bg);
+                    }
                 }
+                // Replaced content (clipped to the box's rounded rect + ancestor).
                 if let Some(img) = ctx.images.get(&node) {
-                    blit_image(canvas, img, xf, yf, wf, hf);
+                    let img_clip = if has_radius(radii) {
+                        Some(Clip { rect, radii })
+                    } else {
+                        clip
+                    };
+                    blit_image(
+                        canvas,
+                        img,
+                        rect.x,
+                        rect.y,
+                        rect.w,
+                        rect.h,
+                        img_clip.as_ref(),
+                    );
                 }
-                paint_borders(canvas, &ctx.db, ctx.layout, node, xf, yf, wf, hf);
+                paint_borders(
+                    canvas,
+                    &ctx.db,
+                    ctx.layout,
+                    node,
+                    rect,
+                    radii,
+                    clip.as_ref(),
+                );
+
+                // An `overflow != visible` box clips its descendants to its box.
+                if clips_overflow(&ctx.db, node) {
+                    // Nested clips keep the innermost box (inner ⊆ outer for the
+                    // common case); exact multi-clip intersection is deferred.
+                    child_clip = Some(Clip { rect, radii });
+                }
             }
+            let saved = ctx.clip;
+            ctx.clip = child_clip;
             for child in children_in_order(ctx.tree, node) {
                 paint_node(child, ctx, canvas);
             }
+            ctx.clip = saved;
         }
         Some(NodeData::Text(text)) => {
             let text = text.to_string();
@@ -381,22 +612,24 @@ fn paint_text(node: NodeId, text: &str, ctx: &mut Ctx<'_>, canvas: &mut Canvas) 
     buffer.set_text(&mut fs, text, &attrs, Shaping::Advanced, None);
     buffer.shape_until_scroll(&mut fs, false);
 
+    let clip = ctx.clip;
     let color = CtColor::rgba(r, g, bl, 255);
     buffer.draw(&mut fs, &mut ctx.swash, color, |gx, gy, gw, gh, c| {
-        let alpha = c.a() as f32 / 255.0;
-        if alpha <= 0.0 {
+        let base = c.a() as f32 / 255.0;
+        if base <= 0.0 {
             return;
         }
         for dy in 0..gh as i32 {
             for dx in 0..gw as i32 {
-                canvas.blend(
-                    ox as i32 + gx + dx,
-                    oy as i32 + gy + dy,
-                    c.r(),
-                    c.g(),
-                    c.b(),
-                    alpha,
-                );
+                let (dpx, dpy) = (ox as i32 + gx + dx, oy as i32 + gy + dy);
+                let mut alpha = base;
+                if let Some(clip) = &clip {
+                    alpha *= clip.coverage(dpx as f32 + 0.5, dpy as f32 + 0.5);
+                    if alpha <= 0.0 {
+                        continue;
+                    }
+                }
+                canvas.blend(dpx, dpy, c.r(), c.g(), c.b(), alpha);
             }
         }
     });
