@@ -703,6 +703,55 @@ fn children_in_order(tree: &DomTree, node: NodeId) -> Vec<NodeId> {
     kids
 }
 
+/// Whether the node is positioned (`position` other than `static`).
+fn is_positioned(db: &Database, node: NodeId) -> bool {
+    use lightningcss::properties::position::Position;
+    matches!(
+        db.get_property(node, &PropertyId::Position),
+        Some(Property::Position(p)) if !matches!(p, Position::Static)
+    )
+}
+
+/// The node's `z-index` (treating `auto` as 0 for the within-context ordering).
+fn z_index(db: &Database, node: NodeId) -> i32 {
+    use lightningcss::properties::position::ZIndex;
+    match db.get_property(node, &PropertyId::ZIndex) {
+        Some(Property::ZIndex(ZIndex::Integer(z))) => z,
+        _ => 0,
+    }
+}
+
+/// Paint `node`'s children in CSS stacking order (a flattened approximation):
+/// negative-`z-index` positioned boxes, then in-flow content in DOM order, then
+/// non-negative positioned boxes ordered by `z-index` (stable on DOM order).
+/// Each positioned subtree is its own context, so this covers the common
+/// overlap cases (modals, dropdowns, sticky bars) without a full z-tree.
+fn paint_children_stacked(node: NodeId, ctx: &mut Ctx<'_>, canvas: &mut Canvas) {
+    let kids = children_in_order(ctx.tree, node);
+    let mut below: Vec<(i32, usize, NodeId)> = Vec::new();
+    let mut normal: Vec<NodeId> = Vec::new();
+    let mut above: Vec<(i32, usize, NodeId)> = Vec::new();
+    for (i, &c) in kids.iter().enumerate() {
+        if is_positioned(&ctx.db, c) {
+            let z = z_index(&ctx.db, c);
+            if z < 0 { &mut below } else { &mut above }.push((z, i, c));
+        } else {
+            normal.push(c);
+        }
+    }
+    below.sort_by_key(|(z, i, _)| (*z, *i));
+    above.sort_by_key(|(z, i, _)| (*z, *i));
+    for (_, _, c) in below {
+        paint_node(c, ctx, canvas);
+    }
+    for c in normal {
+        paint_node(c, ctx, canvas);
+    }
+    for (_, _, c) in above {
+        paint_node(c, ctx, canvas);
+    }
+}
+
 /// Context threaded through the recursive paint walk.
 struct Ctx<'a> {
     tree: &'a DomTree,
@@ -895,9 +944,7 @@ fn paint_element(node: NodeId, ctx: &mut Ctx<'_>, canvas: &mut Canvas) {
     }
     let saved = ctx.clip;
     ctx.clip = child_clip;
-    for child in children_in_order(ctx.tree, node) {
-        paint_node(child, ctx, canvas);
-    }
+    paint_children_stacked(node, ctx, canvas);
     ctx.clip = saved;
 }
 
