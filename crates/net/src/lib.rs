@@ -176,6 +176,64 @@ pub async fn fetch_text(url: &Url) -> Result<String> {
     }
 }
 
+/// Fetch a resource as raw bytes (for binary subresources like images).
+///
+/// Supports `http(s)`, `file`, and base64/`data:` URLs. Unlike [`fetch_text`]
+/// this performs no charset decoding.
+///
+/// # Errors
+/// Returns an error for unsupported schemes, network failures, non-success HTTP
+/// status codes, unreadable files, or malformed data URLs.
+pub async fn fetch_bytes(url: &Url) -> Result<Vec<u8>> {
+    match url.scheme() {
+        "http" | "https" => {
+            let response = client()
+                .get(url.clone())
+                .header(ACCEPT, "*/*")
+                .send()
+                .await
+                .with_context(|| format!("failed to fetch {url}"))?;
+            let status = response.status();
+            if !status.is_success() {
+                return Err(anyhow!("fetch of {url} returned status {status}"));
+            }
+            let bytes = response
+                .bytes()
+                .await
+                .with_context(|| format!("failed to read body of {url}"))?;
+            Ok(bytes.to_vec())
+        }
+        "file" => {
+            let path = url
+                .to_file_path()
+                .map_err(|()| anyhow!("invalid file path in url: {url}"))?;
+            read_file(&path)
+                .await
+                .with_context(|| format!("failed to read {}", path.display()))
+        }
+        "data" => decode_data_url_bytes(url),
+        scheme => Err(anyhow!("unsupported url scheme: {scheme}")),
+    }
+}
+
+/// Decode a `data:` URL into raw bytes (base64 or percent-encoded payload).
+fn decode_data_url_bytes(url: &Url) -> Result<Vec<u8>> {
+    let full = url.as_str();
+    let comma = full
+        .find(',')
+        .ok_or_else(|| anyhow!("malformed data url (no comma): {url}"))?;
+    let meta = &full["data:".len()..comma];
+    let payload = &full[comma + 1..];
+    if meta
+        .rsplit(';')
+        .any(|part| part.eq_ignore_ascii_case("base64"))
+    {
+        base64_decode(payload).ok_or_else(|| anyhow!("malformed base64 in data url"))
+    } else {
+        Ok(percent_decode(payload))
+    }
+}
+
 /// Decode a `data:` URL into text.
 ///
 /// Handles `data:[<mediatype>][;base64],<data>`. Non-base64 payloads are

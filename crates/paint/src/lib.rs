@@ -11,6 +11,7 @@
 //! over an opaque white base), encodable to PNG — the first visible rendering
 //! of the engine, and the substrate a window backend blits to the screen.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use cosmic_text::{Buffer, Color as CtColor, Metrics, Shaping, SwashCache};
@@ -85,6 +86,17 @@ impl Canvas {
         Ok(())
     }
 }
+
+/// A decoded raster image (RGBA8, `width * height * 4` bytes).
+pub struct DecodedImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Decoded images keyed by the `<img>` (or other replaced) element they belong
+/// to. Built by the host (which has the network/runtime) and consumed here.
+pub type ImageStore = HashMap<NodeId, DecodedImage>;
 
 /// An (r, g, b, alpha-0..1) color.
 type Rgba = (u8, u8, u8, f32);
@@ -240,17 +252,20 @@ struct Ctx<'a> {
     styler: Arc<Styler>,
     db: Arc<Database>,
     layout: &'a LayoutState,
+    images: &'a ImageStore,
     vw: u32,
     vh: u32,
     swash: SwashCache,
 }
 
-/// Paint a laid-out page into a fresh [`Canvas`].
+/// Paint a laid-out page into a fresh [`Canvas`]. `images` supplies decoded
+/// raster data for replaced elements (`<img>`); pass an empty map to skip them.
 pub fn paint_page(
     tree: &DomTree,
     styler: Arc<Styler>,
     db: Arc<Database>,
     layout: &LayoutState,
+    images: &ImageStore,
     vw: u32,
     vh: u32,
 ) -> Canvas {
@@ -260,12 +275,38 @@ pub fn paint_page(
         styler,
         db,
         layout,
+        images,
         vw,
         vh,
         swash: SwashCache::new(),
     };
     paint_node(NodeId(0), &mut ctx, &mut canvas);
     canvas
+}
+
+/// Blit `img` scaled (nearest-neighbor) into the device rect `(x, y, w, h)`.
+fn blit_image(canvas: &mut Canvas, img: &DecodedImage, x: f32, y: f32, w: f32, h: f32) {
+    if w <= 0.0 || h <= 0.0 || img.width == 0 || img.height == 0 {
+        return;
+    }
+    let (x0, y0) = (x.round() as i32, y.round() as i32);
+    let (dw, dh) = (w.round() as i32, h.round() as i32);
+    for dy in 0..dh {
+        let sy = ((dy as f32 / dh as f32) * img.height as f32) as u32;
+        let sy = sy.min(img.height - 1);
+        for dx in 0..dw {
+            let sx = ((dx as f32 / dw as f32) * img.width as f32) as u32;
+            let sx = sx.min(img.width - 1);
+            let i = ((sy * img.width + sx) * 4) as usize;
+            let (r, g, b, a) = (
+                img.rgba[i],
+                img.rgba[i + 1],
+                img.rgba[i + 2],
+                img.rgba[i + 3],
+            );
+            canvas.blend(x0 + dx, y0 + dy, r, g, b, a as f32 / 255.0);
+        }
+    }
 }
 
 fn paint_node(node: NodeId, ctx: &mut Ctx<'_>, canvas: &mut Canvas) {
@@ -276,6 +317,9 @@ fn paint_node(node: NodeId, ctx: &mut Ctx<'_>, canvas: &mut Canvas) {
                 let (xf, yf, wf, hf) = (x.to_f32(), y.to_f32(), w.to_f32(), h.to_f32());
                 if let Some(bg) = background_color(&ctx.db, node) {
                     canvas.fill_rect(xf, yf, wf, hf, bg);
+                }
+                if let Some(img) = ctx.images.get(&node) {
+                    blit_image(canvas, img, xf, yf, wf, hf);
                 }
                 paint_borders(canvas, &ctx.db, ctx.layout, node, xf, yf, wf, hf);
             }

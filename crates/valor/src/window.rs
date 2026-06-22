@@ -34,7 +34,8 @@ impl App {
         let Some(surface) = self.surface.as_mut() else {
             return;
         };
-        let (Some(w), Some(h)) = (NonZeroU32::new(self.view_w), NonZeroU32::new(self.view_h)) else {
+        let (Some(w), Some(h)) = (NonZeroU32::new(self.view_w), NonZeroU32::new(self.view_h))
+        else {
             return;
         };
         if surface.resize(w, h).is_err() {
@@ -43,7 +44,12 @@ impl App {
         let Ok(mut buf) = surface.buffer_mut() else {
             return;
         };
-        let (vw, vh, cw, ch) = (self.view_w, self.view_h, self.canvas.width, self.canvas.height);
+        let (vw, vh, cw, ch) = (
+            self.view_w,
+            self.view_h,
+            self.canvas.width,
+            self.canvas.height,
+        );
         let data = &self.canvas.data;
         for y in 0..vh {
             let src_y = y + self.scroll;

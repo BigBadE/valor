@@ -15,10 +15,56 @@ use std::sync::{Arc, Mutex};
 use futures::stream;
 use rewrite_core::{DomBroadcast, NodeId, Subscriber};
 use rewrite_css::Property;
+use rewrite_html::NodeData;
 use rewrite_page::Browser;
 use rewrite_renderer::LayoutState;
+use url::Url;
 
 mod window;
+
+/// Fetch and decode every `<img>`'s source into a paint-ready image store.
+/// `base` resolves relative `src` values; failures (missing/unsupported/404)
+/// are skipped so one bad image never aborts the render.
+fn collect_images(
+    tree: &rewrite_html::DomTree,
+    base: &Url,
+    runtime: &tokio::runtime::Runtime,
+) -> rewrite_paint::ImageStore {
+    let mut store = rewrite_paint::ImageStore::new();
+    for n in 0..tree.nodes.count() as u32 {
+        let node = NodeId(n);
+        let is_img = matches!(
+            tree.get_node(node),
+            Some(NodeData::Element { tag, .. }) if tree.interner.resolve(tag).eq_ignore_ascii_case("img")
+        );
+        if !is_img {
+            continue;
+        }
+        let Some(src) = tree.node_attribute(node, "src") else {
+            continue;
+        };
+        let Ok(url) = rewrite_net::resolve(base, &src) else {
+            continue;
+        };
+        let Ok(bytes) = runtime.block_on(rewrite_net::fetch_bytes(&url)) else {
+            continue;
+        };
+        let Ok(decoded) = image::load_from_memory(&bytes) else {
+            continue;
+        };
+        let rgba = decoded.to_rgba8();
+        let (w, h) = (rgba.width(), rgba.height());
+        store.insert(
+            node,
+            rewrite_paint::DecodedImage {
+                width: w,
+                height: h,
+                rgba: rgba.into_raw(),
+            },
+        );
+    }
+    store
+}
 
 /// Drives a `LayoutState` from DOM/style broadcasts (mirrors the real renderer
 /// wiring) and finalizes the deferred layout pass when parsing completes.
@@ -127,6 +173,19 @@ fn main() {
         page.load_html(stream::iter(vec![html]));
     }
 
+    // Decode images for painting (relative `src` resolved against the page base).
+    let base: Option<Url> = if target.starts_with("http://") || target.starts_with("https://") {
+        rewrite_net::parse_base_url(&target).ok()
+    } else {
+        std::fs::canonicalize(&target)
+            .ok()
+            .and_then(|p| Url::from_file_path(p).ok())
+    };
+    let images = match &base {
+        Some(b) => collect_images(&page.tree, b, browser.runtime()),
+        None => rewrite_paint::ImageStore::new(),
+    };
+
     let layout = collector.layout.lock().expect("lock");
 
     // Image height = the document's content height (clamped), so the render
@@ -147,13 +206,16 @@ fn main() {
         page.styler.clone(),
         page.db.clone(),
         &layout,
+        &images,
         vw,
         img_h,
     );
 
     if window_mode {
         drop(layout);
-        eprintln!("opening window {vw}×{vh} (doc {img_h}px, {node_count} nodes) — arrows/PgUp/PgDn to scroll, Esc to quit");
+        eprintln!(
+            "opening window {vw}×{vh} (doc {img_h}px, {node_count} nodes) — arrows/PgUp/PgDn to scroll, Esc to quit"
+        );
         window::run(canvas, vw, vh);
     } else {
         eprintln!("painting {vw}×{img_h} ({node_count} nodes) → {out}");
