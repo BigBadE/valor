@@ -43,8 +43,18 @@ impl Canvas {
         }
     }
 
-    /// Source-over blend one pixel (`a` in `0.0..=1.0`). The base stays opaque,
-    /// so only RGB are mixed.
+    /// A new fully-transparent canvas (an isolated layer, e.g. for `opacity`).
+    fn transparent(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            data: vec![0; (width as usize) * (height as usize) * 4],
+        }
+    }
+
+    /// Straight-alpha source-over blend of one pixel (`a` in `0.0..=1.0`). Tracks
+    /// the destination alpha, so it is correct over both the opaque page base
+    /// (alpha stays 255) and a transparent layer.
     #[inline]
     fn blend(&mut self, x: i32, y: i32, r: u8, g: u8, b: u8, a: f32) {
         if a <= 0.0 || x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
@@ -52,10 +62,44 @@ impl Canvas {
         }
         let a = a.min(1.0);
         let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
-        let inv = 1.0 - a;
-        self.data[idx] = (r as f32 * a + self.data[idx] as f32 * inv).round() as u8;
-        self.data[idx + 1] = (g as f32 * a + self.data[idx + 1] as f32 * inv).round() as u8;
-        self.data[idx + 2] = (b as f32 * a + self.data[idx + 2] as f32 * inv).round() as u8;
+        let da = self.data[idx + 3] as f32 / 255.0;
+        let out_a = a + da * (1.0 - a);
+        if out_a <= 0.0 {
+            return;
+        }
+        let mix =
+            |sc: u8, dc: u8| ((sc as f32 * a + dc as f32 * da * (1.0 - a)) / out_a).round() as u8;
+        self.data[idx] = mix(r, self.data[idx]);
+        self.data[idx + 1] = mix(g, self.data[idx + 1]);
+        self.data[idx + 2] = mix(b, self.data[idx + 2]);
+        self.data[idx + 3] = (out_a * 255.0).round() as u8;
+    }
+
+    /// Composite an isolated `layer` (same dimensions) onto this canvas at a
+    /// global `opacity` — the CSS group-opacity operation.
+    fn composite(&mut self, layer: &Canvas, opacity: f32) {
+        if opacity <= 0.0 {
+            return;
+        }
+        let n = (self.width as usize) * (self.height as usize);
+        for i in 0..n {
+            let la = layer.data[i * 4 + 3] as f32 / 255.0 * opacity;
+            if la <= 0.0 {
+                continue;
+            }
+            let (x, y) = (
+                (i as u32 % self.width) as i32,
+                (i as u32 / self.width) as i32,
+            );
+            self.blend(
+                x,
+                y,
+                layer.data[i * 4],
+                layer.data[i * 4 + 1],
+                layer.data[i * 4 + 2],
+                la,
+            );
+        }
     }
 
     /// Source-over fill an axis-aligned rectangle (device-pixel rounded).
@@ -151,12 +195,11 @@ impl Clip {
     }
 }
 
-/// Anti-aliased coverage of a point inside a rounded rect (signed-distance
-/// based; `radii` are `[top-left, top-right, bottom-right, bottom-left]`).
-fn round_rect_coverage(px: f32, py: f32, rect: RectF, radii: [f32; 4]) -> f32 {
+/// Signed distance from a point to a rounded rect's edge (negative inside).
+/// `radii` are `[top-left, top-right, bottom-right, bottom-left]`.
+fn round_rect_sdf(px: f32, py: f32, rect: RectF, radii: [f32; 4]) -> f32 {
     let (cx, cy) = (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
     let (hx, hy) = (rect.w * 0.5, rect.h * 0.5);
-    // Per-corner radius selected by quadrant, clamped to the half-extent.
     let max_r = hx.min(hy).max(0.0);
     let r = match (px < cx, py < cy) {
         (true, true) => radii[0],
@@ -169,8 +212,88 @@ fn round_rect_coverage(px: f32, py: f32, rect: RectF, radii: [f32; 4]) -> f32 {
     let qy = (py - cy).abs() - (hy - r);
     let outside = qx.max(0.0).hypot(qy.max(0.0));
     let inside = qx.max(qy).min(0.0);
-    let d = inside + outside - r;
-    (0.5 - d).clamp(0.0, 1.0)
+    inside + outside - r
+}
+
+/// Anti-aliased coverage of a point inside a rounded rect (1px AA from the SDF).
+fn round_rect_coverage(px: f32, py: f32, rect: RectF, radii: [f32; 4]) -> f32 {
+    (0.5 - round_rect_sdf(px, py, rect, radii)).clamp(0.0, 1.0)
+}
+
+/// The element's `opacity` (clamped 0..1; defaults to 1).
+fn element_opacity(db: &Database, node: NodeId) -> f32 {
+    match db.get_property(node, &PropertyId::Opacity) {
+        Some(Property::Opacity(a)) => a.0.clamp(0.0, 1.0),
+        _ => 1.0,
+    }
+}
+
+/// Paint an element's (outer) box-shadows behind its box. Blur is approximated
+/// by a smooth falloff over the blur radius; inset shadows are skipped for now.
+fn paint_box_shadows(
+    canvas: &mut Canvas,
+    db: &Database,
+    node: NodeId,
+    rect: RectF,
+    radii: [f32; 4],
+) {
+    let shadows = match db.get_property(
+        node,
+        &PropertyId::BoxShadow(lightningcss::vendor_prefix::VendorPrefix::None),
+    ) {
+        Some(Property::BoxShadow(list, _)) => list,
+        _ => return,
+    };
+    let fallback = text_color(db, node);
+    // Later shadows paint behind earlier ones, so draw in reverse.
+    for sh in shadows.iter().rev() {
+        if sh.inset {
+            continue;
+        }
+        let Some(color) = css_rgba(&sh.color, Some(fallback)) else {
+            continue;
+        };
+        if color.3 <= 0.0 {
+            continue;
+        }
+        let ox = sh.x_offset.to_px().unwrap_or(0.0);
+        let oy = sh.y_offset.to_px().unwrap_or(0.0);
+        let blur = sh.blur.to_px().unwrap_or(0.0).max(0.0);
+        let spread = sh.spread.to_px().unwrap_or(0.0);
+        let srect = RectF {
+            x: rect.x + ox - spread,
+            y: rect.y + oy - spread,
+            w: rect.w + 2.0 * spread,
+            h: rect.h + 2.0 * spread,
+        };
+        if srect.w <= 0.0 || srect.h <= 0.0 {
+            continue;
+        }
+        let sradii = [
+            (radii[0] + spread).max(0.0),
+            (radii[1] + spread).max(0.0),
+            (radii[2] + spread).max(0.0),
+            (radii[3] + spread).max(0.0),
+        ];
+        let pad = blur.ceil() as i32 + 1;
+        let x0 = srect.x.floor() as i32 - pad;
+        let y0 = srect.y.floor() as i32 - pad;
+        let x1 = (srect.x + srect.w).ceil() as i32 + pad;
+        let y1 = (srect.y + srect.h).ceil() as i32 + pad;
+        let ramp = blur.max(1.0);
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let d = round_rect_sdf(px as f32 + 0.5, py as f32 + 0.5, srect, sradii);
+                // Smooth falloff: 1 well inside, 0 ~blur outside the edge.
+                let t = (0.5 - d / ramp).clamp(0.0, 1.0);
+                let cov = t * t * (3.0 - 2.0 * t);
+                if cov <= 0.0 {
+                    continue;
+                }
+                canvas.blend(px, py, color.0, color.1, color.2, color.3 * cov);
+            }
+        }
+    }
 }
 
 /// Resolve a `LengthPercentage` to px against `base` (px + percentage only).
@@ -677,75 +800,16 @@ fn blit_image(
 fn paint_node(node: NodeId, ctx: &mut Ctx<'_>, canvas: &mut Canvas) {
     match ctx.tree.get_node(node) {
         Some(NodeData::Element { .. }) => {
-            let mut child_clip = ctx.clip;
-            if let (Some(x), Some(y), Some(w), Some(h)) = {
-                let b = ctx.layout.get_node(node);
-                (b.x, b.y, b.width, b.height)
-            } {
-                let rect = RectF {
-                    x: x.to_f32(),
-                    y: y.to_f32(),
-                    w: w.to_f32(),
-                    h: h.to_f32(),
-                };
-                let radii = corner_radii(&ctx.db, node, rect.w, rect.h);
-                let clip = ctx.clip;
-
-                // Background fill (rounded + clipped when needed).
-                if let Some(bg) = background_color(&ctx.db, node) {
-                    if has_radius(radii) || clip.is_some() {
-                        canvas.fill_round_rect(rect, radii, bg, clip.as_ref());
-                    } else {
-                        canvas.fill_rect(rect.x, rect.y, rect.w, rect.h, bg);
-                    }
-                }
-                // Background gradient (paints over the background color).
-                if let Some(grad) = background_gradient(&ctx.db, node) {
-                    use lightningcss::values::gradient::Gradient;
-                    if let Gradient::Linear(lg) | Gradient::RepeatingLinear(lg) = &grad {
-                        fill_linear_gradient(canvas, rect, radii, lg, clip.as_ref());
-                    }
-                }
-                // Replaced content (clipped to the box's rounded rect + ancestor).
-                if let Some(img) = ctx.images.get(&node) {
-                    let img_clip = if has_radius(radii) {
-                        Some(Clip { rect, radii })
-                    } else {
-                        clip
-                    };
-                    blit_image(
-                        canvas,
-                        img,
-                        rect.x,
-                        rect.y,
-                        rect.w,
-                        rect.h,
-                        img_clip.as_ref(),
-                    );
-                }
-                paint_borders(
-                    canvas,
-                    &ctx.db,
-                    ctx.layout,
-                    node,
-                    rect,
-                    radii,
-                    clip.as_ref(),
-                );
-
-                // An `overflow != visible` box clips its descendants to its box.
-                if clips_overflow(&ctx.db, node) {
-                    // Nested clips keep the innermost box (inner ⊆ outer for the
-                    // common case); exact multi-clip intersection is deferred.
-                    child_clip = Some(Clip { rect, radii });
-                }
+            // `opacity < 1` isolates the element + subtree into a layer that is
+            // then composited at that opacity (CSS group opacity).
+            let opacity = element_opacity(&ctx.db, node);
+            if opacity < 1.0 {
+                let mut layer = Canvas::transparent(canvas.width, canvas.height);
+                paint_element(node, ctx, &mut layer);
+                canvas.composite(&layer, opacity);
+            } else {
+                paint_element(node, ctx, canvas);
             }
-            let saved = ctx.clip;
-            ctx.clip = child_clip;
-            for child in children_in_order(ctx.tree, node) {
-                paint_node(child, ctx, canvas);
-            }
-            ctx.clip = saved;
         }
         Some(NodeData::Text(text)) => {
             let text = text.to_string();
@@ -758,6 +822,83 @@ fn paint_node(node: NodeId, ctx: &mut Ctx<'_>, canvas: &mut Canvas) {
         }
         _ => {}
     }
+}
+
+/// Paint an element's box (shadows, background, gradient, image, borders) and
+/// then its children.
+fn paint_element(node: NodeId, ctx: &mut Ctx<'_>, canvas: &mut Canvas) {
+    let mut child_clip = ctx.clip;
+    if let (Some(x), Some(y), Some(w), Some(h)) = {
+        let b = ctx.layout.get_node(node);
+        (b.x, b.y, b.width, b.height)
+    } {
+        let rect = RectF {
+            x: x.to_f32(),
+            y: y.to_f32(),
+            w: w.to_f32(),
+            h: h.to_f32(),
+        };
+        let radii = corner_radii(&ctx.db, node, rect.w, rect.h);
+        let clip = ctx.clip;
+
+        // Drop shadows paint behind the box.
+        paint_box_shadows(canvas, &ctx.db, node, rect, radii);
+
+        // Background fill (rounded + clipped when needed).
+        if let Some(bg) = background_color(&ctx.db, node) {
+            if has_radius(radii) || clip.is_some() {
+                canvas.fill_round_rect(rect, radii, bg, clip.as_ref());
+            } else {
+                canvas.fill_rect(rect.x, rect.y, rect.w, rect.h, bg);
+            }
+        }
+        // Background gradient (paints over the background color).
+        if let Some(grad) = background_gradient(&ctx.db, node) {
+            use lightningcss::values::gradient::Gradient;
+            if let Gradient::Linear(lg) | Gradient::RepeatingLinear(lg) = &grad {
+                fill_linear_gradient(canvas, rect, radii, lg, clip.as_ref());
+            }
+        }
+        // Replaced content (clipped to the box's rounded rect + ancestor).
+        if let Some(img) = ctx.images.get(&node) {
+            let img_clip = if has_radius(radii) {
+                Some(Clip { rect, radii })
+            } else {
+                clip
+            };
+            blit_image(
+                canvas,
+                img,
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                img_clip.as_ref(),
+            );
+        }
+        paint_borders(
+            canvas,
+            &ctx.db,
+            ctx.layout,
+            node,
+            rect,
+            radii,
+            clip.as_ref(),
+        );
+
+        // An `overflow != visible` box clips its descendants to its box.
+        if clips_overflow(&ctx.db, node) {
+            // Nested clips keep the innermost box (inner ⊆ outer for the
+            // common case); exact multi-clip intersection is deferred.
+            child_clip = Some(Clip { rect, radii });
+        }
+    }
+    let saved = ctx.clip;
+    ctx.clip = child_clip;
+    for child in children_in_order(ctx.tree, node) {
+        paint_node(child, ctx, canvas);
+    }
+    ctx.clip = saved;
 }
 
 /// Shape and rasterize a text node at its laid-out box.
