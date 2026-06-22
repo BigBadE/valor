@@ -1947,11 +1947,71 @@ fn resolve_main_gap(parent: &dyn StylerAccess, axis: Axis) -> f32 {
         .to_f32()
 }
 
-/// Build the batch result Vec from resolved items, snapping to Subpixel.
+/// Build the batch result Vec from one line's resolved items, snapping to
+/// Subpixel. See [`snap_line_targets`].
 fn build_batch_result(items: &[FlexItemInfo]) -> Vec<(NodeId, Subpixel)> {
+    snap_line_targets(items)
+}
+
+/// Snap a flex line's fractional-pixel item sizes to the 1/64 subpixel grid so
+/// the line fills its container exactly, distributing the rounding remainder
+/// the way Chrome does.
+///
+/// Snapping each item independently with round-half lets the error accumulate,
+/// so a line ends up ~1/64 px short and every following item's offset (a prefix
+/// sum of these sizes) drifts by a subpixel — the long-standing `flex_*` fixture
+/// diffs. Instead this floors every item and hands out the leftover subpixels
+/// (`Σ floor` vs the snapped line total) by the **largest-remainder** method:
+/// the items with the largest size fractional parts are bumped by 1/64. Exact
+/// ties (e.g. N equal `flex` children, all the same fraction) are broken by the
+/// item's *cumulative edge* fractional part — i.e. positionally, matching a
+/// browser's box-edge pixel snapping — so three thirds snap to `[a, a+1, a]`
+/// with the middle item absorbing the remainder, while a weighted line gives the
+/// remainder to its genuinely-largest-fraction item. Operates per flex line
+/// (each independently fills the container).
+fn snap_line_targets(items: &[FlexItemInfo]) -> Vec<(NodeId, Subpixel)> {
+    const SCALE: f32 = 64.0;
+    let n = items.len();
+    let raw: Vec<f32> = items.iter().map(|i| i.target * SCALE).collect();
+    let floors: Vec<i64> = raw.iter().map(|r| r.floor() as i64).collect();
+    let floor_sum: i64 = floors.iter().sum();
+    let line_total: i64 = (raw.iter().sum::<f32>()).round() as i64;
+    // Leftover subpixels to distribute (in [0, n]).
+    let bumps = (line_total - floor_sum).clamp(0, n as i64) as usize;
+
+    // Cumulative-edge fractional part of each item (the tie-break key).
+    let mut cum_frac = vec![0.0_f32; n];
+    let mut cum = 0.0_f32;
+    for (i, r) in raw.iter().enumerate() {
+        cum += *r;
+        cum_frac[i] = cum - cum.floor();
+    }
+
+    // Rank: largest size fraction first; ties broken by largest cumulative-edge
+    // fraction (positional), then source order.
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| {
+        let fa = raw[a] - floors[a] as f32;
+        let fb = raw[b] - floors[b] as f32;
+        fb.partial_cmp(&fa)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                cum_frac[b]
+                    .partial_cmp(&cum_frac[a])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then(a.cmp(&b))
+    });
+
+    let mut bump = vec![0i64; n];
+    for &idx in order.iter().take(bumps) {
+        bump[idx] = 1;
+    }
+
     items
         .iter()
-        .map(|item| (item.node_id, Subpixel::from_f32(item.target)))
+        .enumerate()
+        .map(|(i, item)| (item.node_id, Subpixel::from_raw(floors[i] + bump[i])))
         .collect()
 }
 
@@ -2081,9 +2141,9 @@ fn flex_resolve_main_wrap_impl(
 
         resolve_flexible_lengths(&mut line_items, container_main, gap);
 
-        for item in &line_items {
-            results.push((item.node_id, Subpixel::from_f32(item.target)));
-        }
+        // Snap this line's targets so its rounded sizes fill the container
+        // exactly (largest-remainder), matching Chrome (see `snap_line_targets`).
+        results.extend(snap_line_targets(&line_items));
     }
 
     Some(results)
