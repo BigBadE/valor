@@ -391,6 +391,8 @@ fn paint_box_shadows(
     node: NodeId,
     rect: RectF,
     radii: [f32; 4],
+    clip: Option<&Clip>,
+    inset: bool,
 ) {
     let shadows = match db.get_property(
         node,
@@ -402,7 +404,7 @@ fn paint_box_shadows(
     let fallback = text_color(db, node);
     // Later shadows paint behind earlier ones, so draw in reverse.
     for sh in shadows.iter().rev() {
-        if sh.inset {
+        if sh.inset != inset {
             continue;
         }
         let Some(color) = css_rgba(&sh.color, Some(fallback)) else {
@@ -415,38 +417,123 @@ fn paint_box_shadows(
         let oy = sh.y_offset.to_px().unwrap_or(0.0);
         let blur = sh.blur.to_px().unwrap_or(0.0).max(0.0);
         let spread = sh.spread.to_px().unwrap_or(0.0);
-        let srect = RectF {
-            x: rect.x + ox - spread,
-            y: rect.y + oy - spread,
-            w: rect.w + 2.0 * spread,
-            h: rect.h + 2.0 * spread,
-        };
-        if srect.w <= 0.0 || srect.h <= 0.0 {
-            continue;
+        if inset {
+            paint_inset_shadow(canvas, rect, radii, ox, oy, blur, spread, color, clip);
+        } else {
+            paint_outer_shadow(canvas, rect, radii, ox, oy, blur, spread, color);
         }
-        let sradii = [
-            (radii[0] + spread).max(0.0),
-            (radii[1] + spread).max(0.0),
-            (radii[2] + spread).max(0.0),
-            (radii[3] + spread).max(0.0),
-        ];
-        let pad = blur.ceil() as i32 + 1;
-        let x0 = srect.x.floor() as i32 - pad;
-        let y0 = srect.y.floor() as i32 - pad;
-        let x1 = (srect.x + srect.w).ceil() as i32 + pad;
-        let y1 = (srect.y + srect.h).ceil() as i32 + pad;
-        let ramp = blur.max(1.0);
-        for py in y0..y1 {
-            for px in x0..x1 {
-                let d = round_rect_sdf(px as f32 + 0.5, py as f32 + 0.5, srect, sradii);
-                // Smooth falloff: 1 well inside, 0 ~blur outside the edge.
-                let t = (0.5 - d / ramp).clamp(0.0, 1.0);
-                let cov = t * t * (3.0 - 2.0 * t);
-                if cov <= 0.0 {
+    }
+}
+
+/// Outer drop shadow: the box silhouette, offset + spread-grown, blurred, drawn
+/// behind the box.
+#[allow(clippy::too_many_arguments, reason = "shadow params are intrinsic")]
+fn paint_outer_shadow(
+    canvas: &mut Canvas,
+    rect: RectF,
+    radii: [f32; 4],
+    ox: f32,
+    oy: f32,
+    blur: f32,
+    spread: f32,
+    color: Rgba,
+) {
+    let srect = RectF {
+        x: rect.x + ox - spread,
+        y: rect.y + oy - spread,
+        w: rect.w + 2.0 * spread,
+        h: rect.h + 2.0 * spread,
+    };
+    if srect.w <= 0.0 || srect.h <= 0.0 {
+        return;
+    }
+    let sradii = [
+        (radii[0] + spread).max(0.0),
+        (radii[1] + spread).max(0.0),
+        (radii[2] + spread).max(0.0),
+        (radii[3] + spread).max(0.0),
+    ];
+    let pad = blur.ceil() as i32 + 1;
+    let x0 = srect.x.floor() as i32 - pad;
+    let y0 = srect.y.floor() as i32 - pad;
+    let x1 = (srect.x + srect.w).ceil() as i32 + pad;
+    let y1 = (srect.y + srect.h).ceil() as i32 + pad;
+    let ramp = blur.max(1.0);
+    for py in y0..y1 {
+        for px in x0..x1 {
+            let d = round_rect_sdf(px as f32 + 0.5, py as f32 + 0.5, srect, sradii);
+            // Smooth falloff: 1 well inside, 0 ~blur outside the edge.
+            let t = (0.5 - d / ramp).clamp(0.0, 1.0);
+            let cov = t * t * (3.0 - 2.0 * t);
+            if cov <= 0.0 {
+                continue;
+            }
+            canvas.blend(px, py, color.0, color.1, color.2, color.3 * cov);
+        }
+    }
+}
+
+/// Inset shadow: cast inward from the box edges onto its interior, clipped to
+/// the box. Strongest at the (offset + spread) inner edge, fading `blur` inward.
+#[allow(clippy::too_many_arguments, reason = "shadow params are intrinsic")]
+fn paint_inset_shadow(
+    canvas: &mut Canvas,
+    rect: RectF,
+    radii: [f32; 4],
+    ox: f32,
+    oy: f32,
+    blur: f32,
+    spread: f32,
+    color: Rgba,
+    clip: Option<&Clip>,
+) {
+    // Inner boundary: the box translated by the offset and inset by spread.
+    // Pixels of the box that fall *outside* this boundary are in full shadow.
+    let irect = RectF {
+        x: rect.x + ox + spread,
+        y: rect.y + oy + spread,
+        w: rect.w - 2.0 * spread,
+        h: rect.h - 2.0 * spread,
+    };
+    let iradii = [
+        (radii[0] - spread).max(0.0),
+        (radii[1] - spread).max(0.0),
+        (radii[2] - spread).max(0.0),
+        (radii[3] - spread).max(0.0),
+    ];
+    let x0 = rect.x.floor() as i32 - 1;
+    let y0 = rect.y.floor() as i32 - 1;
+    let x1 = (rect.x + rect.w).ceil() as i32 + 1;
+    let y1 = (rect.y + rect.h).ceil() as i32 + 1;
+    let ramp = blur.max(1.0);
+    let degenerate = irect.w <= 0.0 || irect.h <= 0.0;
+    for py in y0..y1 {
+        for px in x0..x1 {
+            let (sx, sy) = (px as f32 + 0.5, py as f32 + 0.5);
+            // Clip to the box itself (and any ancestor clip).
+            let mut box_cov = round_rect_coverage(sx, sy, rect, radii);
+            if box_cov <= 0.0 {
+                continue;
+            }
+            if let Some(clip) = clip {
+                box_cov *= clip.coverage(sx, sy);
+                if box_cov <= 0.0 {
                     continue;
                 }
-                canvas.blend(px, py, color.0, color.1, color.2, color.3 * cov);
             }
+            // SDF to inner boundary: >0 outside (full shadow), <0 inside (fades).
+            // A fully collapsed inner rect means the whole box is in shadow.
+            let cov = if degenerate {
+                1.0
+            } else {
+                let d = round_rect_sdf(sx, sy, irect, iradii);
+                let t = (d / ramp + 0.5).clamp(0.0, 1.0);
+                t * t * (3.0 - 2.0 * t)
+            };
+            if cov <= 0.0 {
+                continue;
+            }
+            canvas.blend(px, py, color.0, color.1, color.2, color.3 * cov * box_cov);
         }
     }
 }
@@ -1330,8 +1417,8 @@ fn paint_element(node: NodeId, ctx: &mut Ctx<'_>, canvas: &mut Canvas) {
         let radii = corner_radii(&ctx.db, node, rect.w, rect.h);
         let clip = ctx.clip;
 
-        // Drop shadows paint behind the box.
-        paint_box_shadows(canvas, &ctx.db, node, rect, radii);
+        // Outer drop shadows paint behind the box.
+        paint_box_shadows(canvas, &ctx.db, node, rect, radii, clip.as_ref(), false);
 
         // Background fill (rounded + clipped when needed).
         if let Some(bg) = background_color(&ctx.db, node) {
@@ -1361,6 +1448,8 @@ fn paint_element(node: NodeId, ctx: &mut Ctx<'_>, canvas: &mut Canvas) {
                 _ => {}
             }
         }
+        // Inset shadows paint over the background, inside the box.
+        paint_box_shadows(canvas, &ctx.db, node, rect, radii, clip.as_ref(), true);
         // Replaced content (clipped to the box's rounded rect + ancestor).
         if let Some(img) = ctx.images.get(&node) {
             let img_clip = if has_radius(radii) {
