@@ -520,6 +520,79 @@ fn background_color(db: &Database, node: NodeId) -> Option<Rgba> {
     }
 }
 
+/// Draw a `background-image` raster into the element box per `background-size`
+/// (cover / contain / natural), clipped to the box (rounded) and any ancestor
+/// clip. `cover`/`contain` are centered (the common pairing); natural sizing
+/// anchors top-left. Single draw — `repeat` tiling is not modeled.
+fn draw_bg_image(
+    canvas: &mut Canvas,
+    db: &Database,
+    node: NodeId,
+    img: &DecodedImage,
+    rect: RectF,
+    radii: [f32; 4],
+    clip: Option<&Clip>,
+) {
+    use lightningcss::properties::background::BackgroundSize;
+    let (iw, ih) = (img.width as f32, img.height as f32);
+    if iw <= 0.0 || ih <= 0.0 || rect.w <= 0.0 || rect.h <= 0.0 {
+        return;
+    }
+    let size = match db.get_property(node, &PropertyId::BackgroundSize) {
+        Some(Property::BackgroundSize(list)) => list.first().cloned(),
+        _ => None,
+    };
+    let (dw, dh, dx, dy) = match size {
+        Some(BackgroundSize::Cover) => {
+            let s = (rect.w / iw).max(rect.h / ih);
+            let (dw, dh) = (iw * s, ih * s);
+            (
+                dw,
+                dh,
+                rect.x + (rect.w - dw) * 0.5,
+                rect.y + (rect.h - dh) * 0.5,
+            )
+        }
+        Some(BackgroundSize::Contain) => {
+            let s = (rect.w / iw).min(rect.h / ih);
+            let (dw, dh) = (iw * s, ih * s);
+            (
+                dw,
+                dh,
+                rect.x + (rect.w - dw) * 0.5,
+                rect.y + (rect.h - dh) * 0.5,
+            )
+        }
+        _ => (iw, ih, rect.x, rect.y),
+    };
+
+    let x0 = rect.x.floor() as i32;
+    let y0 = rect.y.floor() as i32;
+    let x1 = (rect.x + rect.w).ceil() as i32;
+    let y1 = (rect.y + rect.h).ceil() as i32;
+    for py in y0..y1 {
+        for px in x0..x1 {
+            let (sxp, syp) = (px as f32 + 0.5, py as f32 + 0.5);
+            // Map the box pixel to image space via the destination rect.
+            let u = (sxp - dx) / dw * iw;
+            let v = (syp - dy) / dh * ih;
+            if u < 0.0 || v < 0.0 || u >= iw || v >= ih {
+                continue;
+            }
+            let i = ((v as u32 * img.width + u as u32) * 4) as usize;
+            let mut a = img.rgba[i + 3] as f32 / 255.0;
+            a *= round_rect_coverage(sxp, syp, rect, radii);
+            if let Some(clip) = clip {
+                a *= clip.coverage(sxp, syp);
+            }
+            if a <= 0.0 {
+                continue;
+            }
+            canvas.blend(px, py, img.rgba[i], img.rgba[i + 1], img.rgba[i + 2], a);
+        }
+    }
+}
+
 /// The element's first `background-image` gradient, if any.
 fn background_gradient(
     db: &Database,
@@ -914,6 +987,7 @@ struct Ctx<'a> {
     db: Arc<Database>,
     layout: &'a LayoutState,
     images: &'a ImageStore,
+    bg_images: &'a ImageStore,
     vw: u32,
     vh: u32,
     swash: SwashCache,
@@ -922,13 +996,16 @@ struct Ctx<'a> {
 }
 
 /// Paint a laid-out page into a fresh [`Canvas`]. `images` supplies decoded
-/// raster data for replaced elements (`<img>`); pass an empty map to skip them.
+/// `<img>` rasters and `bg_images` decoded `background-image: url()` rasters
+/// (both keyed by element); pass empty maps to skip them.
+#[allow(clippy::too_many_arguments)]
 pub fn paint_page(
     tree: &DomTree,
     styler: Arc<Styler>,
     db: Arc<Database>,
     layout: &LayoutState,
     images: &ImageStore,
+    bg_images: &ImageStore,
     vw: u32,
     vh: u32,
 ) -> Canvas {
@@ -939,6 +1016,7 @@ pub fn paint_page(
         db,
         layout,
         images,
+        bg_images,
         vw,
         vh,
         swash: SwashCache::new(),
@@ -1075,6 +1153,10 @@ fn paint_element(node: NodeId, ctx: &mut Ctx<'_>, canvas: &mut Canvas) {
             } else {
                 canvas.fill_rect(rect.x, rect.y, rect.w, rect.h, bg);
             }
+        }
+        // Background raster image (paints over the background color).
+        if let Some(img) = ctx.bg_images.get(&node) {
+            draw_bg_image(canvas, &ctx.db, node, img, rect, radii, clip.as_ref());
         }
         // Background gradient (paints over the background color).
         if let Some(grad) = background_gradient(&ctx.db, node) {

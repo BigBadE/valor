@@ -66,6 +66,53 @@ fn collect_images(
     store
 }
 
+/// Fetch and decode every element's first `background-image: url(...)` into a
+/// paint-ready store (gradients are handled in paint, not here).
+fn collect_bg_images(
+    tree: &rewrite_html::DomTree,
+    db: &rewrite_core::Database,
+    base: &Url,
+    runtime: &tokio::runtime::Runtime,
+) -> rewrite_paint::ImageStore {
+    use lightningcss::properties::{Property, PropertyId};
+    use lightningcss::values::image::Image;
+    let mut store = rewrite_paint::ImageStore::new();
+    for n in 0..tree.nodes.count() as u32 {
+        let node = NodeId(n);
+        if !matches!(tree.get_node(node), Some(NodeData::Element { .. })) {
+            continue;
+        }
+        let url_str = match db.get_property(node, &PropertyId::BackgroundImage) {
+            Some(Property::BackgroundImage(list)) => list.iter().find_map(|img| match img {
+                Image::Url(u) => Some(u.url.to_string()),
+                _ => None,
+            }),
+            _ => None,
+        };
+        let Some(src) = url_str else { continue };
+        let Ok(url) = rewrite_net::resolve(base, &src) else {
+            continue;
+        };
+        let Ok(bytes) = runtime.block_on(rewrite_net::fetch_bytes(&url)) else {
+            continue;
+        };
+        let Ok(decoded) = image::load_from_memory(&bytes) else {
+            continue;
+        };
+        let rgba = decoded.to_rgba8();
+        let (w, h) = (rgba.width(), rgba.height());
+        store.insert(
+            node,
+            rewrite_paint::DecodedImage {
+                width: w,
+                height: h,
+                rgba: rgba.into_raw(),
+            },
+        );
+    }
+    store
+}
+
 /// Drives a `LayoutState` from DOM/style broadcasts (mirrors the real renderer
 /// wiring) and finalizes the deferred layout pass when parsing completes.
 struct LayoutCollector {
@@ -181,9 +228,15 @@ fn main() {
             .ok()
             .and_then(|p| Url::from_file_path(p).ok())
     };
-    let images = match &base {
-        Some(b) => collect_images(&page.tree, b, browser.runtime()),
-        None => rewrite_paint::ImageStore::new(),
+    let (images, bg_images) = match &base {
+        Some(b) => (
+            collect_images(&page.tree, b, browser.runtime()),
+            collect_bg_images(&page.tree, &page.db, b, browser.runtime()),
+        ),
+        None => (
+            rewrite_paint::ImageStore::new(),
+            rewrite_paint::ImageStore::new(),
+        ),
     };
 
     let layout = collector.layout.lock().expect("lock");
@@ -207,6 +260,7 @@ fn main() {
         page.db.clone(),
         &layout,
         &images,
+        &bg_images,
         vw,
         img_h,
     );
