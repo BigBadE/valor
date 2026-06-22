@@ -75,6 +75,81 @@ impl Canvas {
         self.data[idx + 3] = (out_a * 255.0).round() as u8;
     }
 
+    /// Bilinear straight-alpha sample of `layer` at `(sx, sy)` (premultiplied
+    /// internally to avoid edge fringing). Returns `(r, g, b, alpha-0..1)`.
+    fn sample_bilinear(layer: &Canvas, sx: f32, sy: f32) -> (u8, u8, u8, f32) {
+        let x0 = sx.floor();
+        let y0 = sy.floor();
+        let fx = sx - x0;
+        let fy = sy - y0;
+        let mut pr = 0.0;
+        let mut pg = 0.0;
+        let mut pb = 0.0;
+        let mut pa = 0.0;
+        for (ox, wx) in [(0i32, 1.0 - fx), (1, fx)] {
+            for (oy, wy) in [(0i32, 1.0 - fy), (1, fy)] {
+                let w = wx * wy;
+                if w <= 0.0 {
+                    continue;
+                }
+                let x = x0 as i32 + ox;
+                let y = y0 as i32 + oy;
+                if x < 0 || y < 0 || x >= layer.width as i32 || y >= layer.height as i32 {
+                    continue;
+                }
+                let i = ((y as usize) * (layer.width as usize) + (x as usize)) * 4;
+                let a = layer.data[i + 3] as f32 / 255.0;
+                pr += layer.data[i] as f32 * a * w;
+                pg += layer.data[i + 1] as f32 * a * w;
+                pb += layer.data[i + 2] as f32 * a * w;
+                pa += a * w;
+            }
+        }
+        if pa <= 0.0 {
+            return (0, 0, 0, 0.0);
+        }
+        ((pr / pa) as u8, (pg / pa) as u8, (pb / pa) as u8, pa)
+    }
+
+    /// Composite an isolated `layer` onto this canvas through a 2D affine
+    /// transform (`opacity` applied too) — used for `transform: scale/rotate/...`.
+    fn composite_transformed(&mut self, layer: &Canvas, t: &Affine, opacity: f32) {
+        // Forward-map the source rect's corners to find the dest AABB.
+        let fwd = |x: f32, y: f32| {
+            let dx = x - t.origin.0;
+            let dy = y - t.origin.1;
+            (
+                t.origin.0 + t.m[0] * dx + t.m[2] * dy,
+                t.origin.1 + t.m[1] * dx + t.m[3] * dy,
+            )
+        };
+        let r = t.src;
+        let corners = [
+            fwd(r.x, r.y),
+            fwd(r.x + r.w, r.y),
+            fwd(r.x, r.y + r.h),
+            fwd(r.x + r.w, r.y + r.h),
+        ];
+        let minx = corners.iter().map(|c| c.0).fold(f32::MAX, f32::min).floor() as i32 - 1;
+        let miny = corners.iter().map(|c| c.1).fold(f32::MAX, f32::min).floor() as i32 - 1;
+        let maxx = corners.iter().map(|c| c.0).fold(f32::MIN, f32::max).ceil() as i32 + 1;
+        let maxy = corners.iter().map(|c| c.1).fold(f32::MIN, f32::max).ceil() as i32 + 1;
+        for py in miny..maxy {
+            for px in minx..maxx {
+                // Inverse-map this dest pixel back into the layer.
+                let dx = px as f32 + 0.5 - t.origin.0;
+                let dy = py as f32 + 0.5 - t.origin.1;
+                let sx = t.origin.0 + t.inv[0] * dx + t.inv[2] * dy;
+                let sy = t.origin.1 + t.inv[1] * dx + t.inv[3] * dy;
+                let (cr, cg, cb, ca) = Self::sample_bilinear(layer, sx - 0.5, sy - 0.5);
+                if ca <= 0.0 {
+                    continue;
+                }
+                self.blend(px, py, cr, cg, cb, ca * opacity);
+            }
+        }
+    }
+
     /// Composite an isolated `layer` (same dimensions) onto this canvas at a
     /// global `opacity` — the CSS group-opacity operation.
     fn composite(&mut self, layer: &Canvas, opacity: f32) {
@@ -218,6 +293,86 @@ fn round_rect_sdf(px: f32, py: f32, rect: RectF, radii: [f32; 4]) -> f32 {
 /// Anti-aliased coverage of a point inside a rounded rect (1px AA from the SDF).
 fn round_rect_coverage(px: f32, py: f32, rect: RectF, radii: [f32; 4]) -> f32 {
     (0.5 - round_rect_sdf(px, py, rect, radii)).clamp(0.0, 1.0)
+}
+
+/// A 2D affine transform about an origin: forward linear matrix `m = [a,b,c,d]`
+/// (maps `(x,y)→(a·x+c·y, b·x+d·y)`), its inverse `inv`, the `origin` in canvas
+/// coords, and the source `src` rect (for the dest AABB).
+struct Affine {
+    m: [f32; 4],
+    inv: [f32; 4],
+    origin: (f32, f32),
+    src: RectF,
+}
+
+/// Multiply two 2x2 matrices in `[a,b,c,d]` (column-vector) form.
+fn mat_mul(x: [f32; 4], y: [f32; 4]) -> [f32; 4] {
+    [
+        x[0] * y[0] + x[2] * y[1],
+        x[1] * y[0] + x[3] * y[1],
+        x[0] * y[2] + x[2] * y[3],
+        x[1] * y[2] + x[3] * y[3],
+    ]
+}
+
+/// The element's paint-time 2D transform (scale/rotate/skew/matrix; `translate`
+/// is already baked into layout geometry, so it is skipped here). `None` when
+/// there is no transform or only translations. Origin defaults to the box
+/// center (the CSS `transform-origin` initial 50% 50%).
+fn element_transform(db: &Database, node: NodeId, rect: RectF) -> Option<Affine> {
+    use lightningcss::properties::transform::Transform;
+    use lightningcss::values::percentage::NumberOrPercentage;
+    let list = match db.get_property(
+        node,
+        &PropertyId::Transform(lightningcss::vendor_prefix::VendorPrefix::None),
+    ) {
+        Some(Property::Transform(list, _)) => list,
+        _ => return None,
+    };
+    let num = |np: &NumberOrPercentage| match np {
+        NumberOrPercentage::Number(n) => *n,
+        NumberOrPercentage::Percentage(p) => p.0,
+    };
+    let mut m = [1.0f32, 0.0, 0.0, 1.0];
+    let mut any = false;
+    for f in &list.0 {
+        let fm = match f {
+            Transform::Scale(sx, sy) => [num(sx), 0.0, 0.0, num(sy)],
+            Transform::ScaleX(s) => [num(s), 0.0, 0.0, 1.0],
+            Transform::ScaleY(s) => [1.0, 0.0, 0.0, num(s)],
+            Transform::Rotate(a) | Transform::RotateZ(a) => {
+                let r = a.to_degrees().to_radians();
+                [r.cos(), r.sin(), -r.sin(), r.cos()]
+            }
+            Transform::Skew(ax, ay) => [
+                1.0,
+                ay.to_degrees().to_radians().tan(),
+                ax.to_degrees().to_radians().tan(),
+                1.0,
+            ],
+            Transform::SkewX(ax) => [1.0, 0.0, ax.to_degrees().to_radians().tan(), 1.0],
+            Transform::SkewY(ay) => [1.0, ay.to_degrees().to_radians().tan(), 0.0, 1.0],
+            Transform::Matrix(mat) => [mat.a, mat.b, mat.c, mat.d],
+            // translate*/3d/perspective: ignored here (translate is in layout).
+            _ => continue,
+        };
+        m = mat_mul(m, fm);
+        any = true;
+    }
+    if !any {
+        return None;
+    }
+    let det = m[0] * m[3] - m[1] * m[2];
+    if det.abs() < 1e-6 {
+        return None;
+    }
+    let inv = [m[3] / det, -m[1] / det, -m[2] / det, m[0] / det];
+    Some(Affine {
+        m,
+        inv,
+        origin: (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5),
+        src: rect,
+    })
 }
 
 /// The element's `opacity` (clamped 0..1; defaults to 1).
@@ -849,13 +1004,33 @@ fn blit_image(
 fn paint_node(node: NodeId, ctx: &mut Ctx<'_>, canvas: &mut Canvas) {
     match ctx.tree.get_node(node) {
         Some(NodeData::Element { .. }) => {
-            // `opacity < 1` isolates the element + subtree into a layer that is
-            // then composited at that opacity (CSS group opacity).
+            // `opacity < 1` and a 2D `transform` both isolate the element +
+            // subtree into a layer, then composite it (faded, and/or through the
+            // affine transform about the box center).
             let opacity = element_opacity(&ctx.db, node);
-            if opacity < 1.0 {
+            let transform = {
+                let b = ctx.layout.get_node(node);
+                match (b.x, b.y, b.width, b.height) {
+                    (Some(x), Some(y), Some(w), Some(h)) => element_transform(
+                        &ctx.db,
+                        node,
+                        RectF {
+                            x: x.to_f32(),
+                            y: y.to_f32(),
+                            w: w.to_f32(),
+                            h: h.to_f32(),
+                        },
+                    ),
+                    _ => None,
+                }
+            };
+            if opacity < 1.0 || transform.is_some() {
                 let mut layer = Canvas::transparent(canvas.width, canvas.height);
                 paint_element(node, ctx, &mut layer);
-                canvas.composite(&layer, opacity);
+                match transform {
+                    Some(t) => canvas.composite_transformed(&layer, &t, opacity),
+                    None => canvas.composite(&layer, opacity),
+                }
             } else {
                 paint_element(node, ctx, canvas);
             }
