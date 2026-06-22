@@ -36,27 +36,71 @@ pub static FLOAT_INSET_TOTAL: Formula = Formula::Compute(float_inset_total);
 /// this so it encloses its floats (CSS 2.2 §10.6.7 — the modern
 /// `overflow:hidden` clearfix). Zero when the root contains no floats.
 pub static FLOAT_CONTAIN_BOTTOM: Formula = Formula::Compute(float_contain_bottom);
-/// Local x (within the containing block's content box) of a `float: right`
-/// element: flush to the content right edge — `content-width − border-box-width
-/// − margin-right`. (A `float: left` keeps its normal x = margin-left.)
-pub static FLOAT_RIGHT_X: Formula = Formula::Compute(float_right_local_x);
+/// Local x (within the containing block's content box) of a floated element,
+/// accounting for earlier same-side floats that share its line: a `float: left`
+/// sits after the margin boxes of preceding left floats on the same line; a
+/// `float: right` sits before the preceding right floats, flush to the content
+/// right edge. (Floats that should wrap to a new line are not modeled — they
+/// share this float's line band, so a row that overflows the content width
+/// overflows rather than wrapping; placement is still exact when the floats fit.)
+pub static FLOAT_X: Formula = Formula::Compute(float_local_x);
 
-fn float_right_local_x(
+fn float_local_x(
     node: NodeId,
     styler: &dyn StylerAccess,
     resolve: &mut ResolveFn<'_>,
 ) -> Option<Subpixel> {
+    let side = styler.float_side()?;
     let parent = styler.related(SingleRelationship::Parent);
     let pcw = content_size_query(parent.as_ref(), Axis::Horizontal)
         .and_then(|f| resolve(f, parent.node_id(), parent.as_ref()))
         .unwrap_or(Subpixel::ZERO);
-    let fw = size_query(styler, Axis::Horizontal)
+
+    // Total margin-box width of earlier same-side floats on this float's line.
+    let own_y = offset_query(styler, Axis::Vertical)
         .and_then(|f| resolve(f, node, styler))
         .unwrap_or(Subpixel::ZERO);
-    let mr = styler
-        .get_property(&PropertyId::MarginRight)
+    let mut stacked = Subpixel::ZERO;
+    for prev in collect_floats(styler, node) {
+        if prev.float_side() != Some(side) {
+            continue;
+        }
+        let pid = prev.node_id();
+        let py = offset_query(prev.as_ref(), Axis::Vertical)
+            .and_then(|f| resolve(f, pid, prev.as_ref()))
+            .unwrap_or(Subpixel::ZERO);
+        if py == own_y {
+            stacked += margin_box_width(prev.as_ref(), pid, resolve);
+        }
+    }
+
+    match side {
+        FloatSide::Left => {
+            let ml = styler
+                .get_property(&PropertyId::MarginLeft)
+                .unwrap_or(Subpixel::ZERO);
+            Some(stacked + ml)
+        }
+        FloatSide::Right => {
+            let bw = size_query(styler, Axis::Horizontal)
+                .and_then(|f| resolve(f, node, styler))
+                .unwrap_or(Subpixel::ZERO);
+            let mr = styler
+                .get_property(&PropertyId::MarginRight)
+                .unwrap_or(Subpixel::ZERO);
+            Some((pcw - bw - mr - stacked).max(Subpixel::ZERO))
+        }
+    }
+}
+
+/// Margin-box width of a float (border-box width plus horizontal margins).
+fn margin_box_width(styler: &dyn StylerAccess, node: NodeId, resolve: &mut ResolveFn<'_>) -> Subpixel {
+    let bw = size_query(styler, Axis::Horizontal)
+        .and_then(|f| resolve(f, node, styler))
         .unwrap_or(Subpixel::ZERO);
-    Some((pcw - fw - mr).max(Subpixel::ZERO))
+    let ml = styler.get_property(&PropertyId::MarginLeft).unwrap_or(Subpixel::ZERO);
+    let mr = styler.get_property(&PropertyId::MarginRight).unwrap_or(Subpixel::ZERO);
+    bw + ml + mr
 }
 
 fn float_inset_left(node: NodeId, styler: &dyn StylerAccess, resolve: &mut ResolveFn<'_>) -> Option<Subpixel> {
