@@ -3,7 +3,7 @@
 use lightningcss::properties::position::ZIndex;
 use lightningcss::properties::{Property, PropertyId};
 use rewrite_core::{
-    Axis, Database, DomBroadcast, Formula, NodeId, PropertyGroup, ResolveContext, StylerFactory,
+    Axis, Database, DomBroadcast, NodeId, PropertyGroup, ResolveContext, StylerFactory,
     Subpixel, Subscriber, classify_property,
 };
 use rewrite_css::{NodeStylerContext, Styler};
@@ -240,14 +240,6 @@ impl LayoutState {
     /// size/offset computes already consume internally, and that serialization
     /// (`get_property`) resolves on demand. Pulling them here would just repeat
     /// those reads and discard the results.
-    fn active_formulas(ctx: &NodeStylerContext) -> Vec<&'static Formula> {
-        let mut fs = Vec::new();
-        fs.extend(size_query(ctx, Axis::Horizontal));
-        fs.extend(size_query(ctx, Axis::Vertical));
-        fs.extend(offset_query(ctx, Axis::Horizontal));
-        fs.extend(offset_query(ctx, Axis::Vertical));
-        fs
-    }
 
     // ========================================================================
     // Event handlers
@@ -564,8 +556,17 @@ impl LayoutState {
         let vw = self.ctx.viewport_width;
         let vh = self.ctx.viewport_height;
         let query_ctx = make_ctx(&self.styler, &self.db, node, vw, vh);
-        let formulas = Self::active_formulas(&query_ctx);
-        for f in formulas {
+        // Pull the node's active size/offset formulas directly (no per-node Vec):
+        // each recursively resolves and memoizes its inputs.
+        for f in [
+            size_query(&query_ctx, Axis::Horizontal),
+            size_query(&query_ctx, Axis::Vertical),
+            offset_query(&query_ctx, Axis::Horizontal),
+            offset_query(&query_ctx, Axis::Vertical),
+        ]
+        .into_iter()
+        .flatten()
+        {
             self.ctx.resolve(f, node, &query_ctx);
         }
     }
