@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Grid auto-flow column with implicit columns (grid-auto-columns)</title>
+  <style>
+    .g {
+      display: grid;
+      grid-template-rows: 50px 50px;
+      grid-auto-flow: column;
+      grid-auto-columns: 80px;
+      width: 300px;
+    }
+    .c { background: #e74c3c; }
+  </style>
+</head>
+<body>
+  <div class="g">
+    <div class="c"></div>
+    <div class="c" style="background:#2ecc71;"></div>
+    <div class="c" style="background:#3498db;"></div>
+    <div class="c" style="background:#f1c40f;"></div>
+  </div>
+</body>
+</html>

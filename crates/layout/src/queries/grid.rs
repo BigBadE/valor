@@ -311,8 +311,37 @@ struct GridPlan {
     items: Vec<Placed>,
     col_defs: Vec<TrackDef>,
     row_defs: Vec<TrackDef>,
+    /// Sizing for implicit tracks past the explicit defs (`grid-auto-columns` /
+    /// `grid-auto-rows`); defaults to `auto`.
+    auto_col: TrackDef,
+    auto_row: TrackDef,
     n_cols: usize,
     n_rows: usize,
+}
+
+/// Whether the container's `grid-auto-flow` fills columns (vs the default rows).
+fn auto_flow_column(container: &dyn StylerAccess) -> bool {
+    use lightningcss::properties::grid::GridAutoFlow;
+    matches!(
+        container.get_css_property(&PropertyId::GridAutoFlow),
+        Some(Property::GridAutoFlow(f)) if f.contains(GridAutoFlow::Column)
+    )
+}
+
+/// The implicit-track sizing for an axis (`grid-auto-columns`/`grid-auto-rows`),
+/// or `auto` when unset. Only the first size of the list is used (the list
+/// repeats for successive implicit tracks; one entry covers the common case).
+fn auto_track(container: &dyn StylerAccess, axis: Axis) -> TrackDef {
+    let id = match axis {
+        Axis::Horizontal => PropertyId::GridAutoColumns,
+        Axis::Vertical => PropertyId::GridAutoRows,
+    };
+    match container.get_css_property(&id) {
+        Some(Property::GridAutoColumns(list)) | Some(Property::GridAutoRows(list)) => {
+            list.0.first().map(TrackDef::from_size).unwrap_or(TrackDef::Auto)
+        }
+        _ => TrackDef::Auto,
+    }
 }
 
 /// Whether a node participates in grid layout (an in-flow element child).
@@ -450,9 +479,15 @@ fn build_plan(container: &dyn StylerAccess) -> GridPlan {
     // a column count, which can exceed the explicit `grid-template-columns`.
     let (areas, areas_cols) = grid_areas(container);
 
-    // Explicit column count drives auto-placement wrapping; default to 1 so a
-    // template-less grid stacks items in a single column (implicit rows).
-    let n_cols = col_defs.len().max(areas_cols).max(1);
+    // `grid-auto-flow: column` fills down each column before moving to the next;
+    // the default fills across each row. The bounded axis (the one the cursor
+    // wraps on) is columns for row-flow and rows for column-flow; the other axis
+    // grows with implicit tracks.
+    let column_flow = auto_flow_column(container);
+    let explicit_cols = col_defs.len().max(areas_cols);
+    let explicit_rows = row_defs.len();
+    let col_wrap = explicit_cols.max(1);
+    let row_wrap = explicit_rows.max(1);
 
     let mut occ: Vec<Vec<bool>> = Vec::new();
     let mut items: Vec<Placed> = Vec::new();
@@ -481,14 +516,22 @@ fn build_plan(container: &dyn StylerAccess) -> GridPlan {
             );
             (cs, csp, rs, rsp)
         };
-        let col_span = col_span_raw.min(n_cols).max(1);
+        // Columns are bounded only in row-flow; in column-flow they grow freely.
+        let col_span = if column_flow {
+            col_span_raw.max(1)
+        } else {
+            col_span_raw.min(col_wrap).max(1)
+        };
 
         let (row, col) = match (row_start, col_start) {
             // Fully explicit: place exactly there.
-            (Some(r), Some(c)) => (r, c.min(n_cols.saturating_sub(1))),
+            (Some(r), Some(c)) => {
+                let c = if column_flow { c } else { c.min(col_wrap.saturating_sub(1)) };
+                (r, c)
+            }
             // Explicit column only: scan rows downward at that column.
             (None, Some(c)) => {
-                let c = c.min(n_cols.saturating_sub(1));
+                let c = if column_flow { c } else { c.min(col_wrap.saturating_sub(1)) };
                 let mut r = 0;
                 while block_occupied(&occ, r, c, row_span, col_span) {
                     r += 1;
@@ -498,17 +541,37 @@ fn build_plan(container: &dyn StylerAccess) -> GridPlan {
             // Explicit row only: scan columns across that row band.
             (Some(r), None) => {
                 let mut c = 0;
-                while c + col_span <= n_cols && block_occupied(&occ, r, c, row_span, col_span) {
+                while block_occupied(&occ, r, c, row_span, col_span)
+                    && (column_flow || c + col_span <= col_wrap)
+                {
                     c += 1;
                 }
-                (r, c.min(n_cols.saturating_sub(col_span).max(0)))
+                (r, c)
             }
-            // Auto: row-major sweep from the cursor.
+            // Auto: column-major sweep (fill each column) when column-flow, else
+            // the row-major sweep (fill each row).
+            (None, None) if column_flow => {
+                let mut r = cur_row;
+                let mut c = cur_col;
+                loop {
+                    if r + row_span > row_wrap {
+                        c += 1;
+                        r = 0;
+                    }
+                    if !block_occupied(&occ, r, c, row_span, col_span) {
+                        break;
+                    }
+                    r += 1;
+                }
+                cur_row = r + row_span;
+                cur_col = c;
+                (r, c)
+            }
             (None, None) => {
                 let mut r = cur_row;
                 let mut c = cur_col;
                 loop {
-                    if c + col_span > n_cols {
+                    if c + col_span > col_wrap {
                         r += 1;
                         c = 0;
                     }
@@ -533,16 +596,19 @@ fn build_plan(container: &dyn StylerAccess) -> GridPlan {
         });
     }
 
-    let n_rows = items
-        .iter()
-        .map(|it| it.row + it.row_span)
-        .max()
-        .unwrap_or(0);
+    // Final track counts grow to cover both the explicit templates and every
+    // placed item (implicit tracks).
+    let placed_cols = items.iter().map(|it| it.col + it.col_span).max().unwrap_or(0);
+    let placed_rows = items.iter().map(|it| it.row + it.row_span).max().unwrap_or(0);
+    let n_cols = placed_cols.max(explicit_cols).max(1);
+    let n_rows = placed_rows.max(explicit_rows);
 
     GridPlan {
         items,
         col_defs,
         row_defs,
+        auto_col: auto_track(container, Axis::Horizontal),
+        auto_row: auto_track(container, Axis::Vertical),
         n_cols,
         n_rows,
     }
@@ -561,10 +627,12 @@ fn size_tracks(
     n_tracks: usize,
     content_size: Subpixel,
     gap: Subpixel,
+    auto_def: &TrackDef,
     mut content_of: impl FnMut(usize) -> Subpixel,
 ) -> Vec<Subpixel> {
-    // Pad an explicit-but-short def list (implicit tracks) with `auto`.
-    let get = |i: usize| defs.get(i).cloned().unwrap_or(TrackDef::Auto);
+    // Pad an explicit-but-short def list with the implicit-track sizing
+    // (`grid-auto-columns`/`grid-auto-rows`, default `auto`).
+    let get = |i: usize| defs.get(i).cloned().unwrap_or_else(|| auto_def.clone());
     let base_f = content_size.to_f32();
     let total_gap = gap * Subpixel::raw((n_tracks as i32 - 1).max(0));
     let avail = (content_size - total_gap).max(Subpixel::ZERO);
@@ -697,7 +765,7 @@ fn column_sizes(plan: &GridPlan, container: &dyn StylerAccess, resolve: &mut Res
     } else {
         HashMap::new()
     };
-    size_tracks(&plan.col_defs, plan.n_cols, content_w, gap, |i| {
+    size_tracks(&plan.col_defs, plan.n_cols, content_w, gap, &plan.auto_col, |i| {
         pref.get(&i).copied().unwrap_or(Subpixel::ZERO)
     })
 }
@@ -726,6 +794,7 @@ fn row_sizes(plan: &GridPlan, container: &dyn StylerAccess, resolve: &mut Resolv
         plan.n_rows,
         definite_h.unwrap_or(Subpixel::ZERO),
         gap,
+        &plan.auto_row,
         |i| pref.get(&i).copied().unwrap_or(Subpixel::ZERO),
     );
 
