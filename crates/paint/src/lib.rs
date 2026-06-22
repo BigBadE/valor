@@ -652,7 +652,7 @@ fn resolve_stops(
     len: f32,
 ) -> Vec<(f32, Rgba)> {
     use lightningcss::values::gradient::GradientItem;
-    let mut stops: Vec<(Option<f32>, Rgba)> = items
+    let stops: Vec<(Option<f32>, Rgba)> = items
         .iter()
         .filter_map(|item| match item {
             GradientItem::ColorStop(cs) => {
@@ -662,6 +662,39 @@ fn resolve_stops(
             GradientItem::Hint(_) => None,
         })
         .collect();
+    spread_stops(stops)
+}
+
+/// Resolve conic-gradient items (angle/percentage positions) to `(0..1, color)`
+/// stops, fraction-of-a-turn. Mirrors [`resolve_stops`] but for angular stops.
+fn resolve_angle_stops(
+    items: &[lightningcss::values::gradient::GradientItem<
+        lightningcss::values::angle::AnglePercentage,
+    >],
+) -> Vec<(f32, Rgba)> {
+    use lightningcss::values::gradient::GradientItem;
+    use lightningcss::values::percentage::DimensionPercentage;
+    let stops: Vec<(Option<f32>, Rgba)> = items
+        .iter()
+        .filter_map(|item| match item {
+            GradientItem::ColorStop(cs) => {
+                let color = css_rgba(&cs.color, Some((0, 0, 0, 1.0))).unwrap_or((0, 0, 0, 1.0));
+                let frac = cs.position.as_ref().map(|p| match p {
+                    DimensionPercentage::Percentage(pct) => pct.0,
+                    DimensionPercentage::Dimension(a) => a.to_degrees() / 360.0,
+                    _ => 0.0,
+                });
+                Some((frac, color))
+            }
+            GradientItem::Hint(_) => None,
+        })
+        .collect();
+    spread_stops(stops)
+}
+
+/// Fill in missing stop positions: ends default to 0/1, interior gaps are spread
+/// evenly, and positions are clamped monotonic non-decreasing.
+fn spread_stops(mut stops: Vec<(Option<f32>, Rgba)>) -> Vec<(f32, Rgba)> {
     let n = stops.len();
     if n == 0 {
         return Vec::new();
@@ -678,7 +711,7 @@ fn resolve_stops(
             i += 1;
             continue;
         }
-        let start = stops[i - 1].0.unwrap();
+        let start = stops[i - 1].0.unwrap_or(0.0);
         let mut j = i;
         while j < n && stops[j].0.is_none() {
             j += 1;
@@ -686,8 +719,8 @@ fn resolve_stops(
         let end = stops[j].0.unwrap_or(1.0);
         let span = j - i + 1;
         for k in i..j {
-            let t = (k - i + 1) as f32 / span as f32;
-            stops[k].0 = Some(start + (end - start) * t);
+            let frac = (k - i + 1) as f32 / span as f32;
+            stops[k].0 = Some(start + (end - start) * frac);
         }
         i = j;
     }
@@ -843,8 +876,50 @@ fn position_px<S>(
     }
 }
 
-/// Fill a rounded rect with a linear gradient (clipped). Conic gradients fall
-/// back to a single linear pass; repeating gradients are clamped.
+/// Fill a rounded rect with a conic gradient (clipped). Color sweeps clockwise
+/// from `angle` (0deg = up), one full turn; explicit position sets the center.
+fn fill_conic_gradient(
+    canvas: &mut Canvas,
+    rect: RectF,
+    radii: [f32; 4],
+    cg: &lightningcss::values::gradient::ConicGradient,
+    clip: Option<&Clip>,
+) {
+    let stops = resolve_angle_stops(&cg.items);
+    if stops.is_empty() {
+        return;
+    }
+    let cx = rect.x + position_px(&cg.position.x, rect.w);
+    let cy = rect.y + position_px(&cg.position.y, rect.h);
+    let start = cg.angle.to_degrees();
+    let x0 = rect.x.floor() as i32 - 1;
+    let y0 = rect.y.floor() as i32 - 1;
+    let x1 = (rect.x + rect.w).ceil() as i32 + 1;
+    let y1 = (rect.y + rect.h).ceil() as i32 + 1;
+    for py in y0..y1 {
+        for px in x0..x1 {
+            let (sx, sy) = (px as f32 + 0.5, py as f32 + 0.5);
+            let mut cov = round_rect_coverage(sx, sy, rect, radii);
+            if cov <= 0.0 {
+                continue;
+            }
+            if let Some(clip) = clip {
+                cov *= clip.coverage(sx, sy);
+                if cov <= 0.0 {
+                    continue;
+                }
+            }
+            // Angle clockwise from straight up (CSS conic convention).
+            let deg = (sx - cx).atan2(cy - sy).to_degrees();
+            let frac = (((deg - start) % 360.0) + 360.0) % 360.0 / 360.0;
+            let c = gradient_color_at(&stops, frac);
+            canvas.blend(px, py, c.0, c.1, c.2, c.3 * cov);
+        }
+    }
+}
+
+/// Fill a rounded rect with a linear gradient (clipped). Repeating gradients are
+/// clamped to a single pass.
 fn fill_linear_gradient(
     canvas: &mut Canvas,
     rect: RectF,
@@ -1279,6 +1354,9 @@ fn paint_element(node: NodeId, ctx: &mut Ctx<'_>, canvas: &mut Canvas) {
                 }
                 Gradient::Radial(rg) | Gradient::RepeatingRadial(rg) => {
                     fill_radial_gradient(canvas, rect, radii, rg, clip.as_ref());
+                }
+                Gradient::Conic(cg) | Gradient::RepeatingConic(cg) => {
+                    fill_conic_gradient(canvas, rect, radii, cg, clip.as_ref());
                 }
                 _ => {}
             }
