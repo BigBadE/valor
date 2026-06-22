@@ -1,0 +1,20 @@
+[package]
+name = "valor"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "valor"
+path = "src/main.rs"
+
+[dependencies]
+rewrite_core = { path = "../core" }
+rewrite_css = { path = "../css" }
+rewrite_html = { path = "../html" }
+rewrite_page = { path = "../page" }
+rewrite_paint = { path = "../paint" }
+rewrite_renderer = { path = "../renderer" }
+futures = "0.3"
+
+[lints]
+workspace = true

@@ -8,12 +8,14 @@ members = [
     "crates/html",
     "crates/macros",
     "crates/page",
+    "crates/paint",
     "crates/renderer",
     "crates/layout",
     "crates/layout/crates/util",
     "crates/text",
     "crates/js",
     "crates/net",
+    "crates/valor",
 ]
 
 exclude = [
