@@ -141,6 +141,8 @@ pub fn classify(prop_id: &PropertyId<'static>) -> Option<PropertyGroup> {
         | PropertyId::AlignItems(..)
         | PropertyId::AlignSelf(..)
         | PropertyId::AlignContent(..)
+        | PropertyId::JustifyItems
+        | PropertyId::JustifySelf
         | PropertyId::Order(..)
         | PropertyId::GridTemplateColumns
         | PropertyId::GridTemplateRows

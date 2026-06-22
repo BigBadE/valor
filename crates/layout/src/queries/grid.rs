@@ -22,7 +22,9 @@
 use std::collections::HashMap;
 
 use lightningcss::properties::Property;
-use lightningcss::properties::align::GapValue;
+use lightningcss::properties::align::{
+    AlignItems, AlignSelf, GapValue, JustifyItems, JustifySelf, SelfPosition,
+};
 use lightningcss::properties::grid::{
     GridLine, RepeatCount, TrackBreadth, TrackListItem, TrackSize, TrackSizing,
 };
@@ -34,6 +36,87 @@ use rewrite_core::{
 };
 
 use super::DisplayType;
+
+// ===========================================================================
+// Item alignment (justify-self/items on the inline axis, align-self/items on
+// the block axis). Default is `stretch`; `start`/`end`/`center` size the item
+// to its content and position it within its grid area.
+// ===========================================================================
+
+/// Resolved alignment of an item within its grid area on one axis.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Align {
+    Stretch,
+    Start,
+    Center,
+    End,
+}
+
+/// Map a `<self-position>` keyword to an [`Align`] (LTR; `self-*`/`flex-*` fold
+/// to the physical start/end, baseline approximated as start by the caller).
+fn self_position_align(p: SelfPosition) -> Align {
+    match p {
+        SelfPosition::Center => Align::Center,
+        SelfPosition::End | SelfPosition::SelfEnd | SelfPosition::FlexEnd => Align::End,
+        SelfPosition::Start | SelfPosition::SelfStart | SelfPosition::FlexStart => Align::Start,
+    }
+}
+
+/// The item-level alignment (`justify-self` on the inline axis, `align-self` on
+/// the block axis), or `None` for `auto`/`normal` (defer to the container).
+fn self_align(item: &dyn StylerAccess, axis: Axis) -> Option<Align> {
+    match axis {
+        Axis::Horizontal => match item.get_css_property(&PropertyId::JustifySelf) {
+            Some(Property::JustifySelf(JustifySelf::Stretch)) => Some(Align::Stretch),
+            Some(Property::JustifySelf(JustifySelf::SelfPosition { value, .. })) => {
+                Some(self_position_align(value))
+            }
+            Some(Property::JustifySelf(JustifySelf::Left { .. })) => Some(Align::Start),
+            Some(Property::JustifySelf(JustifySelf::Right { .. })) => Some(Align::End),
+            _ => None,
+        },
+        Axis::Vertical => {
+            match item.get_css_property(&PropertyId::AlignSelf(VendorPrefix::None)) {
+                Some(Property::AlignSelf(AlignSelf::Stretch, _)) => Some(Align::Stretch),
+                Some(Property::AlignSelf(AlignSelf::SelfPosition { value, .. }, _)) => {
+                    Some(self_position_align(value))
+                }
+                _ => None,
+            }
+        }
+    }
+}
+
+/// The container-level alignment (`justify-items` / `align-items`); defaults to
+/// `stretch` (grid's initial behavior for `normal`).
+fn items_align(container: &dyn StylerAccess, axis: Axis) -> Align {
+    match axis {
+        Axis::Horizontal => match container.get_css_property(&PropertyId::JustifyItems) {
+            Some(Property::JustifyItems(JustifyItems::Stretch)) => Align::Stretch,
+            Some(Property::JustifyItems(JustifyItems::SelfPosition { value, .. })) => {
+                self_position_align(value)
+            }
+            Some(Property::JustifyItems(JustifyItems::Left { .. })) => Align::Start,
+            Some(Property::JustifyItems(JustifyItems::Right { .. })) => Align::End,
+            _ => Align::Stretch,
+        },
+        Axis::Vertical => match container.get_css_property(&PropertyId::AlignItems(VendorPrefix::None)) {
+            Some(Property::AlignItems(AlignItems::Stretch, _)) => Align::Stretch,
+            Some(Property::AlignItems(AlignItems::SelfPosition { value, .. }, _)) => {
+                self_position_align(value)
+            }
+            _ => Align::Stretch,
+        },
+    }
+}
+
+/// The effective alignment of an item on an axis: its own `*-self` if set,
+/// otherwise the container's `*-items` (default `stretch`).
+fn resolved_align(item: &dyn StylerAccess, container: &dyn StylerAccess, axis: Axis) -> Align {
+    self_align(item, axis).unwrap_or_else(|| items_align(container, axis))
+}
+
+use lightningcss::vendor_prefix::VendorPrefix;
 
 /// Resolve callback type matching `ComputeFn` / batch resolve.
 type ResolveFn<'a> =
@@ -580,11 +663,69 @@ fn row_sizes(plan: &GridPlan, container: &dyn StylerAccess, resolve: &mut Resolv
     } else {
         HashMap::new()
     };
-    // No definite container height to flex against: size rows from their defs
-    // (fixed/auto), flexing only if a definite height were available (skipped).
-    size_tracks(&plan.row_defs, plan.n_rows, Subpixel::ZERO, gap, |i| {
-        pref.get(&i).copied().unwrap_or(Subpixel::ZERO)
-    })
+    // Size rows from their defs (fixed/auto/percent) against any definite
+    // container height (so percentage rows resolve and `fr` rows flex).
+    let definite_h = definite_content_height(container, resolve);
+    let mut sizes = size_tracks(
+        &plan.row_defs,
+        plan.n_rows,
+        definite_h.unwrap_or(Subpixel::ZERO),
+        gap,
+        |i| pref.get(&i).copied().unwrap_or(Subpixel::ZERO),
+    );
+
+    // align-content: stretch (the grid default for `normal`) grows the rows to
+    // fill a definite container height, distributing the leftover equally. This
+    // is what lets `align-items`/`align-self` center an item in the full height.
+    if let Some(content_h) = definite_h
+        && align_content_stretches(container)
+        && plan.n_rows > 0
+    {
+        let total_gap = gap * Subpixel::raw((plan.n_rows as i32 - 1).max(0));
+        let used = sizes.iter().fold(Subpixel::ZERO, |a, b| a + *b) + total_gap;
+        let leftover = content_h - used;
+        if leftover > Subpixel::ZERO {
+            let per = leftover / Subpixel::raw(plan.n_rows as i32);
+            let mut distributed = Subpixel::ZERO;
+            for s in sizes.iter_mut() {
+                *s += per;
+                distributed += per;
+            }
+            // Hand any rounding remainder to the first row so rows fill exactly.
+            if let Some(first) = sizes.first_mut() {
+                *first += leftover - distributed;
+            }
+        }
+    }
+    sizes
+}
+
+/// The container's definite content height (border-box minus vertical padding
+/// and border), or `None` when `height` is `auto`. Reading it requires an
+/// explicit height — for `auto` the height derives from the rows, so consulting
+/// it here would be circular.
+fn definite_content_height(container: &dyn StylerAccess, resolve: &mut ResolveFn<'_>) -> Option<Subpixel> {
+    let prop = container.get_css_property(&PropertyId::Height)?;
+    if super::size::is_auto_size(&prop) {
+        return None;
+    }
+    super::size::content_size_query(container, Axis::Vertical)
+        .and_then(|f| resolve(f, container.node_id(), container))
+}
+
+/// Whether `align-content` stretches the rows: true for `normal` (grid's
+/// default) and explicit `stretch`, false for any positional/distribution value.
+fn align_content_stretches(container: &dyn StylerAccess) -> bool {
+    use lightningcss::properties::align::{AlignContent, ContentDistribution};
+    match container.get_css_property(&PropertyId::AlignContent(VendorPrefix::None)) {
+        None => true,
+        Some(Property::AlignContent(AlignContent::Normal, _)) => true,
+        Some(Property::AlignContent(
+            AlignContent::ContentDistribution(ContentDistribution::Stretch),
+            _,
+        )) => true,
+        _ => false,
+    }
 }
 
 /// For each track index, the max content contribution of items that occupy that
@@ -662,7 +803,8 @@ fn grid_item_height_batch(
     Some(area_extents(&plan, &sizes, gap, false))
 }
 
-/// Local x of each item = its start column's offset within the content box.
+/// Local x of each item = its start column's offset plus the inline-axis
+/// alignment offset (`justify-*`) of the item within its grid area.
 fn grid_item_x_batch(
     _node: NodeId,
     styler: &dyn StylerAccess,
@@ -677,15 +819,12 @@ fn grid_item_x_batch(
         container_content_width(container.as_ref(), resolve).to_f32(),
     ));
     let starts = track_starts(&sizes, gap);
-    Some(
-        plan.items
-            .iter()
-            .map(|it| (it.node, starts.get(it.col).copied().unwrap_or(Subpixel::ZERO)))
-            .collect(),
-    )
+    let areas = area_extents(&plan, &sizes, gap, true);
+    Some(aligned_offsets(&plan, container.as_ref(), resolve, Axis::Horizontal, &starts, &areas, |it| it.col))
 }
 
-/// Local y of each item = its start row's offset within the content box.
+/// Local y of each item = its start row's offset plus the block-axis alignment
+/// offset (`align-*`) of the item within its grid area.
 fn grid_item_y_batch(
     _node: NodeId,
     styler: &dyn StylerAccess,
@@ -697,12 +836,50 @@ fn grid_item_y_batch(
     let content_w = container_content_width(container.as_ref(), resolve);
     let gap = Subpixel::from_f32(axis_gap(container.as_ref(), Axis::Vertical, content_w.to_f32()));
     let starts = track_starts(&sizes, gap);
-    Some(
-        plan.items
-            .iter()
-            .map(|it| (it.node, starts.get(it.row).copied().unwrap_or(Subpixel::ZERO)))
-            .collect(),
-    )
+    let areas = area_extents(&plan, &sizes, gap, false);
+    Some(aligned_offsets(&plan, container.as_ref(), resolve, Axis::Vertical, &starts, &areas, |it| it.row))
+}
+
+/// Track-start offset of each item plus its in-area alignment shift. `areas` is
+/// the per-item area extent on this axis (`(node, extent)` pairs); `track_of`
+/// selects the item's start column or row. For `stretch` the item fills the
+/// area (shift 0); otherwise it is sized to content and shifted to start / end /
+/// center within the area's slack.
+fn aligned_offsets(
+    plan: &GridPlan,
+    container: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+    axis: Axis,
+    starts: &[Subpixel],
+    areas: &[(NodeId, Subpixel)],
+    track_of: impl Fn(&Placed) -> usize,
+) -> Vec<(NodeId, Subpixel)> {
+    plan.items
+        .iter()
+        .zip(areas)
+        .map(|(it, (_, area))| {
+            let track_start = starts.get(track_of(it)).copied().unwrap_or(Subpixel::ZERO);
+            let align = node_styler(container, it.node)
+                .map(|item| resolved_align(item.as_ref(), container, axis))
+                .unwrap_or(Align::Stretch);
+            if align == Align::Stretch {
+                return (it.node, track_start);
+            }
+            let item_size = node_styler(container, it.node)
+                .and_then(|item| {
+                    super::size::size_query(item.as_ref(), axis)
+                        .and_then(|f| resolve(f, it.node, item.as_ref()))
+                })
+                .unwrap_or(*area);
+            let slack = (*area - item_size).max(Subpixel::ZERO);
+            let shift = match align {
+                Align::End => slack,
+                Align::Center => slack / Subpixel::raw(2),
+                _ => Subpixel::ZERO,
+            };
+            (it.node, track_start + shift)
+        })
+        .collect()
 }
 
 /// Per-item area extent (width or height) = Σ spanned track sizes + interior gaps.
@@ -789,6 +966,12 @@ fn grid_item_width_resolved(
     {
         return resolve(css_val!(Width), node, styler);
     }
+    // `justify-self`/`justify-items` other than `stretch` size the item to its
+    // content (shrink-to-fit) rather than filling its grid area.
+    let container = container_of(styler);
+    if resolved_align(styler, container.as_ref(), Axis::Horizontal) != Align::Stretch {
+        return Some(item_pref_width(styler, resolve));
+    }
     resolve(&GRID_ITEM_WIDTH, node, styler)
 }
 
@@ -801,6 +984,12 @@ fn grid_item_height_resolved(
         && !super::size::is_auto_size(&prop)
     {
         return resolve(css_val!(Height), node, styler);
+    }
+    // `align-self`/`align-items` other than `stretch` size the item to its
+    // content height rather than filling its grid area.
+    let container = container_of(styler);
+    if resolved_align(styler, container.as_ref(), Axis::Vertical) != Align::Stretch {
+        return Some(item_pref_height(styler, resolve));
     }
     resolve(&GRID_ITEM_HEIGHT, node, styler)
 }
