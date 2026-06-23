@@ -351,6 +351,24 @@ fn main() {
                 Some(LProp::Top(t)) => format!("{t:?}"),
                 _ => "auto".to_string(),
             };
+            let fb = match page.db.get_property(
+                node,
+                &LId::FlexBasis(lightningcss::vendor_prefix::VendorPrefix::None),
+            ) {
+                Some(LProp::FlexBasis(b, _)) => format!("{b:?}"),
+                _ => "auto".to_string(),
+            };
+            let fs = match page.db.get_property(
+                node,
+                &LId::FlexShrink(lightningcss::vendor_prefix::VendorPrefix::None),
+            ) {
+                Some(LProp::FlexShrink(s, _)) => format!("{s}"),
+                _ => "1".to_string(),
+            };
+            let mw = match page.db.get_property(node, &LId::MinWidth) {
+                Some(LProp::MinWidth(m)) => format!("{m:?}"),
+                _ => "auto".to_string(),
+            };
             let ml = match page.db.get_property(node, &LId::MarginLeft) {
                 Some(LProp::MarginLeft(m)) => format!("{m:?}"),
                 _ => "0".to_string(),
@@ -361,7 +379,7 @@ fn main() {
             };
             let parent = page.tree.parent(node).map_or(0, |p| p.0);
             eprintln!(
-                "n{n} p{parent} <{tag}{}> x={} y={} w={} h={} pos={pos} disp={disp} top={top} left={left} ml={ml} wid={wid} xf={xf}",
+                "n{n} p{parent} <{tag}{}> x={} y={} w={} h={} pos={pos} disp={disp} top={top} left={left} ml={ml} wid={wid} fb={fb} fs={fs} mw={mw} xf={xf}",
                 if id.is_empty() {
                     String::new()
                 } else {
