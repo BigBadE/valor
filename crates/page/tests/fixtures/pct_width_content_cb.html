@@ -1,0 +1,23 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Percentage width against a content-sized containing block</title>
+    </head>
+    <body style="margin: 0">
+        <!-- #inner is `width:100%`. Its containing block is <section>, a
+             content-sized (shrink-to-fit) flex item with `width:auto`. The
+             percentage must resolve against the section's USED content width
+             (the width of its text), NOT the viewport. Regression: a content-
+             sized containing block has CSS `width:auto`, so the percentage path
+             read no width and fell back to the viewport — over-sizing #inner to
+             the full 800px viewport instead of the section's content width. -->
+        <div style="display: flex; flex-direction: column; align-items: center; width: 800px">
+            <section>
+                <div id="inner" style="width: 100%; height: 20px">
+                    <p style="margin: 0">content sized text</p>
+                </div>
+            </section>
+        </div>
+    </body>
+</html>

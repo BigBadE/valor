@@ -233,6 +233,19 @@ fn size_query_unclamped(styler: &dyn StylerAccess, axis: Axis) -> Option<&'stati
         if let Some(prop) = styler.get_css_property(&explicit_prop)
             && !is_auto_size(&prop)
         {
+            // A percentage width resolves against the containing block's USED
+            // content width — computed here by the layout resolver — NOT its raw
+            // CSS `width`. A content-sized containing block (flex item,
+            // inline-block, float, shrink-to-fit, or any auto-width nested block)
+            // has CSS `width:auto`, so the css-layer percentage path had no width
+            // to read and fell back to the viewport. That over-sized every
+            // `width:100%` child of a content-sized box (the GitHub hero, and the
+            // whole class). Routing through `content_size_query(cb)` gives the
+            // box's actual laid-out width. Height percentages keep the css path
+            // (they correctly yield to `auto` when the cb height is indefinite).
+            if axis == Axis::Horizontal && percentage_size_fraction(&prop).is_some() {
+                return Some(compute!(pct_used_width));
+            }
             // Handle keyword sizes (min-content, max-content) which cannot
             // be resolved to a numeric value by css_val!.
             if let Some(keyword_formula) = keyword_size_formula(prop, styler, axis) {
@@ -486,6 +499,51 @@ fn keyword_size_formula(
         }
         _ => None,
     }
+}
+
+/// If the size is a percentage (`width: 50%`), return the fraction (`0.5`).
+/// `None` for lengths, keywords, and `auto`.
+fn percentage_size_fraction(prop: &lightningcss::properties::Property<'static>) -> Option<f32> {
+    use lightningcss::properties::Property::{Height, Width};
+    use lightningcss::properties::size::Size;
+    use lightningcss::values::percentage::DimensionPercentage;
+    let size = match prop {
+        Width(s) | Height(s) => s,
+        _ => return None,
+    };
+    match size {
+        Size::LengthPercentage(DimensionPercentage::Percentage(p)) => Some(p.0),
+        _ => None,
+    }
+}
+
+/// Used border-box width for a `width: <pct>%` element, resolving the percentage
+/// against the containing block's USED content width (from the layout resolver),
+/// not its raw CSS width. With the default `content-box` sizing the percentage is
+/// the content-box width, so padding + border are added; with `border-box` the
+/// percentage IS the border box. See the call site for why the viewport fallback
+/// the css layer used was wrong for content-sized containing blocks.
+fn pct_used_width(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
+    let pct = styler
+        .get_css_property(&PropertyId::Width)
+        .as_ref()
+        .and_then(percentage_size_fraction)?;
+    let cb = styler.related(SingleRelationship::BlockContainer);
+    let cb_width = content_size_query(cb.as_ref(), Axis::Horizontal)
+        .and_then(|f| resolve(f, cb.node_id(), cb.as_ref()))
+        .unwrap_or(Subpixel::ZERO);
+    let mut w = Subpixel::from_f32(cb_width.to_f32() * pct);
+    if !is_border_box(styler) {
+        w = w + resolve(css_prop!(PaddingLeft), node, styler).unwrap_or(Subpixel::ZERO)
+            + resolve(css_prop!(PaddingRight), node, styler).unwrap_or(Subpixel::ZERO)
+            + resolve(css_prop!(BorderLeftWidth), node, styler).unwrap_or(Subpixel::ZERO)
+            + resolve(css_prop!(BorderRightWidth), node, styler).unwrap_or(Subpixel::ZERO);
+    }
+    Some(w)
 }
 
 /// Whether an explicit `width`/`height` value is `auto` — not a definite size,
