@@ -1,0 +1,28 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Nested flex item min-content shrink</title>
+    </head>
+    <body style="margin: 0">
+        <!-- A nested flex container that is itself a flex item: its min-content
+             is the SUM of its items' min-content contributions, so it shrinks to
+             fit. An auto-width child contributes its content min-content (it
+             shrinks); a definite-width child contributes its width (it does not).
+             Regression: a nowrap flex container reported min-content == max-content,
+             so as a flex item it never shrank. -->
+        <div style="display: flex; width: 300px">
+            <div id="outer" style="display: flex">
+                <div id="inner" style="height: 20px">word</div>
+            </div>
+            <div id="sib" style="width: 250px; height: 20px"></div>
+        </div>
+        <!-- A definite-width item does NOT shrink below its width, even when the
+             container is narrower. -->
+        <div style="display: flex; width: 300px">
+            <div id="def" style="display: flex">
+                <div style="width: 600px; height: 20px"></div>
+            </div>
+        </div>
+    </body>
+</html>

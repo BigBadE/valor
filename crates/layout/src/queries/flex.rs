@@ -280,11 +280,13 @@ pub fn flex_min_content_size(
             // min-content contribution.
             aggregate!(Max, OrderedChildren, flex_item_min_content_main_query, axis)
         } else {
-            // Nowrap: all items on one line → sum of flex base sizes.
-            // Uses the same per-item basis query as max-content, because on
-            // a single line the container can't be narrower than the sum of
-            // all items' hypothetical main sizes.
-            flex_container_main_size(flex_direction, axis)
+            // Nowrap: all items on one line → sum of items' MIN-content
+            // contributions (+ gaps). Using base/max-content sizes here (the old
+            // behavior) made a nowrap container report min-content == max-content,
+            // so as a flex item it could never shrink below its content width —
+            // e.g. a nav of menu buttons would overflow its bar instead of
+            // shrinking to fit.
+            flex_container_min_content_main(flex_direction, axis)
         }
     } else if is_wrapping(wrap) {
         flex_container_cross_size_wrap(flex_direction, axis)
@@ -300,14 +302,41 @@ pub fn flex_min_content_size(
     }
 }
 
+/// Whether the item has a definite main size — a `flex-basis` or width/height
+/// resolved to a length/percentage. Such an item does NOT shrink below that
+/// size for intrinsic sizing, so its min-content contribution is the definite
+/// size, not its content's min-content.
+fn has_definite_main_size(styler: &dyn StylerAccess, axis: Axis) -> bool {
+    use lightningcss::properties::Property;
+    use lightningcss::properties::size::Size;
+    if has_explicit_flex_basis(styler) {
+        return true;
+    }
+    let prop = match axis {
+        Axis::Horizontal => PropertyId::Width,
+        Axis::Vertical => PropertyId::Height,
+    };
+    matches!(
+        styler.get_css_property(&prop),
+        Some(
+            Property::Width(Size::LengthPercentage(_) | Size::FitContentFunction(_))
+                | Property::Height(Size::LengthPercentage(_) | Size::FitContentFunction(_))
+        )
+    )
+}
+
 /// Per-item min-content contribution for the main axis.
-/// Returns the item's min-content size plus its padding and border.
+/// A definite main size contributes that size (the item won't shrink below it);
+/// otherwise the item's content min-content plus its padding and border.
 fn flex_item_min_content_main_query(
     styler: &dyn StylerAccess,
     axis: Axis,
 ) -> Option<&'static Formula> {
     if is_flex_excluded(styler) {
         return None;
+    }
+    if has_definite_main_size(styler, axis) {
+        return flex_item_basis_query(styler, axis);
     }
     Some(match axis {
         Axis::Horizontal => add!(
@@ -1606,6 +1635,52 @@ fn flex_container_main_size(direction: FlexDirection, axis: Axis) -> &'static Fo
             )
         ),
         _ => unreachable!("flex_container_main_size called on cross axis"),
+    }
+}
+
+/// Nowrap main-axis MIN-content size: sum of items' min-content contributions
+/// plus main-axis gaps. Mirrors [`flex_container_main_size`] but uses each
+/// item's min-content (not its base size), so a single-line flex container can
+/// shrink to its true minimum when it is itself a flex item.
+fn flex_container_min_content_main(direction: FlexDirection, axis: Axis) -> &'static Formula {
+    match (direction, axis) {
+        (FlexDirection::Row | FlexDirection::RowReverse, Axis::Horizontal) => add!(
+            aggregate!(
+                Sum,
+                OrderedChildren,
+                flex_item_min_content_main_query,
+                Axis::Horizontal
+            ),
+            mul!(
+                css_prop!(ColumnGap),
+                max!(
+                    sub!(
+                        aggregate!(Count, OrderedChildren, always_query),
+                        constant!(Subpixel::raw(1))
+                    ),
+                    constant!(Subpixel::ZERO)
+                )
+            )
+        ),
+        (FlexDirection::Column | FlexDirection::ColumnReverse, Axis::Vertical) => add!(
+            aggregate!(
+                Sum,
+                OrderedChildren,
+                flex_item_min_content_main_query,
+                Axis::Vertical
+            ),
+            mul!(
+                css_prop!(RowGap),
+                max!(
+                    sub!(
+                        aggregate!(Count, OrderedChildren, always_query),
+                        constant!(Subpixel::raw(1))
+                    ),
+                    constant!(Subpixel::ZERO)
+                )
+            )
+        ),
+        _ => unreachable!("flex_container_min_content_main called on cross axis"),
     }
 }
 
