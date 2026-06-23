@@ -285,6 +285,10 @@ fn main() {
                 Some(LProp::Left(l)) => format!("{l:?}"),
                 _ => "auto".to_string(),
             };
+            let top = match page.db.get_property(node, &LId::Top) {
+                Some(LProp::Top(t)) => format!("{t:?}"),
+                _ => "auto".to_string(),
+            };
             let ml = match page.db.get_property(node, &LId::MarginLeft) {
                 Some(LProp::MarginLeft(m)) => format!("{m:?}"),
                 _ => "0".to_string(),
@@ -295,7 +299,7 @@ fn main() {
             };
             let parent = page.tree.parent(node).map_or(0, |p| p.0);
             eprintln!(
-                "n{n} p{parent} <{tag}{}> x={} y={} w={} h={} pos={pos} disp={disp} left={left} ml={ml} wid={wid} xf={xf}",
+                "n{n} p{parent} <{tag}{}> x={} y={} w={} h={} pos={pos} disp={disp} top={top} left={left} ml={ml} wid={wid} xf={xf}",
                 if id.is_empty() {
                     String::new()
                 } else {

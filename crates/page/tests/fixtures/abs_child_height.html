@@ -1,0 +1,22 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Absolute child height contribution</title>
+    </head>
+    <body style="margin: 0">
+        <!-- An absolutely-positioned child is out of flow: it must NOT expand its
+             containing block's content height. s1 is 200px tall (its in-flow
+             child), NOT 800px, so s2 stacks at y=200. Regression: the 800px abs
+             child inflated s1 to 800 and pushed s2 down. -->
+        <section id="s1" style="position: relative">
+            <div style="height: 200px">in-flow content</div>
+            <div
+                style="position: absolute; top: 0; left: 0; width: 50px; height: 800px"
+            >
+                abs
+            </div>
+        </section>
+        <section id="s2" style="height: 100px">next</section>
+    </body>
+</html>

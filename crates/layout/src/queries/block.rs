@@ -132,6 +132,12 @@ fn block_child_height_query(styler: &dyn StylerAccess) -> Option<&'static Formul
     if styler.float_side().is_some() {
         return Some(constant!(Subpixel::ZERO));
     }
+    // Absolutely-positioned and fixed children are out of flow too: they don't
+    // contribute to their containing block's content height (CSS 2.2 §10.6.3).
+    // Their own box is still laid out against the containing block.
+    if super::multicol::is_out_of_flow(styler) {
+        return Some(constant!(Subpixel::ZERO));
+    }
     // `display:none` children contribute no height. Returning `None` here (rather
     // than letting the height resolve to None via the child's separately-cached
     // size entry) makes a `display` toggle reflow the container: the
