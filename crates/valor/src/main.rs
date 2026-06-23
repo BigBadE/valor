@@ -113,6 +113,63 @@ fn collect_bg_images(
     store
 }
 
+/// Inject each decoded image's intrinsic dimensions into the style DB as
+/// presentational hints (zero specificity, so author CSS still wins) and
+/// re-resolve layout. Mirrors the `width`/`height`-attribute hints the styler
+/// already applies, but sourced from the *decoded* image — so an attribute-less
+/// `<img style="width:100%">` derives its height from the natural aspect ratio
+/// (CSS Images §5.1) instead of collapsing to 0. Images that already carry a
+/// `width`/`height` attribute are skipped (the styler handled those).
+fn inject_image_intrinsics(
+    tree: &rewrite_html::DomTree,
+    db: &rewrite_core::Database,
+    layout: &Mutex<LayoutState>,
+    images: &rewrite_paint::ImageStore,
+) {
+    use lightningcss::properties::size::{AspectRatio, Size};
+    use lightningcss::values::length::{LengthPercentage, LengthValue};
+    use lightningcss::values::ratio::Ratio;
+    use rewrite_core::Specificity;
+
+    let px = |v: f32| -> Size {
+        Size::LengthPercentage(LengthPercentage::Dimension(LengthValue::Px(v)))
+    };
+
+    let mut guard = layout.lock().expect("lock");
+    let mut any = false;
+    for (&node, img) in images {
+        if tree.node_attribute(node, "width").is_some()
+            || tree.node_attribute(node, "height").is_some()
+        {
+            continue;
+        }
+        let (w, h) = (img.width as f32, img.height as f32);
+        if w <= 0.0 || h <= 0.0 {
+            continue;
+        }
+        // Inject the intrinsic width and the aspect ratio, but NOT a definite
+        // height: the natural height is intrinsic, so it must yield to the ratio
+        // when the width is constrained (`width:100%` → height = width / ratio),
+        // exactly like a real replaced element. An auto-width image still gets
+        // its natural width here, from which the ratio derives the height.
+        let props = [
+            Property::Width(px(w)),
+            Property::AspectRatio(AspectRatio {
+                auto: true,
+                ratio: Some(Ratio(w, h)),
+            }),
+        ];
+        for prop in props {
+            db.set_property(node, prop.clone(), Specificity::ZERO);
+            guard.on_property_change(node, &prop);
+            any = true;
+        }
+    }
+    if any {
+        guard.finalize();
+    }
+}
+
 /// Drives a `LayoutState` from DOM/style broadcasts (mirrors the real renderer
 /// wiring) and finalizes the deferred layout pass when parsing completes.
 struct LayoutCollector {
@@ -238,6 +295,11 @@ fn main() {
             rewrite_paint::ImageStore::new(),
         ),
     };
+
+    // Feed decoded images' intrinsic size into layout, then re-resolve. A plain
+    // `<img>` with no width/height attributes (the responsive pattern: `srcset`
+    // or `width:100%`) otherwise has no height source and collapses to 0.
+    inject_image_intrinsics(&page.tree, &page.db, &collector.layout, &images);
 
     let layout = collector.layout.lock().expect("lock");
 
