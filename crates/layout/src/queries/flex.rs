@@ -1501,14 +1501,24 @@ fn flex_item_cross_content_size(
         Axis::Vertical => PropertyId::Height,
     };
     if let Some(prop) = styler.get_css_property(&size_prop) {
-        if let Some(formula) = flex_cross_percentage_formula(&prop, axis) {
-            return resolve(formula, node, styler);
+        // A PERCENTAGE cross size resolves against the flex container's cross
+        // size — but this very function computes that container size (it is the
+        // per-item aggregate the container sums/maxes). Resolving the percentage
+        // here would depend on the container depending on this item: a cycle the
+        // resolver breaks to 0, collapsing the container to zero (the GitHub hero
+        // `width:100%` grid in a column flex item). Per CSS Sizing §5.1, a
+        // percentage resolving against a content-dependent (indefinite) container
+        // is treated as `auto` for the container's intrinsic size — so fall
+        // through to the item's content-based size, which has no parent
+        // dependency. The percentage is still applied to the item's *final* size
+        // later, once the container cross size is known (`fused_flex_item_cross_*`).
+        if flex_cross_percentage_formula(&prop, axis).is_none() {
+            let css = match axis {
+                Axis::Horizontal => css_val!(Width),
+                Axis::Vertical => css_val!(Height),
+            };
+            return resolve(css, node, styler);
         }
-        let css = match axis {
-            Axis::Horizontal => css_val!(Width),
-            Axis::Vertical => css_val!(Height),
-        };
-        return resolve(css, node, styler);
     }
     content_based_size(styler, axis).and_then(|f| resolve(f, node, styler))
 }

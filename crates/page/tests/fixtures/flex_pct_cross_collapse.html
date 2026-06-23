@@ -1,0 +1,28 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Percentage cross-size flex item must not collapse its container</title>
+    </head>
+    <body style="margin: 0">
+        <!-- #section is a column flex item; its child #inner has `width:100%`,
+             which is the CROSS axis of the column. The percentage resolves
+             against #section's cross size — but #section's cross size is the
+             aggregate of its items' content, i.e. it depends on #inner. Treating
+             the percentage as `auto` for #section's intrinsic cross size breaks
+             the cycle: #section sizes to #inner's content (the 300px cell), and
+             #inner then fills it. Regression: the percentage was resolved against
+             the container being sized, a cycle the resolver broke to 0 —
+             collapsing #section, #inner and the cell to width 0 (the GitHub hero
+             `width:100%` grid in a fixed flex bar). A fixed-width cell keeps the
+             content width exact, isolating the sizing logic from subpixel font
+             rounding. -->
+        <div style="display: flex; justify-content: center; width: 800px">
+            <section id="section" style="display: flex; flex-direction: column; align-items: center">
+                <div id="inner" style="display: flex; width: 100%">
+                    <div id="cell" style="width: 300px; height: 40px"></div>
+                </div>
+            </section>
+        </div>
+    </body>
+</html>

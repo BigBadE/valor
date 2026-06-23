@@ -316,6 +316,30 @@ fn main() {
     }
     let img_h = doc_bottom.min(env_u32("VALOR_MAX_H", 8000));
 
+    // `VALOR_DUMP_NODE=1574,1575` prints every computed CSS property on the given
+    // node ids — ground truth for diagnosing a collapsed box on a real page.
+    if let Ok(ids) = std::env::var("VALOR_DUMP_NODE") {
+        use lightningcss::printer::PrinterOptions;
+        use lightningcss::traits::ToCss as _;
+        for id_str in ids.split(',') {
+            let Ok(id) = id_str.trim().parse::<u32>() else {
+                continue;
+            };
+            let node = NodeId(id);
+            eprintln!("=== n{id} properties ===");
+            let mut pids = page.db.property_ids(node);
+            pids.sort_by_key(|p| format!("{p:?}"));
+            for pid in pids {
+                if let Some(prop) = page.db.get_property(node, &pid) {
+                    let css = prop
+                        .value_to_css_string(PrinterOptions::default())
+                        .unwrap_or_else(|_| format!("{prop:?}"));
+                    eprintln!("  {pid:?} = {css}");
+                }
+            }
+        }
+    }
+
     // `VALOR_DUMP=1` prints each element's tag/id and laid-out box — a quick way
     // to spot collapsed/mispositioned boxes on real pages.
     if std::env::var("VALOR_DUMP").is_ok() {
