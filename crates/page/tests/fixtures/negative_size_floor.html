@@ -1,0 +1,14 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Used size floored at zero</title>
+    </head>
+    <body style="margin: 0">
+        <!-- Margins exceeding the available width must collapse the used width to
+             0, never a negative value. -->
+        <div style="width: 100px">
+            <div style="margin-left: 200px; height: 20px"></div>
+        </div>
+    </body>
+</html>

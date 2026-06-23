@@ -86,7 +86,9 @@ fn fused_block_width(
         .unwrap_or(Subpixel::ZERO);
     let ml = resolve(css_prop!(MarginLeft), node, styler).unwrap_or(Subpixel::ZERO);
     let mr = resolve(css_prop!(MarginRight), node, styler).unwrap_or(Subpixel::ZERO);
-    Some(avail - ml - mr)
+    // Used widths are never negative: when margins exceed the available space the
+    // border-box collapses to 0, not a negative width (CSS 2.2 §10.3.3).
+    Some((avail - ml - mr).max(Subpixel::ZERO))
 }
 
 /// Per-child main-axis size query for inline line-breaking.
@@ -746,6 +748,9 @@ fn fused_block_height(
         height = height.max(contain);
     }
 
+    // Content height is never negative (margin-collapse subtraction can drive
+    // the running total below zero on degenerate content).
+    height = height.max(Subpixel::ZERO);
     let pt = resolve(css_prop!(PaddingTop), node, styler).unwrap_or(Subpixel::ZERO);
     let pb = resolve(css_prop!(PaddingBottom), node, styler).unwrap_or(Subpixel::ZERO);
     let bt = resolve(css_prop!(BorderTopWidth), node, styler).unwrap_or(Subpixel::ZERO);

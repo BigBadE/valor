@@ -128,11 +128,21 @@ impl LayoutState {
         // revision (reusing it when unchanged, recomputing only what a prior
         // mutation actually moved). Re-selecting the formula here (size_query/
         // offset_query) also picks up display/position changes for free.
+        // Used width/height are never negative (CSS sizes have a 0 floor); a
+        // formula can underflow to a small negative via box-model subtraction
+        // (e.g. percentage size against a collapsed parent). Clamp the committed
+        // box so nothing paints or serializes a negative rect.
         if let Some(formula) = size_query(&query_ctx, Axis::Horizontal) {
-            result.width = self.ctx.resolve(formula, node, &query_ctx);
+            result.width = self
+                .ctx
+                .resolve(formula, node, &query_ctx)
+                .map(|w| w.max(Subpixel::ZERO));
         }
         if let Some(formula) = size_query(&query_ctx, Axis::Vertical) {
-            result.height = self.ctx.resolve(formula, node, &query_ctx);
+            result.height = self
+                .ctx
+                .resolve(formula, node, &query_ctx)
+                .map(|h| h.max(Subpixel::ZERO));
         }
         if let Some(formula) = offset_query(&query_ctx, Axis::Horizontal) {
             result.x = self.ctx.resolve(formula, node, &query_ctx);
