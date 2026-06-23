@@ -320,7 +320,6 @@ fn main() {
     // node ids — ground truth for diagnosing a collapsed box on a real page.
     if let Ok(ids) = std::env::var("VALOR_DUMP_NODE") {
         use lightningcss::printer::PrinterOptions;
-        use lightningcss::traits::ToCss as _;
         for id_str in ids.split(',') {
             let Ok(id) = id_str.trim().parse::<u32>() else {
                 continue;

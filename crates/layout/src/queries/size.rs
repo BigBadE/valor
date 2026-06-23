@@ -297,10 +297,20 @@ fn size_query_unclamped(styler: &dyn StylerAccess, axis: Axis) -> Option<&'stati
     // width and an `aspect-ratio`, the height is derived (height = width /
     // ratio). Without this, the common responsive-image pattern
     // (`width: 100%; aspect-ratio: …`, no height attr) collapses to 0 height and
-    // produces no box. Width-from-height (auto width + explicit height) is the
-    // rarer case and left to content sizing.
+    // produces no box.
     if axis == Axis::Vertical && !is_inline && !is_table_internal {
         if let Some(formula) = aspect_ratio_height(styler) {
+            return Some(formula);
+        }
+    }
+
+    // The symmetric case: auto width + a DEFINITE height + an `aspect-ratio`
+    // derives the width (`width = height × ratio.w / ratio.h`) — e.g. an icon
+    // `<svg viewBox="0 0 16 16">` sized by CSS `height:16px` is 16px wide. Gated
+    // on a definite height so it never cycles with height-from-width above (only
+    // the definite axis drives the auto one).
+    if axis == Axis::Horizontal && !is_inline && !is_table_internal {
+        if let Some(formula) = aspect_ratio_width(styler) {
             return Some(formula);
         }
     }
@@ -583,6 +593,45 @@ fn fused_aspect_ratio_height(
     }
     let width = size_query(styler, Axis::Horizontal).and_then(|f| resolve(f, node, styler))?;
     Some(Subpixel::from_f32(width.to_f32() * ratio.1 / ratio.0))
+}
+
+/// If `aspect-ratio` specifies a ratio AND the element has a definite (explicit
+/// length/percentage) height, return a formula deriving the width from the
+/// height (`width = height × ratio.w / ratio.h`). The definite-height gate keeps
+/// this acyclic with [`aspect_ratio_height`]: only a definite axis drives the
+/// auto one, so a both-auto box never makes width depend on height-depend-on-width.
+fn aspect_ratio_width(styler: &dyn StylerAccess) -> Option<&'static Formula> {
+    use lightningcss::properties::Property;
+    use lightningcss::properties::size::Size;
+    let has_ratio = matches!(
+        styler.get_css_property(&PropertyId::AspectRatio),
+        Some(Property::AspectRatio(ar)) if ar.ratio.is_some()
+    );
+    let height_definite = matches!(
+        styler.get_css_property(&PropertyId::Height),
+        Some(Property::Height(Size::LengthPercentage(_)))
+    );
+    if has_ratio && height_definite {
+        Some(compute!(fused_aspect_ratio_width))
+    } else {
+        None
+    }
+}
+
+fn fused_aspect_ratio_width(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
+    let ratio = match styler.get_css_property(&PropertyId::AspectRatio) {
+        Some(lightningcss::properties::Property::AspectRatio(ar)) => ar.ratio?,
+        _ => return None,
+    };
+    if ratio.0 <= 0.0 || ratio.1 <= 0.0 {
+        return None;
+    }
+    let height = size_query(styler, Axis::Vertical).and_then(|f| resolve(f, node, styler))?;
+    Some(Subpixel::from_f32(height.to_f32() * ratio.0 / ratio.1))
 }
 
 /// Margin-box size = border-box size + margins.

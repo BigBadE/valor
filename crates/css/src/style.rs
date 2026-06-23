@@ -728,33 +728,69 @@ impl Styler {
                 }
             }
         }
-        // Implicit aspect-ratio from BOTH dimension attributes (CSS Images §5.1):
-        // a replaced element with `width`+`height` attrs has ratio width/height,
-        // which lets `height:auto` (or `width:auto`) derive the missing side —
-        // the ubiquitous responsive-image pattern. Specificity ZERO so an author
-        // `aspect-ratio` wins.
-        if has[0] && has[1] && dims[0] > 0.0 && dims[1] > 0.0 {
-            use lightningcss::properties::size::AspectRatio;
-            use lightningcss::values::ratio::Ratio;
-            let ratio = Property::AspectRatio(AspectRatio {
-                auto: true,
-                ratio: Some(Ratio(dims[0], dims[1])),
-            });
-            self.db.set_property(node_id, ratio, Specificity::ZERO);
+        use lightningcss::properties::size::AspectRatio;
+        use lightningcss::values::ratio::Ratio;
+
+        // `<svg>` is a replaced element whose intrinsic ASPECT RATIO can come from
+        // its `viewBox` (`min-x min-y width height`) even when no `width`/`height`
+        // attribute is set — the ubiquitous icon pattern `<svg viewBox=… >` sized
+        // by CSS `height`. Parse it so a single definite dimension derives the
+        // other (and a fully-auto svg gets a ratio for the layout's aspect path).
+        let view_box: Option<(f32, f32)> = if tag == "svg" {
+            self.tree.node_attribute(node_id, "viewBox").and_then(|vb| {
+                let nums: Vec<f32> = vb.split([' ', ',']).filter(|s| !s.is_empty())
+                    .filter_map(|s| s.parse::<f32>().ok())
+                    .collect();
+                match nums.as_slice() {
+                    [_, _, w, h] if *w > 0.0 && *h > 0.0 => Some((*w, *h)),
+                    _ => None,
+                }
+            })
+        } else {
+            None
+        };
+
+        // Implicit aspect-ratio (CSS Images §5.1): from BOTH dimension attributes
+        // (ratio width/height) — the responsive-image pattern — else, for `<svg>`,
+        // from the `viewBox`. Specificity ZERO so an author `aspect-ratio` wins.
+        let ratio = if has[0] && has[1] && dims[0] > 0.0 && dims[1] > 0.0 {
+            Some((dims[0], dims[1]))
+        } else {
+            view_box
+        };
+        if let Some((rw, rh)) = ratio {
+            self.db.set_property(
+                node_id,
+                Property::AspectRatio(AspectRatio { auto: true, ratio: Some(Ratio(rw, rh)) }),
+                Specificity::ZERO,
+            );
         }
-        // `<svg>` is a replaced element with a spec default intrinsic size of
-        // 300×150 (CSS Images / SVG sizing) when neither attribute nor `viewBox`
-        // gives one — so an icon `<svg>` with no explicit size still gets a box
-        // instead of collapsing. Author CSS (`width:…`) overrides (ZERO spec).
+
         if tag == "svg" {
-            for (i, (attr, fallback)) in [("width", "300"), ("height", "150")]
-                .into_iter()
-                .enumerate()
-            {
-                if !has[i]
-                    && let Some(property) = dimension_property(attr, fallback)
+            // UA default: `svg { overflow: hidden }` (the SVG UA stylesheet).
+            if let Ok(sheet) = StyleSheet::parse("s{overflow:hidden}", ParserOptions::default()) {
+                if let Some(CssRule::Style(rule)) = sheet.rules.0.into_iter().next() {
+                    let props: crate::Properties = rule.declarations.into();
+                    for prop in props.normal {
+                        self.db.set_property(node_id, prop.into_owned(), Specificity::ZERO);
+                    }
+                }
+            }
+            // Spec default intrinsic size 300×150 (CSS Images / SVG sizing) ONLY
+            // when there is no intrinsic ratio: with a `viewBox` (or both attrs)
+            // the ratio lets a definite/auto dimension drive sizing, so forcing a
+            // default would block that derivation (e.g. `height:16` + a 16×16
+            // viewBox must give width 16, not 300).
+            if ratio.is_none() {
+                for (i, (attr, fallback)) in [("width", "300"), ("height", "150")]
+                    .into_iter()
+                    .enumerate()
                 {
-                    self.db.set_property(node_id, property, Specificity::ZERO);
+                    if !has[i]
+                        && let Some(property) = dimension_property(attr, fallback)
+                    {
+                        self.db.set_property(node_id, property, Specificity::ZERO);
+                    }
                 }
             }
         }
