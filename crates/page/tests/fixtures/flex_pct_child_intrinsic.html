@@ -1,0 +1,20 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Flex item with percentage-width child intrinsic size</title>
+    </head>
+    <body style="margin: 0">
+        <!-- An auto-sized flex item whose child is width:100% must size to its
+             content, not resolve the percentage circularly. So #item is the
+             width of its text and #sib keeps its 200px (no shrink needed).
+             Regression: #item inflated (percentage resolved against the
+             still-being-sized container) and #sib was wrongly shrunk. -->
+        <div style="display: flex; width: 600px">
+            <div id="item" style="display: flex">
+                <div style="width: 100%; height: 20px">content text</div>
+            </div>
+            <div id="sib" style="width: 200px; height: 20px"></div>
+        </div>
+    </body>
+</html>

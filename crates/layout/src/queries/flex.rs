@@ -1152,6 +1152,34 @@ fn flex_item_basis_query(styler: &dyn StylerAccess, axis: Axis) -> Option<&'stat
     content_based_size(styler, axis)
 }
 
+/// Per-item flex base size for computing the CONTAINER's intrinsic (max-content)
+/// main size — i.e. when the container itself is auto-sized (indefinite). Unlike
+/// [`flex_item_basis_query`], a percentage main size is treated as content
+/// (max-content), not resolved: the container is indefinite here, so resolving
+/// `width:100%` against it is circular and collapses/inflates the container.
+/// Definite lengths and an explicit length `flex-basis` are still used directly.
+/// The real per-item basis (against the definite container) keeps using
+/// `flex_item_basis_query`.
+fn flex_item_basis_intrinsic_query(
+    styler: &dyn StylerAccess,
+    axis: Axis,
+) -> Option<&'static Formula> {
+    if is_flex_excluded(styler) {
+        return None;
+    }
+    if has_definite_main_size(styler, axis) {
+        return if has_definite_flex_basis(styler) {
+            Some(&FLEX_BASIS)
+        } else {
+            Some(match axis {
+                Axis::Horizontal => css_val!(Width),
+                Axis::Vertical => css_val!(Height),
+            })
+        };
+    }
+    content_based_size(styler, axis)
+}
+
 /// Like `flex_item_basis_query` but returns `Some(ZERO)` for whitespace
 /// text nodes instead of `None`. Used for line-breaking in
 /// `compute_line_assignments` where `None` means "force a line break"
@@ -1631,7 +1659,7 @@ fn flex_container_main_size(direction: FlexDirection, axis: Axis) -> &'static Fo
             aggregate!(
                 Sum,
                 OrderedChildren,
-                flex_item_basis_query,
+                flex_item_basis_intrinsic_query,
                 Axis::Horizontal
             ),
             mul!(
@@ -1646,7 +1674,12 @@ fn flex_container_main_size(direction: FlexDirection, axis: Axis) -> &'static Fo
             )
         ),
         (FlexDirection::Column | FlexDirection::ColumnReverse, Axis::Vertical) => add!(
-            aggregate!(Sum, OrderedChildren, flex_item_basis_query, Axis::Vertical),
+            aggregate!(
+                Sum,
+                OrderedChildren,
+                flex_item_basis_intrinsic_query,
+                Axis::Vertical
+            ),
             mul!(
                 css_prop!(RowGap),
                 max!(
