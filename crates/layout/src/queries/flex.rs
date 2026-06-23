@@ -303,13 +303,20 @@ pub fn flex_min_content_size(
 }
 
 /// Whether the item has a definite main size — a `flex-basis` or width/height
-/// resolved to a length/percentage. Such an item does NOT shrink below that
-/// size for intrinsic sizing, so its min-content contribution is the definite
-/// size, not its content's min-content.
+/// resolved to an absolute LENGTH. Such an item does NOT shrink below that size
+/// for intrinsic sizing, so its min-content contribution is that size.
+///
+/// Percentages (and `calc()` involving them) are NOT definite here: a
+/// percentage resolves against the container's main size, which is itself being
+/// sized from content, so for intrinsic sizing it is treated as `auto` and the
+/// item contributes its content min-content (CSS Sizing §4.1). Counting a
+/// `width: 100%` child as definite resolves it circularly to 0 and collapses the
+/// flex item.
 fn has_definite_main_size(styler: &dyn StylerAccess, axis: Axis) -> bool {
     use lightningcss::properties::Property;
     use lightningcss::properties::size::Size;
-    if has_explicit_flex_basis(styler) {
+    use lightningcss::values::length::LengthPercentage;
+    if has_definite_flex_basis(styler) {
         return true;
     }
     let prop = match axis {
@@ -319,9 +326,26 @@ fn has_definite_main_size(styler: &dyn StylerAccess, axis: Axis) -> bool {
     matches!(
         styler.get_css_property(&prop),
         Some(
-            Property::Width(Size::LengthPercentage(_) | Size::FitContentFunction(_))
-                | Property::Height(Size::LengthPercentage(_) | Size::FitContentFunction(_))
+            Property::Width(
+                Size::LengthPercentage(LengthPercentage::Dimension(_)) | Size::FitContentFunction(_)
+            ) | Property::Height(
+                Size::LengthPercentage(LengthPercentage::Dimension(_)) | Size::FitContentFunction(_)
+            )
         )
+    )
+}
+
+/// Whether `flex-basis` is an absolute length (not `auto`, a percentage, or a
+/// `calc()`) — see [`has_definite_main_size`] for why percentages don't count.
+fn has_definite_flex_basis(styler: &dyn StylerAccess) -> bool {
+    use lightningcss::values::length::LengthPercentageOrAuto;
+    use lightningcss::values::percentage::DimensionPercentage;
+    matches!(
+        styler.get_css_property(&PropertyId::FlexBasis(VendorPrefix::None)),
+        Some(lightningcss::properties::Property::FlexBasis(
+            LengthPercentageOrAuto::LengthPercentage(DimensionPercentage::Dimension(_)),
+            _
+        ))
     )
 }
 
