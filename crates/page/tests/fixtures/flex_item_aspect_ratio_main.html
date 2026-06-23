@@ -1,0 +1,15 @@
+<!doctype html>
+<html>
+  <head><meta charset="utf-8" /></head>
+  <body style="margin: 0">
+    <!-- #item is a row-flex item with an aspect-ratio and a definite cross size
+         (height) but an auto main size (width). Per CSS Flexbox §9.2.3 its flex
+         base size transfers through the ratio: width = height × 270/40 = 270.
+         Regression: an auto-width flex item with a ratio collapsed to 0 (the
+         pattern of every CSS-height-sized inline <svg> icon in a flex row). -->
+    <div style="display: flex">
+      <div id="item" style="aspect-ratio: 270 / 40; height: 40px"></div>
+      <div id="sib" style="width: 100px; height: 40px"></div>
+    </div>
+  </body>
+</html>

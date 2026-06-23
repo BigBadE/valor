@@ -1138,6 +1138,16 @@ fn flex_item_basis_query(styler: &dyn StylerAccess, axis: Axis) -> Option<&'stat
         return Some(&FLEX_BASIS);
     }
 
+    // CSS Flexbox §9.2.3(B): an item with an aspect-ratio and a DEFINITE cross
+    // size but an auto main size has a flex base size transferred through the
+    // ratio (main = cross × ratio). An inline `<svg>` icon sized by CSS `height`
+    // in a row flex (so `width:auto`) gets its width this way instead of
+    // collapsing to 0. Gated on auto main + ratio + definite cross so no other
+    // flex item is affected.
+    if let Some(formula) = flex_aspect_ratio_main(styler, axis) {
+        return Some(formula);
+    }
+
     let size_prop = match axis {
         Axis::Horizontal => PropertyId::Width,
         Axis::Vertical => PropertyId::Height,
@@ -1150,6 +1160,73 @@ fn flex_item_basis_query(styler: &dyn StylerAccess, axis: Axis) -> Option<&'stat
     }
 
     content_based_size(styler, axis)
+}
+
+/// If the item has an aspect-ratio, an auto (or absent) MAIN size, and a definite
+/// cross size, return a formula transferring the cross size through the ratio to
+/// the main size (CSS Flexbox §9.2.3 / CSS Sizing §4). `axis` is the MAIN axis.
+fn flex_aspect_ratio_main(styler: &dyn StylerAccess, axis: Axis) -> Option<&'static Formula> {
+    use lightningcss::properties::size::Size;
+    let (main_id, cross_id) = match axis {
+        Axis::Horizontal => (PropertyId::Width, PropertyId::Height),
+        Axis::Vertical => (PropertyId::Height, PropertyId::Width),
+    };
+    // A definite explicit main size wins via the normal path — only act on auto.
+    if let Some(p) = styler.get_css_property(&main_id) {
+        if !super::size::is_auto_size(&p) {
+            return None;
+        }
+    }
+    let has_ratio = matches!(
+        styler.get_css_property(&PropertyId::AspectRatio),
+        Some(Property::AspectRatio(ar)) if ar.ratio.is_some()
+    );
+    let cross_definite = matches!(
+        styler.get_css_property(&cross_id),
+        Some(Property::Width(Size::LengthPercentage(_)) | Property::Height(Size::LengthPercentage(_)))
+    );
+    if has_ratio && cross_definite {
+        Some(match axis {
+            Axis::Horizontal => compute!(flex_aspect_main_h),
+            Axis::Vertical => compute!(flex_aspect_main_v),
+        })
+    } else {
+        None
+    }
+}
+
+/// Row-main transferred size: `width = height × ratio.w / ratio.h`.
+fn flex_aspect_main_h(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
+    let ratio = match styler.get_css_property(&PropertyId::AspectRatio) {
+        Some(Property::AspectRatio(ar)) => ar.ratio?,
+        _ => return None,
+    };
+    if ratio.0 <= 0.0 || ratio.1 <= 0.0 {
+        return None;
+    }
+    let h = resolve(css_val!(Height), node, styler)?;
+    Some(Subpixel::from_f32(h.to_f32() * ratio.0 / ratio.1))
+}
+
+/// Column-main transferred size: `height = width × ratio.h / ratio.w`.
+fn flex_aspect_main_v(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
+    let ratio = match styler.get_css_property(&PropertyId::AspectRatio) {
+        Some(Property::AspectRatio(ar)) => ar.ratio?,
+        _ => return None,
+    };
+    if ratio.0 <= 0.0 || ratio.1 <= 0.0 {
+        return None;
+    }
+    let w = resolve(css_val!(Width), node, styler)?;
+    Some(Subpixel::from_f32(w.to_f32() * ratio.1 / ratio.0))
 }
 
 /// Per-item flex base size for computing the CONTAINER's intrinsic (max-content)
