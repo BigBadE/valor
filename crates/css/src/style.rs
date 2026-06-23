@@ -704,8 +704,30 @@ impl Styler {
     /// This gives replaced elements an intrinsic box size without an image
     /// decoder. (Written directly to the DB; a later explicit `restyle_subtree`
     /// of the element would drop the hint — acceptable for static content.)
+    /// Apply HTML presentational size hints to a replaced element.
+    ///
+    /// `notify` controls whether each set property is broadcast to subscribers
+    /// (layout). During initial styling the following `finalize` lays everything
+    /// out, so `false` is enough; for the post-JS rescan (`apply_replaced_size_hints_all`)
+    /// the element already has a (wrong, e.g. 0) cached box, so `true` invalidates
+    /// it. Returns whether this node is a replaced element (so callers can skip
+    /// the rest).
     fn apply_dimension_hints(&self, node_id: NodeId) {
-        let NodeData::Element { tag, .. } = &self.tree.nodes[node_id.0 as usize] else {
+        self.apply_dimension_hints_inner(node_id, false);
+    }
+
+    /// Rescan every element and (re)apply replaced-element size hints, notifying
+    /// layout. JS-created `<img>`/`<svg>` set their `width`/`height`/`viewBox`
+    /// *after* the node is styled, so the parse-time hint pass missed them; this
+    /// runs once after JS quiesces. A `finalize` must follow (the caller's).
+    pub fn apply_replaced_size_hints_all(&self) {
+        for n in 0..self.tree.nodes.count() as u32 {
+            self.apply_dimension_hints_inner(NodeId(n), true);
+        }
+    }
+
+    fn apply_dimension_hints_inner(&self, node_id: NodeId, notify: bool) {
+        let Some(NodeData::Element { tag, .. }) = self.tree.nodes.get(node_id.0 as usize) else {
             return;
         };
         let tag = self.tree.interner.resolve(tag);
@@ -715,12 +737,19 @@ impl Styler {
         ) {
             return;
         }
+        // Set a presentational hint at ZERO specificity, optionally broadcasting
+        // the change to layout (see `notify` on the wrapper above).
+        let set = |node: NodeId, prop: Property<'static>| {
+            if self.db.set_property(node, prop.clone(), Specificity::ZERO) && notify {
+                self.subscriptions.notify_property(node, &prop);
+            }
+        };
         let mut has = [false, false];
         let mut dims = [0.0f32, 0.0f32];
         for (i, attr) in ["width", "height"].into_iter().enumerate() {
             if let Some(raw) = self.tree.node_attribute(node_id, attr) {
                 if let Some(property) = dimension_property(attr, &raw) {
-                    self.db.set_property(node_id, property, Specificity::ZERO);
+                    set(node_id, property);
                     has[i] = true;
                 }
                 if let Ok(v) = raw.trim().trim_end_matches("px").parse::<f32>() {
@@ -759,10 +788,9 @@ impl Styler {
             view_box
         };
         if let Some((rw, rh)) = ratio {
-            self.db.set_property(
+            set(
                 node_id,
                 Property::AspectRatio(AspectRatio { auto: true, ratio: Some(Ratio(rw, rh)) }),
-                Specificity::ZERO,
             );
         }
 
@@ -772,7 +800,7 @@ impl Styler {
                 if let Some(CssRule::Style(rule)) = sheet.rules.0.into_iter().next() {
                     let props: crate::Properties = rule.declarations.into();
                     for prop in props.normal {
-                        self.db.set_property(node_id, prop.into_owned(), Specificity::ZERO);
+                        set(node_id, prop.into_owned());
                     }
                 }
             }
@@ -789,7 +817,7 @@ impl Styler {
                     if !has[i]
                         && let Some(property) = dimension_property(attr, fallback)
                     {
-                        self.db.set_property(node_id, property, Specificity::ZERO);
+                        set(node_id, property);
                     }
                 }
             }

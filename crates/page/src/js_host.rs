@@ -287,6 +287,12 @@ pub(super) fn execute_scripts(page: &Page<'_>, scripts: Vec<ScriptSource>, base:
     // lay everything out.
     page.styler.flush_pending_restyles();
     page.styler.flush();
+    // JS-created replaced elements (`<img>`/`<svg>`) set their `width`/`height`/
+    // `viewBox` attributes after the node was styled, so the parse-time
+    // presentational-hint pass missed them (every React-rendered icon rendered
+    // at width 0). Re-apply the hints over the settled tree, notifying layout,
+    // before the finalize below lays them out.
+    page.styler.apply_replaced_size_hints_all();
     page.subscriptions.notify_finalize();
     prof.mark("flush_finalize");
 
