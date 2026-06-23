@@ -292,7 +292,10 @@ fn serialize_style(node_id: NodeId, ctx: &SerCtx<'_>) -> JsonValue {
     );
 
     json!({
-        "display": if display.is_empty() { "block".to_string() } else { display },
+        // The initial value of `display` is `inline` (CSS Display §2): an element
+        // with no cascaded `display` (custom/unknown elements, or tags the UA
+        // sheet omits) is inline in Chrome — matching Valor's own layout default.
+        "display": if display.is_empty() { "inline".to_string() } else { display },
         "boxSizing": if box_sizing.is_empty() { "content-box".to_string() } else { box_sizing },
         "flexBasis": if flex_basis.is_empty() { "auto".to_string() } else { flex_basis },
         "flexGrow": flex_grow,

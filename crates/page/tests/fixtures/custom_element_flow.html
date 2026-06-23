@@ -1,0 +1,18 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <title>Custom element flow</title>
+    </head>
+    <body style="margin: 0">
+        <!-- A custom/unknown element (no UA display rule) defaults to inline but
+             still establishes a position for its children. Regression: children
+             of such elements were pinned to offset 0 instead of inheriting the
+             element's in-flow position after the tall sibling. -->
+        <div style="height: 300px">tall sibling</div>
+        <react-partial>
+            <div style="height: 50px">child of custom element</div>
+        </react-partial>
+        <div style="height: 40px">after</div>
+    </body>
+</html>

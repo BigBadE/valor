@@ -176,7 +176,17 @@ fn fused_static_offset(
     resolve: &mut ResolveFn<'_>,
 ) -> Option<Subpixel> {
     let parent = styler.related(SingleRelationship::Parent);
-    if parent.node_id() == node || parent.get_css_property(&PropertyId::Display).is_none() {
+    // Stop at the tree root: either this node is the root (self-parented) or its
+    // parent is the document root (which is self-parented). Previously this also
+    // bailed whenever the parent had no cascaded `display` — but that wrongly
+    // fired for custom/unknown elements (e.g. `<react-partial>`), which default
+    // to `display:inline` and DO establish a position for their children. That
+    // bug pinned every such element's subtree to offset 0.
+    let parent_is_root = {
+        let grandparent = parent.as_ref().related(SingleRelationship::Parent);
+        grandparent.node_id() == parent.node_id()
+    };
+    if parent.node_id() == node || parent_is_root {
         return Some(Subpixel::ZERO);
     }
     let (pad, border) = match axis {
