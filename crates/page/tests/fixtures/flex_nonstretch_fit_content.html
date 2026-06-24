@@ -1,0 +1,18 @@
+<!doctype html>
+<html>
+  <head><meta charset="utf-8" /></head>
+  <body style="margin: 0">
+    <!-- #item is a non-stretched (align-items:center) flex item with an auto
+         cross size whose content (the 500px cell) is wider than the 300px
+         container. Per CSS Flexbox, its used cross size is fit-content =
+         min(max-content, available) = 300, not its full 500px max-content.
+         Regression: the non-stretch branch returned the raw max-content, so
+         #item overflowed to 500 and its content never wrapped (the GitHub hero
+         centered column heading). The 500px cell still overflows #item. -->
+    <div style="display: flex; flex-direction: column; align-items: center; width: 300px">
+      <div id="item" style="display: flex">
+        <div id="cell" style="width: 500px; height: 40px"></div>
+      </div>
+    </div>
+  </body>
+</html>

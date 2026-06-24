@@ -1360,7 +1360,60 @@ fn fused_flex_item_cross_h(
         let mr = resolve(css_prop!(MarginRight), node, styler).unwrap_or(Subpixel::ZERO);
         return Some(psize - pl - pr - bl - br - ml - mr);
     }
-    content_based_size(styler, Axis::Horizontal).and_then(|f| resolve(f, node, styler))
+    let content = content_based_size(styler, Axis::Horizontal).and_then(|f| resolve(f, node, styler))?;
+    Some(fit_content_cap(node, styler, Axis::Horizontal, content, resolve))
+}
+
+/// Cap a non-stretched flex item's auto cross size at fit-content: a non-stretched
+/// item with an auto cross size is sized to `min(max-content, available)`, where
+/// `available` is the flex container's cross content size — but only when that
+/// size is DEFINITE (an explicit length/percentage on the container's cross
+/// dimension). Without the cap, a non-stretched item (`align-items` other than
+/// stretch) overflowed its container with its full max-content (e.g. the GitHub
+/// hero's centered column, whose heading never wrapped). Skipped for a content-
+/// based container cross (the cap is a no-op there and reading it would cycle:
+/// the container cross is the max of its items' content sizes).
+fn fit_content_cap(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    item_cross: Axis,
+    content: Subpixel,
+    resolve: &mut ResolveFn<'_>,
+) -> Subpixel {
+    let parent = styler.related(SingleRelationship::Parent);
+    let p = parent.as_ref();
+    let pid = parent.node_id();
+    // The container's USED cross size. Capping here is acyclic: a content-based
+    // container cross is the max of its items' *content* cross sizes
+    // (`flex_item_cross_content_*`, which never reads this capped value), so the
+    // cap is a no-op there; it only bites when the container cross is externally
+    // constrained (an explicit size, or the container is itself a flex item
+    // shrunk by its own container) — exactly when a non-stretched item must wrap.
+    let Some(psize) = size_query(p, item_cross).and_then(|f| resolve(f, pid, p)) else {
+        return content;
+    };
+    let inset = match item_cross {
+        Axis::Horizontal => {
+            resolve(css_prop!(PaddingLeft), pid, p).unwrap_or(Subpixel::ZERO)
+                + resolve(css_prop!(PaddingRight), pid, p).unwrap_or(Subpixel::ZERO)
+                + resolve(css_prop!(BorderLeftWidth), pid, p).unwrap_or(Subpixel::ZERO)
+                + resolve(css_prop!(BorderRightWidth), pid, p).unwrap_or(Subpixel::ZERO)
+        }
+        Axis::Vertical => {
+            resolve(css_prop!(PaddingTop), pid, p).unwrap_or(Subpixel::ZERO)
+                + resolve(css_prop!(PaddingBottom), pid, p).unwrap_or(Subpixel::ZERO)
+                + resolve(css_prop!(BorderTopWidth), pid, p).unwrap_or(Subpixel::ZERO)
+                + resolve(css_prop!(BorderBottomWidth), pid, p).unwrap_or(Subpixel::ZERO)
+        }
+    };
+    let available = (psize - inset).max(Subpixel::ZERO);
+    // fit-content = min(max-content, max(min-content, available)): never shrink
+    // below the item's own min-content (rigid content — a fixed-width child —
+    // keeps its size and overflows; only wrappable content shrinks to available).
+    let min_content = content_based_min_size(styler, item_cross)
+        .and_then(|f| resolve(f, node, styler))
+        .unwrap_or(Subpixel::ZERO);
+    content.min(available.max(min_content))
 }
 
 fn fused_flex_item_cross_v(
@@ -1397,7 +1450,8 @@ fn fused_flex_item_cross_v(
         let mb = resolve(css_prop!(MarginBottom), node, styler).unwrap_or(Subpixel::ZERO);
         return Some(psize - pt - pb - bt - bb - mt - mb);
     }
-    content_based_size(styler, Axis::Vertical).and_then(|f| resolve(f, node, styler))
+    let content = content_based_size(styler, Axis::Vertical).and_then(|f| resolve(f, node, styler))?;
+    Some(fit_content_cap(node, styler, Axis::Vertical, content, resolve))
 }
 
 /// Check if a size property is a percentage and return a formula that resolves
@@ -4861,6 +4915,35 @@ fn content_based_size(styler: &dyn StylerAccess, axis: Axis) -> Option<&'static 
     match axis {
         Axis::Horizontal => Some(add!(
             max_content_width!(),
+            css_prop!(PaddingLeft),
+            css_prop!(PaddingRight),
+            css_prop!(BorderLeftWidth),
+            css_prop!(BorderRightWidth),
+        )),
+        Axis::Vertical => Some(super::block::block_size(styler, axis)),
+    }
+}
+
+/// The MIN-content analog of [`content_based_size`] — the smallest the node's
+/// content can be without overflowing (text wraps to its longest word; a flex
+/// container sums/maxes its items' min-content; a definite-width child keeps that
+/// width). Used as the fit-content floor when capping a non-stretched flex item:
+/// `min(max-content, max(min-content, available))` (CSS Sizing §5.1) — so rigid
+/// content (a fixed-width child) is NOT shrunk below its min-content, while
+/// wrappable text is.
+fn content_based_min_size(styler: &dyn StylerAccess, axis: Axis) -> Option<&'static Formula> {
+    if styler.is_intrinsic() {
+        return Some(match axis {
+            Axis::Horizontal => min_content_width!(),
+            Axis::Vertical => inline_height!(),
+        });
+    }
+    if let Some(super::DisplayType::Flex(dir, _)) = super::DisplayType::of_element(styler) {
+        return Some(flex_min_content_size(dir, axis, styler));
+    }
+    match axis {
+        Axis::Horizontal => Some(add!(
+            min_content_width!(),
             css_prop!(PaddingLeft),
             css_prop!(PaddingRight),
             css_prop!(BorderLeftWidth),
