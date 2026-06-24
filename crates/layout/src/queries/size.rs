@@ -548,7 +548,8 @@ fn pct_used_width(
         .unwrap_or(Subpixel::ZERO);
     let mut w = Subpixel::from_f32(cb_width.to_f32() * pct);
     if !is_border_box(styler) {
-        w = w + resolve(css_prop!(PaddingLeft), node, styler).unwrap_or(Subpixel::ZERO)
+        w = w
+            + resolve(css_prop!(PaddingLeft), node, styler).unwrap_or(Subpixel::ZERO)
             + resolve(css_prop!(PaddingRight), node, styler).unwrap_or(Subpixel::ZERO)
             + resolve(css_prop!(BorderLeftWidth), node, styler).unwrap_or(Subpixel::ZERO)
             + resolve(css_prop!(BorderRightWidth), node, styler).unwrap_or(Subpixel::ZERO);

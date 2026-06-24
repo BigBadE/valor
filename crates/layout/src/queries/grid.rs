@@ -22,13 +22,13 @@
 use std::collections::HashMap;
 
 use lightningcss::properties::Property;
+use lightningcss::properties::PropertyId;
 use lightningcss::properties::align::{
     AlignItems, AlignSelf, GapValue, JustifyItems, JustifySelf, SelfPosition,
 };
 use lightningcss::properties::grid::{
     GridLine, RepeatCount, TrackBreadth, TrackListItem, TrackSize, TrackSizing,
 };
-use lightningcss::properties::PropertyId;
 use lightningcss::values::length::LengthPercentage;
 use rewrite_core::{
     Axis, Formula, MultiRelationship, NodeId, SingleRelationship, StylerAccess, Subpixel,
@@ -75,15 +75,13 @@ fn self_align(item: &dyn StylerAccess, axis: Axis) -> Option<Align> {
             Some(Property::JustifySelf(JustifySelf::Right { .. })) => Some(Align::End),
             _ => None,
         },
-        Axis::Vertical => {
-            match item.get_css_property(&PropertyId::AlignSelf(VendorPrefix::None)) {
-                Some(Property::AlignSelf(AlignSelf::Stretch, _)) => Some(Align::Stretch),
-                Some(Property::AlignSelf(AlignSelf::SelfPosition { value, .. }, _)) => {
-                    Some(self_position_align(value))
-                }
-                _ => None,
+        Axis::Vertical => match item.get_css_property(&PropertyId::AlignSelf(VendorPrefix::None)) {
+            Some(Property::AlignSelf(AlignSelf::Stretch, _)) => Some(Align::Stretch),
+            Some(Property::AlignSelf(AlignSelf::SelfPosition { value, .. }, _)) => {
+                Some(self_position_align(value))
             }
-        }
+            _ => None,
+        },
     }
 }
 
@@ -100,13 +98,15 @@ fn items_align(container: &dyn StylerAccess, axis: Axis) -> Align {
             Some(Property::JustifyItems(JustifyItems::Right { .. })) => Align::End,
             _ => Align::Stretch,
         },
-        Axis::Vertical => match container.get_css_property(&PropertyId::AlignItems(VendorPrefix::None)) {
-            Some(Property::AlignItems(AlignItems::Stretch, _)) => Align::Stretch,
-            Some(Property::AlignItems(AlignItems::SelfPosition { value, .. }, _)) => {
-                self_position_align(value)
+        Axis::Vertical => {
+            match container.get_css_property(&PropertyId::AlignItems(VendorPrefix::None)) {
+                Some(Property::AlignItems(AlignItems::Stretch, _)) => Align::Stretch,
+                Some(Property::AlignItems(AlignItems::SelfPosition { value, .. }, _)) => {
+                    self_position_align(value)
+                }
+                _ => Align::Stretch,
             }
-            _ => Align::Stretch,
-        },
+        }
     }
 }
 
@@ -337,9 +337,11 @@ fn auto_track(container: &dyn StylerAccess, axis: Axis) -> TrackDef {
         Axis::Vertical => PropertyId::GridAutoRows,
     };
     match container.get_css_property(&id) {
-        Some(Property::GridAutoColumns(list)) | Some(Property::GridAutoRows(list)) => {
-            list.0.first().map(TrackDef::from_size).unwrap_or(TrackDef::Auto)
-        }
+        Some(Property::GridAutoColumns(list)) | Some(Property::GridAutoRows(list)) => list
+            .0
+            .first()
+            .map(TrackDef::from_size)
+            .unwrap_or(TrackDef::Auto),
         _ => TrackDef::Auto,
     }
 }
@@ -361,7 +363,9 @@ fn children_in_order(styler: &dyn StylerAccess) -> Vec<Styler> {
 /// Parse `grid-template-areas` into a `name → (row, col, row_span, col_span)`
 /// map (each area is the bounding box of its same-named cells) plus the column
 /// count the template declares. Empty when no named areas are set.
-fn grid_areas(container: &dyn StylerAccess) -> (HashMap<String, (usize, usize, usize, usize)>, usize) {
+fn grid_areas(
+    container: &dyn StylerAccess,
+) -> (HashMap<String, (usize, usize, usize, usize)>, usize) {
     use lightningcss::properties::grid::GridTemplateAreas;
     let Some(Property::GridTemplateAreas(GridTemplateAreas::Areas { columns, areas })) =
         container.get_css_property(&PropertyId::GridTemplateAreas)
@@ -435,10 +439,21 @@ fn placement(start_line: &GridLine, end_line: &GridLine) -> (Option<usize>, usiz
 }
 
 /// Whether any cell of the `span`-sized block at `(row, col)` is occupied.
-fn block_occupied(occ: &[Vec<bool>], row: usize, col: usize, row_span: usize, col_span: usize) -> bool {
+fn block_occupied(
+    occ: &[Vec<bool>],
+    row: usize,
+    col: usize,
+    row_span: usize,
+    col_span: usize,
+) -> bool {
     for r in row..row + row_span {
         for c in col..col + col_span {
-            if occ.get(r).and_then(|cols| cols.get(c)).copied().unwrap_or(false) {
+            if occ
+                .get(r)
+                .and_then(|cols| cols.get(c))
+                .copied()
+                .unwrap_or(false)
+            {
                 return true;
             }
         }
@@ -526,12 +541,20 @@ fn build_plan(container: &dyn StylerAccess) -> GridPlan {
         let (row, col) = match (row_start, col_start) {
             // Fully explicit: place exactly there.
             (Some(r), Some(c)) => {
-                let c = if column_flow { c } else { c.min(col_wrap.saturating_sub(1)) };
+                let c = if column_flow {
+                    c
+                } else {
+                    c.min(col_wrap.saturating_sub(1))
+                };
                 (r, c)
             }
             // Explicit column only: scan rows downward at that column.
             (None, Some(c)) => {
-                let c = if column_flow { c } else { c.min(col_wrap.saturating_sub(1)) };
+                let c = if column_flow {
+                    c
+                } else {
+                    c.min(col_wrap.saturating_sub(1))
+                };
                 let mut r = 0;
                 while block_occupied(&occ, r, c, row_span, col_span) {
                     r += 1;
@@ -598,8 +621,16 @@ fn build_plan(container: &dyn StylerAccess) -> GridPlan {
 
     // Final track counts grow to cover both the explicit templates and every
     // placed item (implicit tracks).
-    let placed_cols = items.iter().map(|it| it.col + it.col_span).max().unwrap_or(0);
-    let placed_rows = items.iter().map(|it| it.row + it.row_span).max().unwrap_or(0);
+    let placed_cols = items
+        .iter()
+        .map(|it| it.col + it.col_span)
+        .max()
+        .unwrap_or(0);
+    let placed_rows = items
+        .iter()
+        .map(|it| it.row + it.row_span)
+        .max()
+        .unwrap_or(0);
     let n_cols = placed_cols.max(explicit_cols).max(1);
     let n_rows = placed_rows.max(explicit_rows);
 
@@ -737,8 +768,12 @@ fn item_pref_height(item: &dyn StylerAccess, resolve: &mut ResolveFn<'_>) -> Sub
     if item.get_css_property(&PropertyId::Height).is_some() {
         return resolve(css_val!(Height), item.node_id(), item).unwrap_or(Subpixel::ZERO);
     }
-    resolve(super::block::block_size(item, Axis::Vertical), item.node_id(), item)
-        .unwrap_or(Subpixel::ZERO)
+    resolve(
+        super::block::block_size(item, Axis::Vertical),
+        item.node_id(),
+        item,
+    )
+    .unwrap_or(Subpixel::ZERO)
 }
 
 /// Whether any of the first `n` tracks is content-sized (`auto`) — either an
@@ -752,7 +787,11 @@ fn any_content_track(defs: &[TrackDef], n: usize) -> bool {
 }
 
 /// Resolve the column track sizes for a plan.
-fn column_sizes(plan: &GridPlan, container: &dyn StylerAccess, resolve: &mut ResolveFn<'_>) -> Vec<Subpixel> {
+fn column_sizes(
+    plan: &GridPlan,
+    container: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Vec<Subpixel> {
     let content_w = container_content_width(container, resolve);
     let gap = Subpixel::from_f32(axis_gap(container, Axis::Horizontal, content_w.to_f32()));
     // Content of an auto column = max preferred width of single-column items in it.
@@ -765,13 +804,22 @@ fn column_sizes(plan: &GridPlan, container: &dyn StylerAccess, resolve: &mut Res
     } else {
         HashMap::new()
     };
-    size_tracks(&plan.col_defs, plan.n_cols, content_w, gap, &plan.auto_col, |i| {
-        pref.get(&i).copied().unwrap_or(Subpixel::ZERO)
-    })
+    size_tracks(
+        &plan.col_defs,
+        plan.n_cols,
+        content_w,
+        gap,
+        &plan.auto_col,
+        |i| pref.get(&i).copied().unwrap_or(Subpixel::ZERO),
+    )
 }
 
 /// Resolve the row track sizes for a plan.
-fn row_sizes(plan: &GridPlan, container: &dyn StylerAccess, resolve: &mut ResolveFn<'_>) -> Vec<Subpixel> {
+fn row_sizes(
+    plan: &GridPlan,
+    container: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Vec<Subpixel> {
     // Row percentages resolve against the container content *height*, which is
     // itself derived from rows; to stay acyclic, resolve row percentages
     // against 0 (rare) and size auto rows from content.
@@ -828,7 +876,10 @@ fn row_sizes(plan: &GridPlan, container: &dyn StylerAccess, resolve: &mut Resolv
 /// and border), or `None` when `height` is `auto`. Reading it requires an
 /// explicit height — for `auto` the height derives from the rows, so consulting
 /// it here would be circular.
-fn definite_content_height(container: &dyn StylerAccess, resolve: &mut ResolveFn<'_>) -> Option<Subpixel> {
+fn definite_content_height(
+    container: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
     let prop = container.get_css_property(&PropertyId::Height)?;
     if super::size::is_auto_size(&prop) {
         return None;
@@ -923,7 +974,11 @@ fn grid_item_height_batch(
     let plan = build_plan(container.as_ref());
     let sizes = row_sizes(&plan, container.as_ref(), resolve);
     let content_w = container_content_width(container.as_ref(), resolve);
-    let gap = Subpixel::from_f32(axis_gap(container.as_ref(), Axis::Vertical, content_w.to_f32()));
+    let gap = Subpixel::from_f32(axis_gap(
+        container.as_ref(),
+        Axis::Vertical,
+        content_w.to_f32(),
+    ));
     Some(area_extents(&plan, &sizes, gap, false))
 }
 
@@ -944,7 +999,15 @@ fn grid_item_x_batch(
     ));
     let starts = track_starts(&sizes, gap);
     let areas = area_extents(&plan, &sizes, gap, true);
-    Some(aligned_offsets(&plan, container.as_ref(), resolve, Axis::Horizontal, &starts, &areas, |it| it.col))
+    Some(aligned_offsets(
+        &plan,
+        container.as_ref(),
+        resolve,
+        Axis::Horizontal,
+        &starts,
+        &areas,
+        |it| it.col,
+    ))
 }
 
 /// Local y of each item = its start row's offset plus the block-axis alignment
@@ -958,10 +1021,22 @@ fn grid_item_y_batch(
     let plan = build_plan(container.as_ref());
     let sizes = row_sizes(&plan, container.as_ref(), resolve);
     let content_w = container_content_width(container.as_ref(), resolve);
-    let gap = Subpixel::from_f32(axis_gap(container.as_ref(), Axis::Vertical, content_w.to_f32()));
+    let gap = Subpixel::from_f32(axis_gap(
+        container.as_ref(),
+        Axis::Vertical,
+        content_w.to_f32(),
+    ));
     let starts = track_starts(&sizes, gap);
     let areas = area_extents(&plan, &sizes, gap, false);
-    Some(aligned_offsets(&plan, container.as_ref(), resolve, Axis::Vertical, &starts, &areas, |it| it.row))
+    Some(aligned_offsets(
+        &plan,
+        container.as_ref(),
+        resolve,
+        Axis::Vertical,
+        &starts,
+        &areas,
+        |it| it.row,
+    ))
 }
 
 /// Track-start offset of each item plus its in-area alignment shift. `areas` is
@@ -1007,7 +1082,12 @@ fn aligned_offsets(
 }
 
 /// Per-item area extent (width or height) = Σ spanned track sizes + interior gaps.
-fn area_extents(plan: &GridPlan, sizes: &[Subpixel], gap: Subpixel, columns: bool) -> Vec<(NodeId, Subpixel)> {
+fn area_extents(
+    plan: &GridPlan,
+    sizes: &[Subpixel],
+    gap: Subpixel,
+    columns: bool,
+) -> Vec<(NodeId, Subpixel)> {
     plan.items
         .iter()
         .map(|it| {

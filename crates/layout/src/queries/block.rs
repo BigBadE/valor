@@ -262,16 +262,15 @@ fn item_base_a_d(
 /// box `vertical-align` aligns against. Measured on the parent ("x").
 fn parent_font_metrics(styler: &dyn StylerAccess) -> (Subpixel, Subpixel, Subpixel) {
     let parent = styler.related(SingleRelationship::Parent);
-    parent.measure_text("x", None).map_or(
-        (Subpixel::ZERO, Subpixel::ZERO, Subpixel::ZERO),
-        |m| {
+    parent
+        .measure_text("x", None)
+        .map_or((Subpixel::ZERO, Subpixel::ZERO, Subpixel::ZERO), |m| {
             (
                 Subpixel::from_f32(m.ascent),
                 Subpixel::from_f32(m.descent),
                 Subpixel::from_f32(m.x_height),
             )
-        },
-    )
+        })
 }
 
 /// `vertical-align`-adjusted ascent (distance the item rises above the line's
@@ -364,9 +363,9 @@ pub(crate) fn block_has_atomic_inline(styler: &dyn StylerAccess) -> bool {
             continue;
         }
         match super::DisplayType::of_element(child) {
-            None => continue,                                 // display:none
+            None => continue, // display:none
             Some(super::DisplayType::Inline) => has_inline_element = true,
-            Some(_) => return false,                          // block-level child
+            Some(_) => return false, // block-level child
         }
     }
     has_inline_element
@@ -388,11 +387,19 @@ fn strut_metrics(styler: &dyn StylerAccess) -> Option<(Subpixel, Subpixel)> {
     ))
 }
 
-fn strut_ascent(_node: NodeId, styler: &dyn StylerAccess, _r: &mut ResolveFn<'_>) -> Option<Subpixel> {
+fn strut_ascent(
+    _node: NodeId,
+    styler: &dyn StylerAccess,
+    _r: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
     strut_metrics(styler).map(|(a, _)| a)
 }
 
-fn strut_descent(_node: NodeId, styler: &dyn StylerAccess, _r: &mut ResolveFn<'_>) -> Option<Subpixel> {
+fn strut_descent(
+    _node: NodeId,
+    styler: &dyn StylerAccess,
+    _r: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
     strut_metrics(styler).map(|(_, d)| d)
 }
 
@@ -471,8 +478,7 @@ fn inline_item_baseline_y(
     styler: &dyn StylerAccess,
     resolve: &mut ResolveFn<'_>,
 ) -> Option<Subpixel> {
-    let prev_ascent =
-        resolve(prev_lines_ascent_formula!(), node, styler).unwrap_or(Subpixel::ZERO);
+    let prev_ascent = resolve(prev_lines_ascent_formula!(), node, styler).unwrap_or(Subpixel::ZERO);
     let prev_descent =
         resolve(prev_lines_descent_formula!(), node, styler).unwrap_or(Subpixel::ZERO);
 
@@ -480,8 +486,7 @@ fn inline_item_baseline_y(
     // (the block's font, which carries any `line-height` leading). So with a
     // large `line-height` the baseline drops by the half-leading, and items align
     // to it.
-    let items_ascent =
-        resolve(line_max_ascent_formula!(), node, styler).unwrap_or(Subpixel::ZERO);
+    let items_ascent = resolve(line_max_ascent_formula!(), node, styler).unwrap_or(Subpixel::ZERO);
     let parent = styler.related(SingleRelationship::Parent);
     let strut_ascent =
         resolve(&STRUT_ASCENT, parent.node_id(), parent.as_ref()).unwrap_or(Subpixel::ZERO);
@@ -743,8 +748,8 @@ fn fused_block_height(
     // so they don't contribute to `children_height`; take the lower of the
     // in-flow content height and the deepest contained float as the floor.
     if styler.has_floats() && establishes_float_containing_bfc(styler) {
-        let contain = resolve(&super::float::FLOAT_CONTAIN_BOTTOM, node, styler)
-            .unwrap_or(Subpixel::ZERO);
+        let contain =
+            resolve(&super::float::FLOAT_CONTAIN_BOTTOM, node, styler).unwrap_or(Subpixel::ZERO);
         height = height.max(contain);
     }
 

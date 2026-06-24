@@ -60,7 +60,7 @@ The CSS subsystem follows a spec-driven development model. Each module contains 
 - **`box`**: Box model (margin/padding/border, box-sizing)
 - **`flexbox`**: Flexbox layout (Level 1); single/multi-line with gaps, baseline alignment
 - **`text`**: Whitespace collapsing, default line-height/font-size utilities (Level 3)
-- **`position`**: Positioned layout (absolute/fixed positioning; sticky deferred)
+- **`position`**: Positioned layout (absolute/fixed positioning; sticky + scroll-aware fixed via the resolver's viewport-scroll input)
 - **`cascade`**: Cascading and inheritance (origin, specificity, source order)
 - **`values_units`**: Value parsing (numbers, percentages, lengths: px/em/rem/vw/vh)
 

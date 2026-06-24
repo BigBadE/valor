@@ -412,6 +412,14 @@ pub trait StylerAccess: Send + Sync {
     /// Get the viewport height in pixels.
     fn viewport_height(&self) -> u32;
 
+    /// The viewport's block-axis (vertical) scroll offset in pixels — the amount
+    /// the document has scrolled up. `position: fixed`/`sticky` offsets read it so
+    /// they stay pinned/clamped as the page scrolls. Defaults to 0 (top of the
+    /// document), so a static render is unaffected.
+    fn viewport_scroll(&self) -> Subpixel {
+        Subpixel::ZERO
+    }
+
     /// Get a styler for the root element (the `<html>` element).
     fn root(&self) -> Box<dyn StylerAccess>;
 

@@ -3,8 +3,8 @@
 use lightningcss::properties::position::ZIndex;
 use lightningcss::properties::{Property, PropertyId};
 use rewrite_core::{
-    Axis, Database, DomBroadcast, NodeId, PropertyGroup, ResolveContext, StylerFactory,
-    Subpixel, Subscriber, classify_property,
+    Axis, Database, DomBroadcast, NodeId, PropertyGroup, ResolveContext, StylerFactory, Subpixel,
+    Subscriber, classify_property,
 };
 use rewrite_css::{NodeStylerContext, Styler};
 use rewrite_layout::{offset_query, property_query, size_query};
@@ -27,8 +27,9 @@ fn make_ctx(
     node: NodeId,
     vw: u32,
     vh: u32,
+    scroll: Subpixel,
 ) -> NodeStylerContext {
-    NodeStylerContext::new(styler.clone(), db.clone(), node, vw, vh)
+    NodeStylerContext::new(styler.clone(), db.clone(), node, vw, vh).with_scroll(scroll)
 }
 
 /// Persistent layout state that owns a `ResolveContext`. Layout is fully
@@ -44,6 +45,10 @@ pub struct LayoutState {
     /// Updated by `resize`/`resize_delta` alongside the resolver's own fields.
     factory_vw: Arc<AtomicU32>,
     factory_vh: Arc<AtomicU32>,
+    /// Live viewport block-axis scroll offset (raw subpixels, bit-cast), shared
+    /// with the styler factory so `position: fixed`/`sticky` offsets see the
+    /// current scroll. 0 = top of document (the default static render).
+    factory_scroll: Arc<AtomicU32>,
     /// Nodes created during parsing, deferred until `finalize`, where the whole
     /// tree is pulled once. Deferring avoids resolving against partial sibling/
     /// descendant info while styles are still streaming in. Behind a `Mutex` so
@@ -73,18 +78,23 @@ impl LayoutState {
         // viewport from shared atomics so a resize is reflected in recomputes.
         let factory_vw = Arc::new(AtomicU32::new(viewport_width));
         let factory_vh = Arc::new(AtomicU32::new(viewport_height));
+        let factory_scroll = Arc::new(AtomicU32::new(0));
         let factory_styler = styler.clone();
         let factory_db = db.clone();
         let f_vw = factory_vw.clone();
         let f_vh = factory_vh.clone();
+        let f_scroll = factory_scroll.clone();
         let factory: StylerFactory = Box::new(move |node| {
-            Box::new(NodeStylerContext::new(
-                factory_styler.clone(),
-                factory_db.clone(),
-                node,
-                f_vw.load(Ordering::Relaxed),
-                f_vh.load(Ordering::Relaxed),
-            ))
+            Box::new(
+                NodeStylerContext::new(
+                    factory_styler.clone(),
+                    factory_db.clone(),
+                    node,
+                    f_vw.load(Ordering::Relaxed),
+                    f_vh.load(Ordering::Relaxed),
+                )
+                .with_scroll(Subpixel::raw(f_scroll.load(Ordering::Relaxed) as i32)),
+            )
         });
         Self {
             ctx: ResolveContext::new(viewport_width, viewport_height, factory),
@@ -92,6 +102,7 @@ impl LayoutState {
             db,
             factory_vw,
             factory_vh,
+            factory_scroll,
             deferred: Mutex::new(Vec::new()),
             finalized: AtomicBool::new(false),
         }
@@ -121,7 +132,14 @@ impl LayoutState {
         self.ctx.ensure_capacity(self.styler.tree().nodes.count());
         let vw = self.ctx.viewport_width;
         let vh = self.ctx.viewport_height;
-        let query_ctx = make_ctx(&self.styler, &self.db, node, vw, vh);
+        let query_ctx = make_ctx(
+            &self.styler,
+            &self.db,
+            node,
+            vw,
+            vh,
+            Subpixel::raw(self.factory_scroll.load(Ordering::Relaxed) as i32),
+        );
         let mut result = ComputedBox::default();
 
         // Demand-driven read: `resolve` validates each value against the current
@@ -401,6 +419,17 @@ impl LayoutState {
         self.ctx.resize(viewport_width, viewport_height);
     }
 
+    /// Set the viewport's block-axis scroll offset (used by `position: fixed`/
+    /// `sticky` offsets). Stored as raw subpixels for the styler factory. This is
+    /// meant to be set BEFORE `finalize` (the resolver reads it on the initial
+    /// pull); the scroll offset is not yet a tracked resolver input, so changing
+    /// it after finalize needs a re-finalize to take effect (see the app's
+    /// scroll-render path).
+    pub fn set_scroll(&self, block_scroll: Subpixel) {
+        self.factory_scroll
+            .store(block_scroll.to_raw() as u32, Ordering::Relaxed);
+    }
+
     /// **Affine-delta resize.** Change the viewport width/height and propagate
     /// the change through the AFFINE FAST PATH: viewport-dependent entries whose
     /// value is a provable linear function of the viewport are bumped by
@@ -565,7 +594,14 @@ impl LayoutState {
     fn resolve_node(&self, node: NodeId) {
         let vw = self.ctx.viewport_width;
         let vh = self.ctx.viewport_height;
-        let query_ctx = make_ctx(&self.styler, &self.db, node, vw, vh);
+        let query_ctx = make_ctx(
+            &self.styler,
+            &self.db,
+            node,
+            vw,
+            vh,
+            Subpixel::raw(self.factory_scroll.load(Ordering::Relaxed) as i32),
+        );
         // Pull the node's active size/offset formulas directly (no per-node Vec):
         // each recursively resolves and memoizes its inputs.
         for f in [
@@ -586,7 +622,14 @@ impl LayoutState {
     pub fn get_property(&self, node: NodeId, prop_id: &PropertyId<'static>) -> Option<Subpixel> {
         let vw = self.ctx.viewport_width;
         let vh = self.ctx.viewport_height;
-        let query_ctx = make_ctx(&self.styler, &self.db, node, vw, vh);
+        let query_ctx = make_ctx(
+            &self.styler,
+            &self.db,
+            node,
+            vw,
+            vh,
+            Subpixel::raw(self.factory_scroll.load(Ordering::Relaxed) as i32),
+        );
         let formula = property_query(&query_ctx, prop_id)?;
         self.ctx.resolve(formula, node, &query_ctx)
     }

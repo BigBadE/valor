@@ -143,9 +143,11 @@ fn border_collapse(table: &dyn StylerAccess) -> bool {
     let Some(Property::Custom(custom)) = table.get_css_property(&pid) else {
         return false;
     };
-    custom.value.0.iter().any(|t| {
-        matches!(t, TokenOrValue::Token(Token::Ident(kw)) if kw.as_ref() == "collapse")
-    })
+    custom
+        .value
+        .0
+        .iter()
+        .any(|t| matches!(t, TokenOrValue::Token(Token::Ident(kw)) if kw.as_ref() == "collapse"))
 }
 
 /// The half-border insets `(left, top, right, bottom)` the collapsed-borders
@@ -160,7 +162,12 @@ fn collapse_offsets(
     resolve: &mut ResolveFn<'_>,
 ) -> (Subpixel, Subpixel, Subpixel, Subpixel) {
     if !slots.collapse {
-        return (Subpixel::ZERO, Subpixel::ZERO, Subpixel::ZERO, Subpixel::ZERO);
+        return (
+            Subpixel::ZERO,
+            Subpixel::ZERO,
+            Subpixel::ZERO,
+            Subpixel::ZERO,
+        );
     }
     let tnode = table.node_id();
     let cell = slots.cells.first();
@@ -762,7 +769,11 @@ pub fn cell_content_offset(styler: &dyn StylerAccess, axis: Axis) -> &'static Fo
 /// the collapsed model only half of a cell's border lies inside its border box,
 /// so content is inset by half the border (the normal offset path adds the full
 /// border, which this subtracts back off).
-fn collapsed_half_border(content: &dyn StylerAccess, axis: Axis, resolve: &mut ResolveFn<'_>) -> Subpixel {
+fn collapsed_half_border(
+    content: &dyn StylerAccess,
+    axis: Axis,
+    resolve: &mut ResolveFn<'_>,
+) -> Subpixel {
     let cell = content.related(SingleRelationship::Parent);
     let Some(table) = table_of(cell.as_ref()) else {
         return Subpixel::ZERO;
@@ -827,7 +838,8 @@ fn cell_vertical_shift(cell: &dyn StylerAccess, resolve: &mut ResolveFn<'_>) -> 
     // the full borders).
     if table_of(cell).is_some_and(|t| border_collapse(t.as_ref())) {
         let bt = resolve(css_prop!(BorderTopWidth), cell.node_id(), cell).unwrap_or(Subpixel::ZERO);
-        let bb = resolve(css_prop!(BorderBottomWidth), cell.node_id(), cell).unwrap_or(Subpixel::ZERO);
+        let bb =
+            resolve(css_prop!(BorderBottomWidth), cell.node_id(), cell).unwrap_or(Subpixel::ZERO);
         natural -= (bt + bb) / Subpixel::raw(2);
     }
     let slack = cell_height - natural;

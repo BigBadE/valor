@@ -13,11 +13,11 @@
 //! pooled document-wide rather than per-BFC; nested BFC float scoping is
 //! deferred.
 
+use lightningcss::properties::PropertyId;
+use lightningcss::properties::position::Position;
 use rewrite_core::{
     Axis, FloatSide, Formula, MultiRelationship, NodeId, SingleRelationship, StylerAccess, Subpixel,
 };
-use lightningcss::properties::PropertyId;
-use lightningcss::properties::position::Position;
 
 use super::offset::offset_query;
 use super::size::{content_size_query, size_query};
@@ -94,20 +94,36 @@ fn float_local_x(
 }
 
 /// Margin-box width of a float (border-box width plus horizontal margins).
-fn margin_box_width(styler: &dyn StylerAccess, node: NodeId, resolve: &mut ResolveFn<'_>) -> Subpixel {
+fn margin_box_width(
+    styler: &dyn StylerAccess,
+    node: NodeId,
+    resolve: &mut ResolveFn<'_>,
+) -> Subpixel {
     let bw = size_query(styler, Axis::Horizontal)
         .and_then(|f| resolve(f, node, styler))
         .unwrap_or(Subpixel::ZERO);
-    let ml = styler.get_property(&PropertyId::MarginLeft).unwrap_or(Subpixel::ZERO);
-    let mr = styler.get_property(&PropertyId::MarginRight).unwrap_or(Subpixel::ZERO);
+    let ml = styler
+        .get_property(&PropertyId::MarginLeft)
+        .unwrap_or(Subpixel::ZERO);
+    let mr = styler
+        .get_property(&PropertyId::MarginRight)
+        .unwrap_or(Subpixel::ZERO);
     bw + ml + mr
 }
 
-fn float_inset_left(node: NodeId, styler: &dyn StylerAccess, resolve: &mut ResolveFn<'_>) -> Option<Subpixel> {
+fn float_inset_left(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
     Some(float_inset(node, styler, resolve).0)
 }
 
-fn float_inset_total(node: NodeId, styler: &dyn StylerAccess, resolve: &mut ResolveFn<'_>) -> Option<Subpixel> {
+fn float_inset_total(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
     let (left, right) = float_inset(node, styler, resolve);
     Some(left + right)
 }
@@ -238,7 +254,8 @@ fn float_inset(
     let cb_right = cb_left + cb_content_w;
 
     // The text's first-line top (absolute y).
-    let Some(ty) = offset_query(text, Axis::Vertical).and_then(|f| resolve(f, text_id, text)) else {
+    let Some(ty) = offset_query(text, Axis::Vertical).and_then(|f| resolve(f, text_id, text))
+    else {
         return zero;
     };
 

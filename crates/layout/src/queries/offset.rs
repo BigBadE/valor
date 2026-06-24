@@ -251,17 +251,136 @@ fn static_offset_query(styler: &dyn StylerAccess, axis: Axis) -> Option<&'static
     static_offset(styler, axis)
 }
 
-/// Sticky positioning: normal flow position (CSS Position §2.3).
-///
-/// A sticky element occupies its normal flow position. The inset values
-/// (top/left/right/bottom) define scroll-triggered constraints that only
-/// take effect when the element's scroll container is actively scrolled.
-/// Without scroll state, sticky is identical to static positioning.
-///
-/// Full scroll-aware clamping will be added when the scroll infrastructure
-/// feeds scroll offsets into the formula resolver.
+/// Sticky positioning (CSS Position §3.6): the element keeps its normal-flow
+/// position until the scroll-port edge (offset by the relevant `top`/`bottom`/
+/// `left`/`right` inset) would cross it, then sticks to that edge — but never
+/// leaves its containing block. At scroll 0 with no inset crossing this is
+/// exactly the static flow position, so a static render is unaffected. Only the
+/// block (vertical) axis is scroll-driven (the common case).
 fn sticky_offset(styler: &dyn StylerAccess, axis: Axis) -> Option<&'static Formula> {
-    static_offset(styler, axis)
+    let (start_id, end_id) = sticky_inset_ids(axis);
+    if styler.get_css_property(start_id).is_none() && styler.get_css_property(end_id).is_none() {
+        return static_offset(styler, axis);
+    }
+    Some(match axis {
+        Axis::Horizontal => compute!(fused_sticky_offset_h),
+        Axis::Vertical => compute!(fused_sticky_offset_v),
+    })
+}
+
+/// The leading/trailing inset property ids for a sticky element on `axis`.
+fn sticky_inset_ids(axis: Axis) -> (&'static PropertyId<'static>, &'static PropertyId<'static>) {
+    match axis {
+        Axis::Horizontal => (&PropertyId::Left, &PropertyId::Right),
+        Axis::Vertical => (&PropertyId::Top, &PropertyId::Bottom),
+    }
+}
+
+/// CSS sticky clamp along one axis, all values in document coordinates.
+///
+/// `flow` is the element's normal-flow start; `size` its border-box size;
+/// `scroll` the scroll-port's leading edge (how far the document has scrolled);
+/// `vp` the scroll-port size; `cb_start`/`cb_end` the containing block's content
+/// edges; `start`/`end` the leading/trailing insets if set.
+fn sticky_clamp(
+    flow: f32,
+    size: f32,
+    scroll: f32,
+    vp: f32,
+    cb_start: f32,
+    cb_end: f32,
+    start: Option<f32>,
+    end: Option<f32>,
+) -> f32 {
+    let mut pos = flow;
+    if let Some(s) = start {
+        // Stick to `scroll + s` once the element would scroll past it, but never
+        // past the containing block's trailing edge.
+        pos = pos.max(scroll + s).min((cb_end - size).max(cb_start));
+    }
+    if let Some(e) = end {
+        // Stick to the scroll-port's trailing edge minus the inset, but not
+        // before the containing block's leading edge.
+        pos = pos.min(scroll + vp - e - size).max(cb_start);
+    }
+    pos
+}
+
+fn fused_sticky_offset_h(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut dyn FnMut(&'static Formula, NodeId, &dyn StylerAccess) -> Option<Subpixel>,
+) -> Option<Subpixel> {
+    fused_sticky_offset(Axis::Horizontal, node, styler, resolve)
+}
+
+fn fused_sticky_offset_v(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut dyn FnMut(&'static Formula, NodeId, &dyn StylerAccess) -> Option<Subpixel>,
+) -> Option<Subpixel> {
+    fused_sticky_offset(Axis::Vertical, node, styler, resolve)
+}
+
+fn fused_sticky_offset(
+    axis: Axis,
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut dyn FnMut(&'static Formula, NodeId, &dyn StylerAccess) -> Option<Subpixel>,
+) -> Option<Subpixel> {
+    // Normal-flow position (document coords) — the base the clamp pins around.
+    let flow = static_offset(styler, axis).and_then(|f| resolve(f, node, styler))?;
+
+    let (start_id, end_id) = sticky_inset_ids(axis);
+    let start = styler.get_property(start_id).map(|s| s.to_f32());
+    let end = styler.get_property(end_id).map(|s| s.to_f32());
+    if start.is_none() && end.is_none() {
+        return Some(flow);
+    }
+
+    let size = super::size::size_query(styler, axis)
+        .and_then(|f| resolve(f, node, styler))
+        .unwrap_or(Subpixel::ZERO)
+        .to_f32();
+    // Only the block (vertical) axis tracks document scroll.
+    let (scroll, vp) = match axis {
+        Axis::Vertical => (
+            styler.viewport_scroll().to_f32(),
+            styler.viewport_height() as f32,
+        ),
+        Axis::Horizontal => (0.0, styler.viewport_width() as f32),
+    };
+
+    // Containing block = the parent's content box, in document coordinates.
+    let parent = styler.related(SingleRelationship::Parent);
+    let p = parent.as_ref();
+    let pid = parent.node_id();
+    let p_off = offset_query(p, axis)
+        .and_then(|f| resolve(f, pid, p))
+        .unwrap_or(Subpixel::ZERO);
+    let (lead_pad, lead_border) = match axis {
+        Axis::Horizontal => (css_prop!(PaddingLeft), css_prop!(BorderLeftWidth)),
+        Axis::Vertical => (css_prop!(PaddingTop), css_prop!(BorderTopWidth)),
+    };
+    let pad = resolve(lead_pad, pid, p).unwrap_or(Subpixel::ZERO);
+    let border = resolve(lead_border, pid, p).unwrap_or(Subpixel::ZERO);
+    let cb_start = (p_off + pad + border).to_f32();
+    let p_content = super::size::content_size_query(p, axis)
+        .and_then(|f| resolve(f, pid, p))
+        .unwrap_or(Subpixel::ZERO)
+        .to_f32();
+    let cb_end = cb_start + p_content;
+
+    Some(Subpixel::from_f32(sticky_clamp(
+        flow.to_f32(),
+        size,
+        scroll,
+        vp,
+        cb_start,
+        cb_end,
+        start,
+        end,
+    )))
 }
 
 /// Fixed positioning: offset from viewport origin.
@@ -281,20 +400,32 @@ fn fixed_offset(styler: &dyn StylerAccess, axis: Axis) -> &'static Formula {
                 constant!(Subpixel::ZERO)
             }
         }
-        Axis::Vertical => {
-            if styler.get_css_property(&PropertyId::Top).is_some() {
-                css_prop!(Top)
-            } else if styler.get_css_property(&PropertyId::Bottom).is_some() {
-                sub!(
-                    viewport_height!(),
-                    css_prop!(Bottom),
-                    related!(Self_, super::size::size_query, Axis::Vertical),
-                )
-            } else {
-                constant!(Subpixel::ZERO)
-            }
-        }
+        // The block axis is scroll-aware: a fixed element's document-space y is
+        // `scroll + (top | viewport_height − bottom − size | 0)`, so it stays
+        // pinned to the viewport as the page scrolls. At scroll 0 this is the
+        // plain inset (a static render is unchanged).
+        Axis::Vertical => compute!(fixed_offset_v),
     }
+}
+
+fn fixed_offset_v(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut dyn FnMut(&'static Formula, NodeId, &dyn StylerAccess) -> Option<Subpixel>,
+) -> Option<Subpixel> {
+    let base = if styler.get_css_property(&PropertyId::Top).is_some() {
+        resolve(css_prop!(Top), node, styler).unwrap_or(Subpixel::ZERO)
+    } else if styler.get_css_property(&PropertyId::Bottom).is_some() {
+        let vh = Subpixel::from_px(styler.viewport_height() as i32);
+        let bottom = resolve(css_prop!(Bottom), node, styler).unwrap_or(Subpixel::ZERO);
+        let size = super::size::size_query(styler, Axis::Vertical)
+            .and_then(|f| resolve(f, node, styler))
+            .unwrap_or(Subpixel::ZERO);
+        vh - bottom - size
+    } else {
+        Subpixel::ZERO
+    };
+    Some(styler.viewport_scroll() + base)
 }
 
 /// Absolute positioning: offset from the nearest positioned ancestor.
@@ -653,4 +784,50 @@ fn local_offset_query(styler: &dyn StylerAccess, axis: Axis) -> Option<&'static 
     }
 
     parent_display.offset(styler, axis)
+}
+
+#[cfg(test)]
+mod sticky_tests {
+    use super::sticky_clamp;
+
+    // A top-stuck element: flow at 100, 50 tall, top:10, containing block 0..1000,
+    // viewport 800.
+    #[test]
+    fn top_sticky_unscrolled_keeps_flow() {
+        // Not scrolled past the stick point → stays at its flow position.
+        let pos = sticky_clamp(100.0, 50.0, 0.0, 800.0, 0.0, 1000.0, Some(10.0), None);
+        assert_eq!(pos, 100.0);
+    }
+
+    #[test]
+    fn top_sticky_sticks_when_scrolled() {
+        // Scrolled 200px: the element pins at scroll + top = 210.
+        let pos = sticky_clamp(100.0, 50.0, 200.0, 800.0, 0.0, 1000.0, Some(10.0), None);
+        assert_eq!(pos, 210.0);
+    }
+
+    #[test]
+    fn top_sticky_clamped_to_containing_block_bottom() {
+        // Scrolled far enough that scroll+top (990) would leave the containing
+        // block; clamp to cb_end − size = 950.
+        let pos = sticky_clamp(100.0, 50.0, 980.0, 800.0, 0.0, 1000.0, Some(10.0), None);
+        assert_eq!(pos, 950.0);
+    }
+
+    #[test]
+    fn bottom_sticky_sticks_to_viewport_bottom() {
+        // bottom:10, viewport 800 → pins at scroll + 800 − 10 − 50 = scroll + 740.
+        // Flow 100 is above that at scroll 0, so it stays at flow.
+        let unscrolled = sticky_clamp(100.0, 50.0, 0.0, 800.0, 0.0, 2000.0, None, Some(10.0));
+        assert_eq!(unscrolled, 100.0);
+        // Flow far below the viewport bottom → pinned up to scroll+740.
+        let pinned = sticky_clamp(2000.0, 50.0, 0.0, 800.0, 0.0, 5000.0, None, Some(10.0));
+        assert_eq!(pinned, 740.0);
+    }
+
+    #[test]
+    fn no_insets_is_flow() {
+        let pos = sticky_clamp(123.0, 50.0, 400.0, 800.0, 0.0, 1000.0, None, None);
+        assert_eq!(pos, 123.0);
+    }
 }

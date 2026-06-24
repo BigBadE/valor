@@ -29,10 +29,12 @@ pub struct NodeStylerContext {
     node: NodeId,
     vw: u32,
     vh: u32,
+    /// Viewport block-axis scroll offset (see `StylerAccess::viewport_scroll`).
+    scroll: Subpixel,
 }
 
 impl NodeStylerContext {
-    /// Create a new node styler context.
+    /// Create a new node styler context (scroll offset 0).
     pub fn new(styler: Arc<Styler>, db: Arc<Database>, node: NodeId, vw: u32, vh: u32) -> Self {
         Self {
             styler,
@@ -40,7 +42,29 @@ impl NodeStylerContext {
             node,
             vw,
             vh,
+            scroll: Subpixel::ZERO,
         }
+    }
+
+    /// Builder: set the viewport scroll offset this styler (and every child it
+    /// spawns via navigation) reports from `viewport_scroll`.
+    pub fn with_scroll(mut self, scroll: Subpixel) -> Self {
+        self.scroll = scroll;
+        self
+    }
+
+    /// Build a styler scoped to a related `node`, carrying the same shared state
+    /// (styler, db, viewport, scroll). All tree-navigation methods go through
+    /// this so the viewport scroll propagates without a per-call-site argument.
+    fn scoped(&self, node: NodeId) -> Box<dyn StylerAccess> {
+        Box::new(Self {
+            styler: self.styler.clone(),
+            db: self.db.clone(),
+            node,
+            vw: self.vw,
+            vh: self.vh,
+            scroll: self.scroll,
+        })
     }
 
     /// Get the node ID.
@@ -104,35 +128,17 @@ impl StylerAccess for NodeStylerContext {
 
     fn related(&self, rel: SingleRelationship) -> Box<dyn StylerAccess> {
         match rel {
-            SingleRelationship::Self_ => Box::new(NodeStylerContext::new(
-                self.styler.clone(),
-                self.db.clone(),
-                self.node,
-                self.vw,
-                self.vh,
-            )),
+            SingleRelationship::Self_ => self.scoped(self.node),
             SingleRelationship::Parent => {
                 let parent_id = self.styler.tree().parent(self.node).unwrap_or(NodeId(0));
-                Box::new(NodeStylerContext::new(
-                    self.styler.clone(),
-                    self.db.clone(),
-                    parent_id,
-                    self.vw,
-                    self.vh,
-                ))
+                self.scoped(parent_id)
             }
             SingleRelationship::PrevSibling => {
                 // Closest previous element sibling (skip text nodes), O(1)
                 // amortized via the prepend-to-head `next_sibling` chain.
                 let tree = self.styler.tree();
                 let prev_id = tree.prev_element_sibling(self.node).unwrap_or(self.node);
-                Box::new(NodeStylerContext::new(
-                    self.styler.clone(),
-                    self.db.clone(),
-                    prev_id,
-                    self.vw,
-                    self.vh,
-                ))
+                self.scoped(prev_id)
             }
             SingleRelationship::BlockContainer => {
                 // Walk up ancestors to find the nearest block container
@@ -148,24 +154,12 @@ impl StylerAccess for NodeStylerContext {
                                 && matches!(pair.inside, DisplayInside::Flow)
                     );
                     if !is_inline {
-                        return Box::new(NodeStylerContext::new(
-                            self.styler.clone(),
-                            self.db.clone(),
-                            parent_id,
-                            self.vw,
-                            self.vh,
-                        ));
+                        return self.scoped(parent_id);
                     }
                     current = parent_id;
                 }
                 // Fallback: root node.
-                Box::new(NodeStylerContext::new(
-                    self.styler.clone(),
-                    self.db.clone(),
-                    NodeId::ROOT,
-                    self.vw,
-                    self.vh,
-                ))
+                self.scoped(NodeId::ROOT)
             }
         }
     }
@@ -191,18 +185,7 @@ impl StylerAccess for NodeStylerContext {
                 let mut children: Vec<NodeId> = tree.children(self.node).collect();
                 children.reverse();
                 children.sort_by_key(|id| get_order(*id));
-                children
-                    .into_iter()
-                    .map(|id| {
-                        Box::new(NodeStylerContext::new(
-                            self.styler.clone(),
-                            self.db.clone(),
-                            id,
-                            self.vw,
-                            self.vh,
-                        )) as Box<dyn StylerAccess>
-                    })
-                    .collect()
+                children.into_iter().map(|id| self.scoped(id)).collect()
             }
             MultiRelationship::OrderedPrevSiblings => {
                 // Get parent, then all siblings sorted by order.
@@ -213,18 +196,7 @@ impl StylerAccess for NodeStylerContext {
                 siblings.sort_by_key(|id| get_order(*id));
                 // Find this node's position and return everything before it.
                 let pos = siblings.iter().position(|id| *id == self.node).unwrap_or(0);
-                siblings[..pos]
-                    .iter()
-                    .map(|id| {
-                        Box::new(NodeStylerContext::new(
-                            self.styler.clone(),
-                            self.db.clone(),
-                            *id,
-                            self.vw,
-                            self.vh,
-                        )) as Box<dyn StylerAccess>
-                    })
-                    .collect()
+                siblings[..pos].iter().map(|id| self.scoped(*id)).collect()
             }
             _ => {
                 let iter: Box<dyn Iterator<Item = NodeId> + '_> = match rel {
@@ -239,16 +211,7 @@ impl StylerAccess for NodeStylerContext {
                         unreachable!()
                     }
                 };
-                iter.map(|id| {
-                    Box::new(NodeStylerContext::new(
-                        self.styler.clone(),
-                        self.db.clone(),
-                        id,
-                        self.vw,
-                        self.vh,
-                    )) as Box<dyn StylerAccess>
-                })
-                .collect()
+                iter.map(|id| self.scoped(id)).collect()
             }
         }
     }
@@ -262,8 +225,14 @@ impl StylerAccess for NodeStylerContext {
         let visit = |id: NodeId, f: &mut dyn FnMut(&dyn StylerAccess)| {
             // Each child styler is built on the stack (no Box / Vec), shaving the
             // per-container allocation churn from aggregate resolution.
-            let ctx =
-                NodeStylerContext::new(self.styler.clone(), self.db.clone(), id, self.vw, self.vh);
+            let ctx = NodeStylerContext {
+                styler: self.styler.clone(),
+                db: self.db.clone(),
+                node: id,
+                vw: self.vw,
+                vh: self.vh,
+                scroll: self.scroll,
+            };
             f(&ctx);
         };
 
@@ -328,19 +297,17 @@ impl StylerAccess for NodeStylerContext {
         self.vh
     }
 
+    fn viewport_scroll(&self) -> Subpixel {
+        self.scroll
+    }
+
     fn root(&self) -> Box<dyn StylerAccess> {
         let tree = self.styler.tree();
         let root_element = tree
             .children(NodeId::ROOT)
             .find(|child| matches!(tree.nodes[child.0 as usize], NodeData::Element { .. }))
             .unwrap_or(NodeId::ROOT);
-        Box::new(NodeStylerContext::new(
-            self.styler.clone(),
-            self.db.clone(),
-            root_element,
-            self.vw,
-            self.vh,
-        ))
+        self.scoped(root_element)
     }
 
     fn is_intrinsic(&self) -> bool {

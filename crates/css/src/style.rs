@@ -566,7 +566,11 @@ impl Styler {
             let ParsedRule::Stylesheet { selectors, .. } = &self.rules[idx] else {
                 continue;
             };
-            if !selectors.0.iter().any(|s| selector_pseudo_kind(s).is_some()) {
+            if !selectors
+                .0
+                .iter()
+                .any(|s| selector_pseudo_kind(s).is_some())
+            {
                 continue;
             }
             let keys = selector_list_keys(selectors, &self.tree.interner);
@@ -595,10 +599,7 @@ impl Styler {
     /// `(winning declarations sans content, content string)`, or `None` when no
     /// rule matches or `content` is absent / `none` / `normal` / unsupported (all
     /// of which generate no box).
-    fn cascade_pseudo(
-        &self,
-        rule_idxs: &[usize],
-    ) -> Option<(Vec<Property<'static>>, String)> {
+    fn cascade_pseudo(&self, rule_idxs: &[usize]) -> Option<(Vec<Property<'static>>, String)> {
         // `rule_idxs` are the pseudo rules already known to match this
         // (origin, kind). Cascade them by (specificity, source order).
         let mut matched: Vec<(Specificity, usize)> = rule_idxs
@@ -651,12 +652,12 @@ impl Styler {
             PseudoKind::After => "::after",
         };
         let tag = self.tree.interner.get_or_intern(tag_name);
-        let pseudo = self.tree.apply_update(rewrite_html::DomUpdate::CreateNode(
-            NodeData::Element {
-                tag,
-                attributes: HashMap::new(),
-            },
-        ));
+        let pseudo =
+            self.tree
+                .apply_update(rewrite_html::DomUpdate::CreateNode(NodeData::Element {
+                    tag,
+                    attributes: HashMap::new(),
+                }));
         self.ensure_matched_slot(pseudo);
 
         // The generated text is a real child so it measures with the pseudo's
@@ -675,7 +676,8 @@ impl Styler {
         };
 
         for prop in decls {
-            self.db.set_property(pseudo, prop.clone(), Specificity::INLINE);
+            self.db
+                .set_property(pseudo, prop.clone(), Specificity::INLINE);
         }
 
         // ::before → DOM-first child (insert before the current first child);
@@ -686,15 +688,17 @@ impl Styler {
         };
         self.tree.insert_before(origin, pseudo, reference);
 
-        self.subscriptions.notify_dom(rewrite_core::DomBroadcast::CreateNode {
-            node: pseudo,
-            parent: origin,
-        });
-        if let Some(t) = text_node {
-            self.subscriptions.notify_dom(rewrite_core::DomBroadcast::CreateNode {
-                node: t,
-                parent: pseudo,
+        self.subscriptions
+            .notify_dom(rewrite_core::DomBroadcast::CreateNode {
+                node: pseudo,
+                parent: origin,
             });
+        if let Some(t) = text_node {
+            self.subscriptions
+                .notify_dom(rewrite_core::DomBroadcast::CreateNode {
+                    node: t,
+                    parent: pseudo,
+                });
         }
     }
 
@@ -767,7 +771,9 @@ impl Styler {
         // other (and a fully-auto svg gets a ratio for the layout's aspect path).
         let view_box: Option<(f32, f32)> = if tag == "svg" {
             self.tree.node_attribute(node_id, "viewBox").and_then(|vb| {
-                let nums: Vec<f32> = vb.split([' ', ',']).filter(|s| !s.is_empty())
+                let nums: Vec<f32> = vb
+                    .split([' ', ','])
+                    .filter(|s| !s.is_empty())
                     .filter_map(|s| s.parse::<f32>().ok())
                     .collect();
                 match nums.as_slice() {
@@ -790,7 +796,10 @@ impl Styler {
         if let Some((rw, rh)) = ratio {
             set(
                 node_id,
-                Property::AspectRatio(AspectRatio { auto: true, ratio: Some(Ratio(rw, rh)) }),
+                Property::AspectRatio(AspectRatio {
+                    auto: true,
+                    ratio: Some(Ratio(rw, rh)),
+                }),
             );
         }
 
@@ -1368,7 +1377,6 @@ impl Styler {
             })
             .collect();
 
-
         // Phase 1b (sequential, cheap): map each distinct signature to a
         // representative node, and resolve that representative's winners once.
         let mut rep: HashMap<&[usize], NodeId> = HashMap::new();
@@ -1406,7 +1414,6 @@ impl Styler {
             })
             .collect();
 
-
         // Notify changed properties sequentially (gated no-op during flush).
         for (node_id, winner) in changed {
             self.subscriptions.notify_property(node_id, winner);
@@ -1415,7 +1422,6 @@ impl Styler {
         // Substitute `var()` now that the full cascade (incl. custom properties)
         // is known, overwriting any unparsed placeholders with concrete values.
         self.resolve_variables();
-
 
         // All stylesheets parsed: the cascade is now final, so every node's
         // layout may be forced.

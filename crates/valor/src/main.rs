@@ -262,6 +262,18 @@ fn main() {
         .subscriptions()
         .add_subscriber(Box::new(CollectorSubscriber(collector.clone())));
 
+    // `VALOR_SCROLL=N` renders the document as if scrolled N px down: `position:
+    // fixed`/`sticky` elements reposition for that scroll offset. Set before load
+    // so the initial layout pull uses it.
+    let scroll_px = env_u32("VALOR_SCROLL", 0);
+    if scroll_px > 0 {
+        collector
+            .layout
+            .lock()
+            .expect("lock")
+            .set_scroll(rewrite_core::Subpixel::from_px(scroll_px as i32));
+    }
+
     // Load: a URL is fetched (with subresources); anything else is a local file.
     if target.starts_with("http://") || target.starts_with("https://") {
         eprintln!("loading {target} …");
@@ -362,7 +374,10 @@ fn main() {
                 Some(LProp::Display(d)) => format!("{d:?}"),
                 _ => "?".to_string(),
             };
-            let xf = match page.db.get_property(node, &LId::Transform(Default::default())) {
+            let xf = match page
+                .db
+                .get_property(node, &LId::Transform(Default::default()))
+            {
                 Some(LProp::Transform(t, _)) => format!("{t:?}"),
                 _ => "none".to_string(),
             };

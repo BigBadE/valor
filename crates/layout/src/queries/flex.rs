@@ -327,9 +327,11 @@ fn has_definite_main_size(styler: &dyn StylerAccess, axis: Axis) -> bool {
         styler.get_css_property(&prop),
         Some(
             Property::Width(
-                Size::LengthPercentage(LengthPercentage::Dimension(_)) | Size::FitContentFunction(_)
+                Size::LengthPercentage(LengthPercentage::Dimension(_))
+                    | Size::FitContentFunction(_)
             ) | Property::Height(
-                Size::LengthPercentage(LengthPercentage::Dimension(_)) | Size::FitContentFunction(_)
+                Size::LengthPercentage(LengthPercentage::Dimension(_))
+                    | Size::FitContentFunction(_)
             )
         )
     )
@@ -1183,7 +1185,10 @@ fn flex_aspect_ratio_main(styler: &dyn StylerAccess, axis: Axis) -> Option<&'sta
     );
     let cross_definite = matches!(
         styler.get_css_property(&cross_id),
-        Some(Property::Width(Size::LengthPercentage(_)) | Property::Height(Size::LengthPercentage(_)))
+        Some(
+            Property::Width(Size::LengthPercentage(_))
+                | Property::Height(Size::LengthPercentage(_))
+        )
     );
     if has_ratio && cross_definite {
         Some(match axis {
@@ -1360,8 +1365,15 @@ fn fused_flex_item_cross_h(
         let mr = resolve(css_prop!(MarginRight), node, styler).unwrap_or(Subpixel::ZERO);
         return Some(psize - pl - pr - bl - br - ml - mr);
     }
-    let content = content_based_size(styler, Axis::Horizontal).and_then(|f| resolve(f, node, styler))?;
-    Some(fit_content_cap(node, styler, Axis::Horizontal, content, resolve))
+    let content =
+        content_based_size(styler, Axis::Horizontal).and_then(|f| resolve(f, node, styler))?;
+    Some(fit_content_cap(
+        node,
+        styler,
+        Axis::Horizontal,
+        content,
+        resolve,
+    ))
 }
 
 /// Cap a non-stretched flex item's auto cross size at fit-content: a non-stretched
@@ -1450,8 +1462,15 @@ fn fused_flex_item_cross_v(
         let mb = resolve(css_prop!(MarginBottom), node, styler).unwrap_or(Subpixel::ZERO);
         return Some(psize - pt - pb - bt - bb - mt - mb);
     }
-    let content = content_based_size(styler, Axis::Vertical).and_then(|f| resolve(f, node, styler))?;
-    Some(fit_content_cap(node, styler, Axis::Vertical, content, resolve))
+    let content =
+        content_based_size(styler, Axis::Vertical).and_then(|f| resolve(f, node, styler))?;
+    Some(fit_content_cap(
+        node,
+        styler,
+        Axis::Vertical,
+        content,
+        resolve,
+    ))
 }
 
 /// Check if a size property is a percentage and return a formula that resolves
