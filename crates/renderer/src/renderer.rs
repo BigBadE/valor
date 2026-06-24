@@ -420,14 +420,16 @@ impl LayoutState {
     }
 
     /// Set the viewport's block-axis scroll offset (used by `position: fixed`/
-    /// `sticky` offsets). Stored as raw subpixels for the styler factory. This is
-    /// meant to be set BEFORE `finalize` (the resolver reads it on the initial
-    /// pull); the scroll offset is not yet a tracked resolver input, so changing
-    /// it after finalize needs a re-finalize to take effect (see the app's
-    /// scroll-render path).
+    /// `sticky` offsets) and invalidate the scroll dependency anchor, so the next
+    /// read of any fixed/sticky offset recomputes against the new scroll. The
+    /// stored value (raw subpixels) is what the styler factory hands to
+    /// `viewport_scroll`. Cheap when nothing is fixed/sticky — only entries that
+    /// recorded a scroll read are invalidated.
     pub fn set_scroll(&self, block_scroll: Subpixel) {
         self.factory_scroll
             .store(block_scroll.to_raw() as u32, Ordering::Relaxed);
+        self.ctx
+            .invalidate_inputs(&[rewrite_core::ResolveContext::scroll_key()]);
     }
 
     /// **Affine-delta resize.** Change the viewport width/height and propagate

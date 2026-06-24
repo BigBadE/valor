@@ -342,12 +342,16 @@ fn fused_sticky_offset(
         .and_then(|f| resolve(f, node, styler))
         .unwrap_or(Subpixel::ZERO)
         .to_f32();
-    // Only the block (vertical) axis tracks document scroll.
+    // Only the block (vertical) axis tracks document scroll. Record the scroll
+    // dependency so `set_scroll` invalidates this sticky offset.
     let (scroll, vp) = match axis {
-        Axis::Vertical => (
-            styler.viewport_scroll().to_f32(),
-            styler.viewport_height() as f32,
-        ),
+        Axis::Vertical => {
+            rewrite_core::record_scroll_read();
+            (
+                styler.viewport_scroll().to_f32(),
+                styler.viewport_height() as f32,
+            )
+        }
         Axis::Horizontal => (0.0, styler.viewport_width() as f32),
     };
 
@@ -425,6 +429,8 @@ fn fixed_offset_v(
     } else {
         Subpixel::ZERO
     };
+    // Record the scroll dependency so `set_scroll` invalidates this fixed offset.
+    rewrite_core::record_scroll_read();
     Some(styler.viewport_scroll() + base)
 }
 

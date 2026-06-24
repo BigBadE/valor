@@ -21,7 +21,7 @@ mod resolver;
 
 pub use resolver::{
     FloatSide, ResolveContext, StylerAccess, StylerFactory, css_sentinel, record_children_read,
-    record_css_read, record_viewport_height_read, record_viewport_width_read,
+    record_css_read, record_scroll_read, record_viewport_height_read, record_viewport_width_read,
 };
 
 use lightningcss::properties::PropertyId;

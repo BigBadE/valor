@@ -125,11 +125,16 @@ pub const CHILDREN_SENTINEL: usize = 54;
 const VIEWPORT_W_SENTINEL: usize = 55;
 /// Sentinel anchoring the viewport height (see [`VIEWPORT_W_SENTINEL`]).
 const VIEWPORT_H_SENTINEL: usize = 56;
+/// Sentinel anchoring the viewport's block-axis SCROLL offset. `position:
+/// fixed`/`sticky` offsets read `StylerAccess::viewport_scroll()` and record a
+/// dep on `(NodeId::ROOT, SCROLL_SENTINEL)` so a scroll bump invalidates exactly
+/// those offsets (and nothing else).
+const SCROLL_SENTINEL: usize = 57;
 
 /// Highest sentinel id. Any second key component `<= SENTINEL_MAX` is a
 /// sentinel (a per-property / structural dependency anchor); anything larger
 /// is a real `&'static Formula` pointer.
-const SENTINEL_MAX: usize = VIEWPORT_H_SENTINEL;
+const SENTINEL_MAX: usize = SCROLL_SENTINEL;
 
 /// High bit OR-ed into an imperative formula pointer to form a **batch key**
 /// `(container, imp_ptr | BATCH_BIT)`, kept distinct from the item-value key
@@ -366,6 +371,13 @@ pub fn record_viewport_width_read() {
 /// [`record_viewport_width_read`]).
 pub fn record_viewport_height_read() {
     record_dep((NodeId::ROOT, VIEWPORT_H_SENTINEL));
+}
+
+/// Record that the current force depends on the viewport SCROLL offset, so a
+/// `LayoutState::set_scroll` invalidates it. Called by `position: fixed`/`sticky`
+/// offset formulas alongside reading `StylerAccess::viewport_scroll`.
+pub fn record_scroll_read() {
+    record_dep((NodeId::ROOT, SCROLL_SENTINEL));
 }
 
 /// Which side an element floats to (`float: left | right`).
@@ -1120,6 +1132,13 @@ impl ResolveContext {
     /// The dependency anchor for viewport height (see [`Self::viewport_width_key`]).
     pub fn viewport_height_key() -> Key {
         (NodeId::ROOT, VIEWPORT_H_SENTINEL)
+    }
+
+    /// The dependency anchor for the viewport scroll offset (invalidate via
+    /// [`Self::invalidate_inputs`] to refresh `fixed`/`sticky` offsets). Paired
+    /// with `LayoutState::set_scroll`.
+    pub fn scroll_key() -> Key {
+        (NodeId::ROOT, SCROLL_SENTINEL)
     }
 
     /// Record that the current reader depends on the set of children that a

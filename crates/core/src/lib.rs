@@ -17,7 +17,7 @@ pub use formula::{
     LineAggregateParams, LineItemAggregateParams, MeasureAxis, MeasureMode, Operation,
     PrevLinesAggregateParams, QueryFn, ResolveContext, StylerAccess, StylerFactory,
     TextMeasurement, apply_operation, css_sentinel, record_children_read, record_css_read,
-    record_viewport_height_read, record_viewport_width_read,
+    record_scroll_read, record_viewport_height_read, record_viewport_width_read,
 };
 pub use rayon_dispatch::rayon_dispatch;
 pub use types::*;

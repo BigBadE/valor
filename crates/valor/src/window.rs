@@ -16,6 +16,11 @@ use winit::window::{Window, WindowId};
 
 type Surface = softbuffer::Surface<Rc<Window>, Rc<Window>>;
 
+/// Re-paints the document for a given block scroll offset (px), returning a
+/// fresh full-document canvas with `position: fixed`/`sticky` elements
+/// repositioned for that scroll. `None` → a static canvas (no re-layout).
+type Repaint = Box<dyn FnMut(u32) -> Canvas>;
+
 struct App {
     canvas: Canvas,
     view_w: u32,
@@ -23,6 +28,8 @@ struct App {
     scroll: u32,
     window: Option<Rc<Window>>,
     surface: Option<Surface>,
+    /// When set, scrolling re-lays-out + re-paints so fixed/sticky update.
+    repaint: Option<Repaint>,
 }
 
 impl App {
@@ -116,10 +123,18 @@ impl ApplicationHandler for App {
                     Key::Named(NamedKey::End) => self.scroll = max,
                     _ => return,
                 }
-                if self.scroll != prev
-                    && let Some(w) = &self.window
-                {
-                    w.request_redraw();
+                if self.scroll != prev {
+                    // Re-lay-out + re-paint for the new scroll so `position:
+                    // fixed`/`sticky` elements reposition (the resolver only
+                    // recomputes the scroll-dependent offsets). The blit below
+                    // still applies the bitmap scroll, so normal content scrolls
+                    // while fixed/sticky stay pinned/clamped in document space.
+                    if let Some(repaint) = self.repaint.as_mut() {
+                        self.canvas = repaint(self.scroll);
+                    }
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
                 }
             }
             _ => {}
@@ -128,8 +143,18 @@ impl ApplicationHandler for App {
 }
 
 /// Open a window showing `canvas`, with a `view_w`×`view_h` viewport. Blocks
-/// until the window is closed.
+/// until the window is closed. Static: scrolling just pans the bitmap.
 pub fn run(canvas: Canvas, view_w: u32, view_h: u32) {
+    run_with(canvas, view_w, view_h, None);
+}
+
+/// As [`run`], but `repaint` re-lays-out + re-paints on each scroll so
+/// `position: fixed`/`sticky` elements update live.
+pub fn run_dynamic(canvas: Canvas, view_w: u32, view_h: u32, repaint: Repaint) {
+    run_with(canvas, view_w, view_h, Some(repaint));
+}
+
+fn run_with(canvas: Canvas, view_w: u32, view_h: u32, repaint: Option<Repaint>) {
     let event_loop = EventLoop::new().expect("event loop");
     let mut app = App {
         canvas,
@@ -138,6 +163,7 @@ pub fn run(canvas: Canvas, view_w: u32, view_h: u32) {
         scroll: 0,
         window: None,
         surface: None,
+        repaint,
     };
     let _ = event_loop.run_app(&mut app);
 }
