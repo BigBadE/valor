@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<!-- CSS animations captured at a deterministic time: a paused animation shows
+     its 0% frame, and a long-delayed backwards-filling animation shows its 0%
+     frame throughout the capture window. Both are stable in Chrome and Valor. -->
+<html>
+<head>
+<style>
+  @keyframes grow {
+    from { width: 50px; height: 30px; }
+    to   { width: 250px; height: 90px; }
+  }
+  @keyframes shove {
+    from { margin-left: 40px; padding-top: 10px; }
+    to   { margin-left: 200px; padding-top: 50px; }
+  }
+  #paused {
+    width: 100px; height: 20px;
+    background-color: teal;
+    animation: grow 100s linear paused;
+  }
+  #delayed {
+    width: 120px; height: 25px;
+    background-color: orange;
+    animation: shove 50s linear 9999s backwards;
+  }
+  #after { width: 60%; height: 15px; background-color: purple; }
+</style>
+</head>
+<body>
+  <div id="paused"></div>
+  <div id="delayed"></div>
+  <div id="after"></div>
+</body>
+</html>

@@ -313,6 +313,15 @@ fn main() {
     // or `width:100%`) otherwise has no height source and collapses to 0.
     inject_image_intrinsics(&page.tree, &page.db, &collector.layout, &images);
 
+    // `VALOR_ANIM_T=ms` renders the document with the animation clock advanced
+    // to the given time — a deterministic snapshot of CSS animations mid-flight
+    // (headless twin of the live window's frame loop).
+    if let Ok(t) = std::env::var("VALOR_ANIM_T")
+        && let Ok(ms) = t.parse::<f64>()
+    {
+        collector.layout.lock().expect("lock").advance_clock(ms);
+    }
+
     let layout = collector.layout.lock().expect("lock");
 
     // Image height = the document's content height (clamped), so the render
@@ -447,24 +456,83 @@ fn main() {
         eprintln!(
             "opening window {vw}×{vh} (doc {img_h}px, {node_count} nodes) — arrows/PgUp/PgDn to scroll, Esc to quit"
         );
+        // Everything both per-event closures (scroll repaint + animation
+        // frames) need to re-paint the document.
+        struct RenderCtx {
+            tree: Arc<rewrite_html::DomTree>,
+            styler: Arc<rewrite_css::Styler>,
+            db: Arc<rewrite_core::Database>,
+            collector: Arc<LayoutCollector>,
+            images: rewrite_paint::ImageStore,
+            bg_images: rewrite_paint::ImageStore,
+            vw: u32,
+            img_h: u32,
+        }
+        impl RenderCtx {
+            fn paint(&self) -> rewrite_paint::Canvas {
+                let layout = self.collector.layout.lock().expect("lock");
+                rewrite_paint::paint_page(
+                    &self.tree,
+                    self.styler.clone(),
+                    self.db.clone(),
+                    &layout,
+                    &self.images,
+                    &self.bg_images,
+                    self.vw,
+                    self.img_h,
+                )
+            }
+        }
+        let ctx = std::rc::Rc::new(RenderCtx {
+            tree: page.tree.clone(),
+            styler: page.styler.clone(),
+            db: page.db.clone(),
+            collector,
+            images,
+            bg_images,
+            vw,
+            img_h,
+        });
         // Re-lay-out + re-paint on each scroll so `position: fixed`/`sticky`
         // elements reposition live (the resolver only recomputes the
         // scroll-dependent offsets; everything else is a cache hit).
+        let scroll_ctx = ctx.clone();
         let repaint: Box<dyn FnMut(u32) -> rewrite_paint::Canvas> = Box::new(move |scroll: u32| {
-            let layout = collector.layout.lock().expect("lock");
-            layout.set_scroll(rewrite_core::Subpixel::from_px(scroll as i32));
-            rewrite_paint::paint_page(
-                &page.tree,
-                page.styler.clone(),
-                page.db.clone(),
-                &layout,
-                &images,
-                &bg_images,
-                vw,
-                img_h,
-            )
+            scroll_ctx
+                .collector
+                .layout
+                .lock()
+                .expect("lock")
+                .set_scroll(rewrite_core::Subpixel::from_px(scroll as i32));
+            scroll_ctx.paint()
         });
-        window::run_dynamic(canvas, vw, vh, repaint);
+        // CSS transitions/animations: each frame advances the animation clock
+        // (interpolated values land in the style DB's override overlay and
+        // invalidate exactly the layout entries that read them) and re-paints,
+        // until nothing is running. Only wired when the page has any animation
+        // state, so static pages pay nothing.
+        let animate: Option<Box<dyn FnMut(f64) -> Option<rewrite_paint::Canvas>>> =
+            if page.styler.animator().has_state() {
+                let anim_ctx = ctx.clone();
+                let mut was_active = true;
+                Some(Box::new(move |now_ms: f64| {
+                    let active = anim_ctx
+                        .collector
+                        .layout
+                        .lock()
+                        .expect("lock")
+                        .advance_clock(now_ms);
+                    // One final settle frame after the last animation ends.
+                    if !active && !was_active {
+                        return None;
+                    }
+                    was_active = active;
+                    Some(anim_ctx.paint())
+                }))
+            } else {
+                None
+            };
+        window::run_dynamic(canvas, vw, vh, repaint, animate);
     } else {
         eprintln!("painting {vw}×{img_h} ({node_count} nodes) → {out}");
         if let Err(e) = canvas.write_png(std::path::Path::new(&out)) {

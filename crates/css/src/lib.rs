@@ -1,5 +1,6 @@
 //! CSS parsing.
 
+pub mod animation;
 mod media;
 mod parser;
 mod selectors;

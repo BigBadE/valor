@@ -282,7 +282,8 @@ fn load_site(url: &str) -> Outcome {
     let mut laid_out = 0usize;
     let mut text_len = 0usize;
     let debug = std::env::var_os("VALOR_SITE_DEBUG").is_some();
-    let mut laid_keys: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    let mut laid_keys: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
     let mut nobox_keys: std::collections::BTreeMap<String, usize> =
         std::collections::BTreeMap::new();
     {
@@ -341,9 +342,13 @@ fn load_site(url: &str) -> Outcome {
                             })
                             .flatten();
                         let key = element_key(tag, class.as_deref());
-                        *if laid { &mut laid_keys } else { &mut nobox_keys }
-                            .entry(key)
-                            .or_default() += 1;
+                        *if laid {
+                            &mut laid_keys
+                        } else {
+                            &mut nobox_keys
+                        }
+                        .entry(key)
+                        .or_default() += 1;
                     }
                 }
                 _ => continue,

@@ -75,6 +75,7 @@ impl Browser {
             tree.clone(),
             db.clone(),
             self.subscriptions.clone(),
+            self.viewport,
         ));
         let page = Page::new(
             &self.runtime,
@@ -103,6 +104,7 @@ impl Browser {
             tree.clone(),
             db.clone(),
             self.subscriptions.clone(),
+            self.viewport,
         ));
         Page::new(
             &self.runtime,
