@@ -20,7 +20,7 @@ use v8::{Context, ContextScope, CreateParams, Global, Isolate, Local, OwnedIsola
 mod dom;
 
 use dom::PendingScript;
-pub use dom::{DomBindings, RectQuery};
+pub use dom::{DomBindings, RectQuery, UsedValueQuery};
 
 /// Render `text` as a double-quoted JavaScript string literal (escaping quotes,
 /// backslashes, and newlines) for safe interpolation into evaluated source.
@@ -143,6 +143,15 @@ impl JsEngine {
     pub fn set_rect_query(&mut self, query: RectQuery) {
         if let Some(bindings) = self.bindings.as_deref() {
             bindings.set_rect_query(query);
+        }
+    }
+
+    /// Install the used-value source backing `getComputedStyle` for box-model
+    /// layout properties (margin/padding/border-width). Requires
+    /// [`Self::attach_dom`] first (no-op otherwise).
+    pub fn set_used_value_query(&mut self, query: UsedValueQuery) {
+        if let Some(bindings) = self.bindings.as_deref() {
+            bindings.set_used_value_query(query);
         }
     }
 

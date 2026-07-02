@@ -172,6 +172,29 @@ impl LayoutState {
         result
     }
 
+    /// Resolve a single box-model property (`margin-*`, `padding-*`,
+    /// `border-*-width`) to its *used* px value, matching the same resolver
+    /// layout consumes. Returns `None` for properties that have no box-model
+    /// used value (the caller then falls back to the cascaded value). This backs
+    /// `getComputedStyle`'s resolved-value view for layout properties.
+    pub fn used_property(&self, node: NodeId, prop_id: &PropertyId<'static>) -> Option<Subpixel> {
+        self.ctx.ensure_capacity(self.styler.tree().nodes.count());
+        let vw = self.ctx.viewport_width;
+        let vh = self.ctx.viewport_height;
+        let query_ctx = make_ctx(
+            &self.styler,
+            &self.db,
+            node,
+            vw,
+            vh,
+            Subpixel::raw(self.factory_scroll.load(Ordering::Relaxed) as i32),
+        );
+        let formula = property_query(&query_ctx, prop_id)?;
+        self.ctx
+            .resolve(formula, node, &query_ctx)
+            .map(|value| value.max(Subpixel::ZERO))
+    }
+
     /// Hit-test a viewport point: return the topmost node whose computed box
     /// contains `(x, y)`, in CSS pixels. "Topmost" follows stacking order
     /// (see [`Self::paints_above`]): `z-index` is scoped to the nearest common

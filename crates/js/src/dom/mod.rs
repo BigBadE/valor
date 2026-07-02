@@ -44,6 +44,12 @@ pub(crate) struct PendingFetch {
 /// instead of zeros — without the `js` crate depending on the renderer.
 pub type RectQuery = Box<dyn Fn(NodeId) -> Option<[f32; 4]>>;
 
+/// A callback resolving a node's *used* px value for a box-model CSS property
+/// (identified by its kebab-case name, e.g. `"margin-top"`), or `None` when the
+/// property has no box-model used value. Backs `getComputedStyle`'s resolved
+/// view for layout properties without the `js` crate depending on the renderer.
+pub type UsedValueQuery = Box<dyn Fn(NodeId, &str) -> Option<f32>>;
+
 /// A `<script>` element connected to the document that must still execute,
 /// drained by the event loop (which has the V8 scope needed to evaluate it).
 /// Dynamically-injected scripts (`document.head.appendChild(scriptEl)`) are how
@@ -76,6 +82,9 @@ pub struct DomBindings {
     pending_scripts: RefCell<VecDeque<PendingScript>>,
     /// Optional live-layout geometry source backing `getBoundingClientRect`.
     rect_query: RefCell<Option<RectQuery>>,
+    /// Optional used-value source backing `getComputedStyle` for box-model
+    /// layout properties (margin/padding/border-width).
+    used_value_query: RefCell<Option<UsedValueQuery>>,
     /// Monotonic count of content-affecting DOM mutations (node create/insert/
     /// remove, attribute/class/text writes). A quiescence watchdog reads this to
     /// tell "still building the page" from "spinning in JS with the DOM settled",
@@ -97,6 +106,7 @@ impl DomBindings {
             base: RefCell::new(None),
             pending_scripts: RefCell::new(VecDeque::new()),
             rect_query: RefCell::new(None),
+            used_value_query: RefCell::new(None),
             activity: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
@@ -130,6 +140,11 @@ impl DomBindings {
     /// Install the live-layout geometry source backing `getBoundingClientRect`.
     pub(crate) fn set_rect_query(&self, query: RectQuery) {
         *self.rect_query.borrow_mut() = Some(query);
+    }
+
+    /// Install the used-value source backing `getComputedStyle` layout props.
+    pub(crate) fn set_used_value_query(&self, query: UsedValueQuery) {
+        *self.used_value_query.borrow_mut() = Some(query);
     }
 
     /// Resolve `handle`'s border-box `[x, y, width, height]` via the installed
@@ -964,9 +979,72 @@ impl DomBindings {
         // Flush queued re-cascades so `getComputedStyle` reflects the latest
         // style (coalesced restyle — see `Styler::flush_pending_restyles`).
         self.styler.flush_pending_restyles();
-        self.node(handle)
-            .and_then(|node| self.styler.computed_property_css(node, name))
+        let Some(node) = self.node(handle) else {
+            return String::new();
+        };
+        // Resolved-value serialization: for layout (box-model / size / offset)
+        // properties, `getComputedStyle` must return the *used* px value (e.g.
+        // "200px"), not the specified cascaded value (e.g. "100%" / "auto").
+        // Non-layout props keep their cascaded value.
+        if let Some(px) = self.used_layout_value(node, name) {
+            return format_px(px);
+        }
+        self.styler
+            .computed_property_css(node, name)
             .unwrap_or_default()
+    }
+
+    /// Resolve `name` to a used px value if it is a resolved-value layout
+    /// property, else `None` (caller falls back to the cascaded value).
+    ///
+    /// * `width`/`height` and the box metrics come from the border-box rect
+    ///   (content box = border box minus padding+border), matching what layout
+    ///   committed.
+    /// * `top`/`left` map to the border-box offset; `right`/`bottom` are derived
+    ///   from the offset plus size (the used inset, not the cascaded one).
+    /// * `margin-*`, `padding-*`, `border-*-width` resolve through the layout
+    ///   resolver's per-side used values.
+    fn used_layout_value(&self, node: NodeId, name: &str) -> Option<f32> {
+        // Per-side box-model props resolve via the layout used-value query.
+        let is_box_side = matches!(
+            name,
+            "margin-top"
+                | "margin-right"
+                | "margin-bottom"
+                | "margin-left"
+                | "padding-top"
+                | "padding-right"
+                | "padding-bottom"
+                | "padding-left"
+                | "border-top-width"
+                | "border-right-width"
+                | "border-bottom-width"
+                | "border-left-width"
+        );
+        if is_box_side {
+            let borrow = self.used_value_query.borrow();
+            let query = borrow.as_ref()?;
+            return query(node, name);
+        }
+
+        // Size / offset props come from the committed border-box rect.
+        match name {
+            "width" | "height" | "top" | "left" | "right" | "bottom" => {
+                let borrow = self.rect_query.borrow();
+                let query = borrow.as_ref()?;
+                let [x, y, w, h] = query(node)?;
+                Some(match name {
+                    "width" => w,
+                    "height" => h,
+                    "top" => y,
+                    "left" => x,
+                    "right" => x + w,
+                    "bottom" => y + h,
+                    _ => unreachable!(),
+                })
+            }
+            _ => None,
+        }
     }
 
     /// Read the (lowercased) tag name.
@@ -1087,6 +1165,25 @@ impl DomBindings {
                 if matches!(self.tree.interner.resolve(tag),
                     "a" | "button" | "input" | "select" | "textarea"))
     }
+}
+
+/// Format a used px length the way `getComputedStyle` serializes it: a decimal
+/// with no trailing zeros, suffixed with `px` (e.g. `200px`, `12.5px`). Chrome
+/// rounds resolved values to a fixed precision; we trim to avoid float noise.
+fn format_px(value: f32) -> String {
+    // Round to hundredths to suppress subpixel float noise, then trim zeros.
+    let rounded = (f64::from(value) * 100.0).round() / 100.0;
+    let mut text = format!("{rounded}");
+    if text.contains('.') {
+        while text.ends_with('0') {
+            text.pop();
+        }
+        if text.ends_with('.') {
+            text.pop();
+        }
+    }
+    text.push_str("px");
+    text
 }
 
 /// Whether `tag` is a void (self-closing) HTML element — no closing tag or

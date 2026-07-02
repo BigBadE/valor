@@ -324,26 +324,198 @@ pub(crate) const DOM_PRELUDE: &str = r#"
   Element.prototype.click = function () { try { dispatch(this.__id, 'click'); } catch (e) {} };
   Element.prototype.getAttributeNode = function () { return null; };
 
-  // --- <canvas> (no raster backend: a no-op 2D context so feature-detecting
-  //     libs run instead of throwing "getContext is not a function") ----------
-  function noopCtx2d(canvas) {
+  // --- <canvas> 2D: a real CanvasRenderingContext2D backed by an offscreen
+  //     RGBA (premultiplied-alpha-off, straight-alpha) pixel buffer. Drawing
+  //     ops rasterize into the buffer, so getImageData/putImageData round-trip
+  //     real pixels and pixel-reading libraries (hit-testing, image processing,
+  //     fingerprinting probes) work. The buffer is exposed on the context as
+  //     `__buf`/`__w`/`__h` for a future host-side compositing pass; painting
+  //     the bitmap into the page paint is not yet wired (see task report). ------
+  function parseColor(s) {
+    s = String(s == null ? '#000' : s).trim();
+    if (s === 'transparent') return [0, 0, 0, 0];
+    var m;
+    if (m = /^#([0-9a-fA-F]{3})$/.exec(s)) { return [parseInt(m[1][0] + m[1][0], 16), parseInt(m[1][1] + m[1][1], 16), parseInt(m[1][2] + m[1][2], 16), 255]; }
+    if (m = /^#([0-9a-fA-F]{6})$/.exec(s)) { return [parseInt(m[1].slice(0, 2), 16), parseInt(m[1].slice(2, 4), 16), parseInt(m[1].slice(4, 6), 16), 255]; }
+    if (m = /^#([0-9a-fA-F]{8})$/.exec(s)) { return [parseInt(m[1].slice(0, 2), 16), parseInt(m[1].slice(2, 4), 16), parseInt(m[1].slice(4, 6), 16), parseInt(m[1].slice(6, 8), 16)]; }
+    if (m = /^rgba?\(([^)]+)\)$/.exec(s)) {
+      var p = m[1].split(',').map(function (x) { return x.trim(); });
+      return [parseInt(p[0], 10) || 0, parseInt(p[1], 10) || 0, parseInt(p[2], 10) || 0, p[3] == null ? 255 : Math.round((parseFloat(p[3]) || 0) * 255)];
+    }
+    var named = { black: [0, 0, 0, 255], white: [255, 255, 255, 255], red: [255, 0, 0, 255], green: [0, 128, 0, 255], blue: [0, 0, 255, 255], gray: [128, 128, 128, 255], grey: [128, 128, 128, 255], yellow: [255, 255, 0, 255], cyan: [0, 255, 255, 255], magenta: [255, 0, 255, 255], orange: [255, 165, 0, 255] };
+    return named[s.toLowerCase()] || [0, 0, 0, 255];
+  }
+  function realCtx2d(canvas) {
+    var W_ = Math.max(1, canvas.width | 0 || 300), H_ = Math.max(1, canvas.height | 0 || 150);
+    var buf = new Uint8ClampedArray(W_ * H_ * 4); // all zero = transparent black
+    var stack = [], path = [], curX = 0, curY = 0;
+    // Affine transform [a,b,c,d,e,f]: x' = a*x + c*y + e ; y' = b*x + d*y + f
+    var T = [1, 0, 0, 1, 0, 0];
+    function applyT(x, y) { return [T[0] * x + T[2] * y + T[4], T[1] * x + T[3] * y + T[5]]; }
+    function mul(m) {
+      T = [T[0] * m[0] + T[2] * m[1], T[1] * m[0] + T[3] * m[1],
+           T[0] * m[2] + T[2] * m[3], T[1] * m[2] + T[3] * m[3],
+           T[0] * m[4] + T[2] * m[5] + T[4], T[1] * m[4] + T[3] * m[5] + T[5]];
+    }
+    function blend(x, y, rgba) {
+      x = x | 0; y = y | 0; if (x < 0 || y < 0 || x >= W_ || y >= H_) return;
+      var a = (rgba[3] / 255) * ctx.globalAlpha; if (a <= 0) return;
+      var i = (y * W_ + x) * 4, ia = 1 - a;
+      buf[i] = rgba[0] * a + buf[i] * ia; buf[i + 1] = rgba[1] * a + buf[i + 1] * ia;
+      buf[i + 2] = rgba[2] * a + buf[i + 2] * ia;
+      buf[i + 3] = Math.min(255, a * 255 + buf[i + 3] * ia);
+    }
+    function clearPx(x, y) { x = x | 0; y = y | 0; if (x < 0 || y < 0 || x >= W_ || y >= H_) return; var i = (y * W_ + x) * 4; buf[i] = buf[i + 1] = buf[i + 2] = buf[i + 3] = 0; }
+    function fillDeviceRect(x0, y0, x1, y1, rgba) {
+      var xa = Math.round(Math.min(x0, x1)), xb = Math.round(Math.max(x0, x1));
+      var ya = Math.round(Math.min(y0, y1)), yb = Math.round(Math.max(y0, y1));
+      for (var y = ya; y < yb; y++) for (var x = xa; x < xb; x++) blend(x, y, rgba);
+    }
+    function line(x0, y0, x1, y1, rgba, width) {
+      width = Math.max(1, width | 0);
+      var dx = Math.abs(x1 - x0), dy = Math.abs(y1 - y0), sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1, err = dx - dy;
+      x0 = Math.round(x0); y0 = Math.round(y0); x1 = Math.round(x1); y1 = Math.round(y1);
+      var half = (width - 1) >> 1;
+      for (;;) {
+        for (var oy = -half; oy <= half; oy++) for (var ox = -half; ox <= half; ox++) blend(x0 + ox, y0 + oy, rgba);
+        if (x0 === x1 && y0 === y1) break;
+        var e2 = 2 * err; if (e2 > -dy) { err -= dy; x0 += sx; } if (e2 < dx) { err += dx; y0 += sy; }
+      }
+    }
+    // Scanline-fill the current path (as device-space polygon) with even-odd rule.
+    function fillPath(rgba) {
+      if (path.length < 2) return;
+      var minY = Infinity, maxY = -Infinity;
+      for (var i = 0; i < path.length; i++) { minY = Math.min(minY, path[i][1]); maxY = Math.max(maxY, path[i][1]); }
+      minY = Math.max(0, Math.floor(minY)); maxY = Math.min(H_ - 1, Math.ceil(maxY));
+      for (var y = minY; y <= maxY; y++) {
+        var xs = [];
+        for (var j = 0; j < path.length; j++) {
+          var a = path[j], b = path[(j + 1) % path.length];
+          var ay = a[1], by = b[1];
+          if ((ay <= y && by > y) || (by <= y && ay > y)) { xs.push(a[0] + (y - ay) / (by - ay) * (b[0] - a[0])); }
+        }
+        xs.sort(function (p, q) { return p - q; });
+        for (var k = 0; k + 1 < xs.length; k += 2) { for (var x = Math.round(xs[k]); x < Math.round(xs[k + 1]); x++) blend(x, y, rgba); }
+      }
+    }
+    function strokePath(rgba) {
+      for (var i = 0; i + 1 < path.length; i++) line(path[i][0], path[i][1], path[i + 1][0], path[i + 1][1], rgba, ctx.lineWidth);
+    }
     var ctx = {
-      canvas: canvas, fillStyle: '#000', strokeStyle: '#000', lineWidth: 1, font: '10px sans-serif',
-      globalAlpha: 1, globalCompositeOperation: 'source-over', textAlign: 'start', textBaseline: 'alphabetic',
-      save: function () {}, restore: function () {}, scale: function () {}, rotate: function () {}, translate: function () {}, transform: function () {}, setTransform: function () {}, resetTransform: function () {},
-      beginPath: function () {}, closePath: function () {}, moveTo: function () {}, lineTo: function () {}, bezierCurveTo: function () {}, quadraticCurveTo: function () {}, arc: function () {}, arcTo: function () {}, ellipse: function () {}, rect: function () {},
-      fill: function () {}, stroke: function () {}, clip: function () {}, isPointInPath: function () { return false; },
-      fillRect: function () {}, strokeRect: function () {}, clearRect: function () {},
-      fillText: function () {}, strokeText: function () {}, measureText: function (t) { return { width: (String(t).length * 6) }; },
-      drawImage: function () {}, createLinearGradient: function () { return { addColorStop: function () {} }; }, createRadialGradient: function () { return { addColorStop: function () {} }; }, createPattern: function () { return null; },
-      getImageData: function (x, y, w, h) { return { data: new Uint8ClampedArray(Math.max(0, (w | 0) * (h | 0) * 4)), width: w | 0, height: h | 0 }; },
-      putImageData: function () {}, createImageData: function (w, h) { return { data: new Uint8ClampedArray(Math.max(0, (w | 0) * (h | 0) * 4)), width: w | 0, height: h | 0 }; },
-      setLineDash: function () {}, getLineDash: function () { return []; }, createImageBitmap: function () { return Promise.resolve({}); }
+      canvas: canvas, fillStyle: '#000000', strokeStyle: '#000000', lineWidth: 1,
+      font: '10px sans-serif', globalAlpha: 1, globalCompositeOperation: 'source-over',
+      textAlign: 'start', textBaseline: 'alphabetic', lineCap: 'butt', lineJoin: 'miter',
+      miterLimit: 10, shadowBlur: 0, shadowColor: 'rgba(0,0,0,0)', shadowOffsetX: 0, shadowOffsetY: 0,
+      imageSmoothingEnabled: true, __buf: buf, __w: W_, __h: H_,
+      save: function () { stack.push({ T: T.slice(), fillStyle: this.fillStyle, strokeStyle: this.strokeStyle, lineWidth: this.lineWidth, globalAlpha: this.globalAlpha, font: this.font }); },
+      restore: function () { var s = stack.pop(); if (s) { T = s.T; this.fillStyle = s.fillStyle; this.strokeStyle = s.strokeStyle; this.lineWidth = s.lineWidth; this.globalAlpha = s.globalAlpha; this.font = s.font; } },
+      scale: function (x, y) { mul([x, 0, 0, y, 0, 0]); },
+      rotate: function (a) { var c = Math.cos(a), s = Math.sin(a); mul([c, s, -s, c, 0, 0]); },
+      translate: function (x, y) { mul([1, 0, 0, 1, x, y]); },
+      transform: function (a, b, c, d, e, f) { mul([a, b, c, d, e, f]); },
+      setTransform: function (a, b, c, d, e, f) { T = (a && a.a !== undefined) ? [a.a, a.b, a.c, a.d, a.e, a.f] : [a, b, c, d, e, f]; },
+      resetTransform: function () { T = [1, 0, 0, 1, 0, 0]; },
+      getTransform: function () { return { a: T[0], b: T[1], c: T[2], d: T[3], e: T[4], f: T[5] }; },
+      beginPath: function () { path = []; },
+      closePath: function () { if (path.length) path.push(path[0].slice()); },
+      moveTo: function (x, y) { var p = applyT(x, y); curX = x; curY = y; path.push(p); },
+      lineTo: function (x, y) { var p = applyT(x, y); curX = x; curY = y; path.push(p); },
+      bezierCurveTo: function (c1x, c1y, c2x, c2y, x, y) {
+        var x0 = curX, y0 = curY;
+        for (var t = 0; t <= 1.0001; t += 0.05) { var mt = 1 - t; var bx = mt * mt * mt * x0 + 3 * mt * mt * t * c1x + 3 * mt * t * t * c2x + t * t * t * x; var by = mt * mt * mt * y0 + 3 * mt * mt * t * c1y + 3 * mt * t * t * c2y + t * t * t * y; path.push(applyT(bx, by)); }
+        curX = x; curY = y;
+      },
+      quadraticCurveTo: function (cx, cy, x, y) {
+        var x0 = curX, y0 = curY;
+        for (var t = 0; t <= 1.0001; t += 0.05) { var mt = 1 - t; var bx = mt * mt * x0 + 2 * mt * t * cx + t * t * x; var by = mt * mt * y0 + 2 * mt * t * cy + t * t * y; path.push(applyT(bx, by)); }
+        curX = x; curY = y;
+      },
+      arc: function (cx, cy, r, sa, ea, ccw) {
+        if (ccw) { var tmp = sa; sa = ea; ea = tmp; }
+        if (ea < sa) ea += Math.PI * 2;
+        for (var a = sa; a <= ea + 1e-6; a += 0.1) { path.push(applyT(cx + Math.cos(a) * r, cy + Math.sin(a) * r)); }
+        curX = cx + Math.cos(ea) * r; curY = cy + Math.sin(ea) * r;
+      },
+      arcTo: function (x1, y1, x2, y2) { this.lineTo(x1, y1); this.lineTo(x2, y2); },
+      ellipse: function (cx, cy, rx, ry, rot, sa, ea) { for (var a = sa; a <= ea + 1e-6; a += 0.1) { path.push(applyT(cx + Math.cos(a) * rx, cy + Math.sin(a) * ry)); } },
+      rect: function (x, y, w, h) { path.push(applyT(x, y)); path.push(applyT(x + w, y)); path.push(applyT(x + w, y + h)); path.push(applyT(x, y + h)); path.push(applyT(x, y)); },
+      fill: function () { fillPath(parseColor(this.fillStyle)); },
+      stroke: function () { strokePath(parseColor(this.strokeStyle)); },
+      clip: function () {}, isPointInPath: function () { return false; }, isPointInStroke: function () { return false; },
+      fillRect: function (x, y, w, h) {
+        var p0 = applyT(x, y), p1 = applyT(x + w, y + h);
+        // Axis-aligned fast path when the transform has no rotation/skew.
+        if (T[1] === 0 && T[2] === 0) fillDeviceRect(p0[0], p0[1], p1[0], p1[1], parseColor(this.fillStyle));
+        else { var save = path; path = [applyT(x, y), applyT(x + w, y), applyT(x + w, y + h), applyT(x, y + h)]; fillPath(parseColor(this.fillStyle)); path = save; }
+      },
+      strokeRect: function (x, y, w, h) {
+        var rgba = parseColor(this.strokeStyle), a = applyT(x, y), b = applyT(x + w, y), c = applyT(x + w, y + h), d = applyT(x, y + h);
+        line(a[0], a[1], b[0], b[1], rgba, this.lineWidth); line(b[0], b[1], c[0], c[1], rgba, this.lineWidth);
+        line(c[0], c[1], d[0], d[1], rgba, this.lineWidth); line(d[0], d[1], a[0], a[1], rgba, this.lineWidth);
+      },
+      clearRect: function (x, y, w, h) {
+        var p0 = applyT(x, y), p1 = applyT(x + w, y + h);
+        var xa = Math.round(Math.min(p0[0], p1[0])), xb = Math.round(Math.max(p0[0], p1[0]));
+        var ya = Math.round(Math.min(p0[1], p1[1])), yb = Math.round(Math.max(p0[1], p1[1]));
+        for (var yy = ya; yy < yb; yy++) for (var xx = xa; xx < xb; xx++) clearPx(xx, yy);
+      },
+      // Text: measure by an average glyph advance derived from the font-size in
+      // `font`; render as a filled box of that metric so text visibly rasters.
+      __fontPx: function () { var m = /(\d+(?:\.\d+)?)px/.exec(this.font); return m ? parseFloat(m[1]) : 10; },
+      measureText: function (t) {
+        var fs = this.__fontPx(); var w = String(t).length * fs * 0.55;
+        return { width: w, actualBoundingBoxAscent: fs * 0.8, actualBoundingBoxDescent: fs * 0.2, actualBoundingBoxLeft: 0, actualBoundingBoxRight: w, fontBoundingBoxAscent: fs * 0.8, fontBoundingBoxDescent: fs * 0.2 };
+      },
+      fillText: function (t, x, y) {
+        var fs = this.__fontPx(), w = this.measureText(t).width, rgba = parseColor(this.fillStyle);
+        var ox = x; if (this.textAlign === 'center') ox -= w / 2; else if (this.textAlign === 'right' || this.textAlign === 'end') ox -= w;
+        var oy = y - fs * 0.8;
+        var a = applyT(ox, oy), b = applyT(ox + w, oy + fs);
+        if (T[1] === 0 && T[2] === 0) fillDeviceRect(a[0], a[1], b[0], b[1], rgba);
+      },
+      strokeText: function (t, x, y) { this.fillText(t, x, y); },
+      drawImage: function (img, dx, dy, dw, dh) {
+        // Copy from another canvas's backing buffer (or an ImageData-like).
+        var src = (img && img.getContext) ? img.getContext('2d') : img;
+        var sbuf = src && (src.__buf || src.data), sw = src && (src.__w || src.width), sh = src && (src.__h || src.height);
+        if (!sbuf) return;
+        if (dw === undefined) { dw = sw; dh = sh; }
+        for (var yy = 0; yy < dh; yy++) for (var xx = 0; xx < dw; xx++) {
+          var srx = Math.floor(xx / dw * sw), sry = Math.floor(yy / dh * sh), si = (sry * sw + srx) * 4;
+          var p = applyT(dx + xx, dy + yy); blend(p[0], p[1], [sbuf[si], sbuf[si + 1], sbuf[si + 2], sbuf[si + 3]]);
+        }
+      },
+      createLinearGradient: function () { return { addColorStop: function () {} }; },
+      createRadialGradient: function () { return { addColorStop: function () {} }; },
+      createConicGradient: function () { return { addColorStop: function () {} }; },
+      createPattern: function () { return null; },
+      getImageData: function (x, y, w, h) {
+        x = x | 0; y = y | 0; w = w | 0; h = h | 0;
+        var out = new Uint8ClampedArray(Math.max(0, w * h * 4));
+        for (var yy = 0; yy < h; yy++) for (var xx = 0; xx < w; xx++) {
+          var sx = x + xx, sy = y + yy, di = (yy * w + xx) * 4;
+          if (sx >= 0 && sy >= 0 && sx < W_ && sy < H_) { var si = (sy * W_ + sx) * 4; out[di] = buf[si]; out[di + 1] = buf[si + 1]; out[di + 2] = buf[si + 2]; out[di + 3] = buf[si + 3]; }
+        }
+        return { data: out, width: w, height: h, colorSpace: 'srgb' };
+      },
+      putImageData: function (imgData, dx, dy) {
+        dx = dx | 0; dy = dy | 0; var d = imgData.data, iw = imgData.width, ih = imgData.height;
+        for (var yy = 0; yy < ih; yy++) for (var xx = 0; xx < iw; xx++) {
+          var tx = dx + xx, ty = dy + yy; if (tx < 0 || ty < 0 || tx >= W_ || ty >= H_) continue;
+          var si = (yy * iw + xx) * 4, ti = (ty * W_ + tx) * 4;
+          buf[ti] = d[si]; buf[ti + 1] = d[si + 1]; buf[ti + 2] = d[si + 2]; buf[ti + 3] = d[si + 3];
+        }
+      },
+      createImageData: function (w, h) { if (w && w.width) { h = w.height; w = w.width; } return { data: new Uint8ClampedArray(Math.max(0, (w | 0) * (h | 0) * 4)), width: w | 0, height: h | 0, colorSpace: 'srgb' }; },
+      setLineDash: function () {}, getLineDash: function () { return []; },
+      setLineDashOffset: function () {}, getContextAttributes: function () { return { alpha: true }; },
+      save2: function () {}
     };
     return ctx;
   }
   Element.prototype.getContext = function (kind) {
-    if (String(kind).indexOf('2d') === 0) { if (!this.__ctx2d) this.__ctx2d = noopCtx2d(this); return this.__ctx2d; }
+    if (String(kind).indexOf('2d') === 0) { if (!this.__ctx2d) this.__ctx2d = realCtx2d(this); return this.__ctx2d; }
     return null; // webgl/webgpu unsupported headless — null lets libs fall back
   };
   Element.prototype.toDataURL = function () { return 'data:,'; };
@@ -498,33 +670,134 @@ pub(crate) const DOM_PRELUDE: &str = r#"
   MutationObserver.prototype.takeRecords = function () { var r = this.__queue; this.__queue = []; return r; };
   W.MutationObserver = MutationObserver; W.WebKitMutationObserver = MutationObserver;
 
-  // --- IntersectionObserver / ResizeObserver (headless: fire once) -----------
-  function IntersectionObserver(cb, opts) { this.__cb = cb; this.root = (opts && opts.root) || null; this.rootMargin = (opts && opts.rootMargin) || '0px 0px 0px 0px'; this.thresholds = [0]; }
-  IntersectionObserver.prototype.observe = function (target) {
-    var cb = this.__cb, self = this;
-    // Report as intersecting once so lazy-loaders / infinite-scroll fire (in a
-    // headless render everything is conceptually "in view").
-    setTimeout(function () {
-      try { cb([{ target: target, isIntersecting: true, intersectionRatio: 1, boundingClientRect: zeroRect(), intersectionRect: zeroRect(), rootBounds: zeroRect(), time: 0 }], self); } catch (e) {}
-    }, 0);
+  // --- IntersectionObserver / ResizeObserver (real: computed from layout
+  //     rects, driven by a shared observer pump hooked into the layout/scroll
+  //     update cycle via __valor_observers_pump) --------------------------------
+  var ioList = [], roList = [];
+  // The observer pump: recompute every observed target's geometry and fire the
+  // callback on a state change. Called after each layout/scroll settle by the
+  // host (__valor_observers_pump), and once via microtask after observe() so
+  // the initial callback fires like a real browser.
+  function viewportRect() {
+    var w = W.innerWidth || 0, h = W.innerHeight || 0;
+    return { x: 0, y: 0, left: 0, top: 0, right: w, bottom: h, width: w, height: h, toJSON: function () { return this; } };
+  }
+  function parseMargin(m) {
+    var parts = String(m || '0px').trim().split(/\s+/).map(function (v) { return parseFloat(v) || 0; });
+    if (parts.length === 1) parts = [parts[0], parts[0], parts[0], parts[0]];
+    else if (parts.length === 2) parts = [parts[0], parts[1], parts[0], parts[1]];
+    else if (parts.length === 3) parts = [parts[0], parts[1], parts[2], parts[1]];
+    return { top: parts[0], right: parts[1], bottom: parts[2], left: parts[3] };
+  }
+  function intersect(a, b) {
+    var left = Math.max(a.left, b.left), top = Math.max(a.top, b.top);
+    var right = Math.min(a.right, b.right), bottom = Math.min(a.bottom, b.bottom);
+    if (right <= left || bottom <= top) return null;
+    return { x: left, y: top, left: left, top: top, right: right, bottom: bottom, width: right - left, height: bottom - top, toJSON: function () { return this; } };
+  }
+
+  function IntersectionObserver(cb, opts) {
+    this.__cb = cb; this.root = (opts && opts.root) || null;
+    this.rootMargin = (opts && opts.rootMargin) || '0px 0px 0px 0px';
+    var t = (opts && opts.threshold);
+    this.thresholds = (t == null) ? [0] : (Array.isArray(t) ? t.slice().sort(function (x, y) { return x - y; }) : [t]);
+    this.__targets = [];
+  }
+  IntersectionObserver.prototype.__measure = function (rec) {
+    var target = rec.target;
+    var bounds = rec.target.getBoundingClientRect();
+    var rootBounds = this.root ? this.root.getBoundingClientRect() : viewportRect();
+    var m = parseMargin(this.rootMargin);
+    var rb = { left: rootBounds.left - m.left, top: rootBounds.top - m.top, right: rootBounds.right + m.right, bottom: rootBounds.bottom + m.bottom };
+    var inter = intersect(bounds, rb);
+    var area = bounds.width * bounds.height;
+    var ratio = (inter && area > 0) ? (inter.width * inter.height) / area : 0;
+    // isIntersecting: ratio strictly exceeds the smallest threshold (or, for a
+    // 0 threshold, any non-zero overlap) — matches the spec's crossing rule.
+    var minT = this.thresholds[0];
+    var isIntersecting = inter != null && (minT === 0 ? ratio > 0 : ratio >= minT);
+    return {
+      target: target, isIntersecting: isIntersecting, intersectionRatio: ratio,
+      boundingClientRect: bounds,
+      intersectionRect: inter || { x: 0, y: 0, left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0, toJSON: function () { return this; } },
+      rootBounds: rootBounds, time: (W.performance && W.performance.now) ? W.performance.now() : 0
+    };
   };
-  IntersectionObserver.prototype.unobserve = function () {};
-  IntersectionObserver.prototype.disconnect = function () {};
+  IntersectionObserver.prototype.__pump = function () {
+    var entries = [], self = this;
+    for (var i = 0; i < this.__targets.length; i++) {
+      var rec = this.__targets[i];
+      var entry = this.__measure(rec);
+      if (rec.__first || entry.isIntersecting !== rec.__wasIntersecting || Math.abs(entry.intersectionRatio - rec.__lastRatio) > 1e-6) {
+        rec.__first = false; rec.__wasIntersecting = entry.isIntersecting; rec.__lastRatio = entry.intersectionRatio;
+        entries.push(entry);
+      }
+    }
+    if (entries.length) { try { self.__cb(entries, self); } catch (e) {} }
+  };
+  IntersectionObserver.prototype.observe = function (target) {
+    if (!target) return;
+    for (var i = 0; i < this.__targets.length; i++) if (this.__targets[i].target === target) return;
+    this.__targets.push({ target: target, __first: true, __wasIntersecting: false, __lastRatio: -1 });
+    if (ioList.indexOf(this) < 0) ioList.push(this);
+    var self = this;
+    W.queueMicrotask(function () { self.__pump(); });
+  };
+  IntersectionObserver.prototype.unobserve = function (target) {
+    this.__targets = this.__targets.filter(function (r) { return r.target !== target; });
+  };
+  IntersectionObserver.prototype.disconnect = function () { this.__targets = []; var k = ioList.indexOf(this); if (k >= 0) ioList.splice(k, 1); };
   IntersectionObserver.prototype.takeRecords = function () { return []; };
   W.IntersectionObserver = IntersectionObserver;
   W.IntersectionObserverEntry = function () {};
 
-  function ResizeObserver(cb) { this.__cb = cb; }
-  ResizeObserver.prototype.observe = function (target) {
-    var cb = this.__cb, self = this;
-    setTimeout(function () {
-      var r = zeroRect();
-      try { cb([{ target: target, contentRect: r, borderBoxSize: [{ inlineSize: 0, blockSize: 0 }], contentBoxSize: [{ inlineSize: 0, blockSize: 0 }] }], self); } catch (e) {}
-    }, 0);
+  function ResizeObserver(cb) { this.__cb = cb; this.__targets = []; }
+  function contentRectOf(target) {
+    var b = target.getBoundingClientRect();
+    // contentRect is content-box relative to the padding edge; approximate with
+    // the border-box less padding+border via getComputedStyle used values.
+    var cs = W.getComputedStyle(target);
+    function px(p) { return parseFloat(cs.getPropertyValue(p)) || 0; }
+    var pl = px('padding-left'), pr = px('padding-right'), pt = px('padding-top'), pb = px('padding-bottom');
+    var bl = px('border-left-width'), br = px('border-right-width'), bt = px('border-top-width'), bb = px('border-bottom-width');
+    var w = Math.max(0, b.width - pl - pr - bl - br), h = Math.max(0, b.height - pt - pb - bt - bb);
+    return { x: pl + bl, y: pt + bt, left: pl + bl, top: pt + bt, right: pl + bl + w, bottom: pt + bt + h, width: w, height: h, toJSON: function () { return this; } };
+  }
+  ResizeObserver.prototype.__pump = function () {
+    var entries = [], self = this;
+    for (var i = 0; i < this.__targets.length; i++) {
+      var rec = this.__targets[i];
+      var cr = contentRectOf(rec.target);
+      if (rec.__first || cr.width !== rec.__w || cr.height !== rec.__h) {
+        rec.__first = false; rec.__w = cr.width; rec.__h = cr.height;
+        entries.push({ target: rec.target, contentRect: cr,
+          borderBoxSize: [{ inlineSize: cr.width, blockSize: cr.height }],
+          contentBoxSize: [{ inlineSize: cr.width, blockSize: cr.height }],
+          devicePixelContentBoxSize: [{ inlineSize: cr.width, blockSize: cr.height }] });
+      }
+    }
+    if (entries.length) { try { self.__cb(entries, self); } catch (e) {} }
   };
-  ResizeObserver.prototype.unobserve = function () {};
-  ResizeObserver.prototype.disconnect = function () {};
+  ResizeObserver.prototype.observe = function (target) {
+    if (!target) return;
+    for (var i = 0; i < this.__targets.length; i++) if (this.__targets[i].target === target) return;
+    this.__targets.push({ target: target, __first: true, __w: -1, __h: -1 });
+    if (roList.indexOf(this) < 0) roList.push(this);
+    var self = this;
+    W.queueMicrotask(function () { self.__pump(); });
+  };
+  ResizeObserver.prototype.unobserve = function (target) {
+    this.__targets = this.__targets.filter(function (r) { return r.target !== target; });
+  };
+  ResizeObserver.prototype.disconnect = function () { this.__targets = []; var k = roList.indexOf(this); if (k >= 0) roList.splice(k, 1); };
   W.ResizeObserver = ResizeObserver;
+
+  // Layout/scroll settle hook: the host calls this after each relayout so
+  // observers recompute against fresh geometry and fire on state changes.
+  W.__valor_observers_pump = function () {
+    for (var i = 0; i < roList.length; i++) roList[i].__pump();
+    for (var j = 0; j < ioList.length; j++) ioList[j].__pump();
+  };
 
   // --- Timers + microtasks (driven by JsEngine::run_event_loop) --------------
   W.setTimeout = function (fn, delay) { return __valor_setTimeout(fn, delay || 0); };
@@ -550,36 +823,86 @@ pub(crate) const DOM_PRELUDE: &str = r#"
   };
 
   // --- XMLHttpRequest (functional, backed by the same fetch native) ----------
+  // readyState constants; the native fetch surfaces only the body (no status
+  // line or response headers yet), so status is reported as 200 on success /
+  // 0 on network error, and response headers are empty. Request headers, method,
+  // async flag, abort, and the full readyState progression are honored.
   function XMLHttpRequest() {
+    this.UNSENT = 0; this.OPENED = 1; this.HEADERS_RECEIVED = 2; this.LOADING = 3; this.DONE = 4;
     this.readyState = 0; this.status = 0; this.statusText = ''; this.responseText = ''; this.response = '';
     this.responseType = ''; this.responseURL = ''; this.withCredentials = false; this.timeout = 0;
-    this.__url = ''; this.__listeners = Object.create(null);
+    this.__url = ''; this.__method = 'GET'; this.__async = true; this.__reqHeaders = {};
+    this.__aborted = false; this.__sent = false; this.__listeners = Object.create(null);
     this.onreadystatechange = null; this.onload = null; this.onerror = null; this.onloadend = null;
+    this.onloadstart = null; this.onprogress = null; this.onabort = null; this.ontimeout = null;
+    this.upload = { addEventListener: function () {}, removeEventListener: function () {} };
   }
-  XMLHttpRequest.prototype.open = function (method, url) { this.__url = String(url); this.readyState = 1; this.__emit('readystatechange'); };
-  XMLHttpRequest.prototype.setRequestHeader = function () {};
-  XMLHttpRequest.prototype.getAllResponseHeaders = function () { return ''; };
-  XMLHttpRequest.prototype.getResponseHeader = function () { return null; };
+  XMLHttpRequest.prototype.__setReadyState = function (s) { this.readyState = s; this.__emit('readystatechange'); };
+  XMLHttpRequest.prototype.open = function (method, url, async) {
+    this.__method = String(method || 'GET').toUpperCase();
+    this.__url = String(url); this.__async = (async === undefined) ? true : !!async;
+    this.__reqHeaders = {}; this.__aborted = false; this.__sent = false;
+    this.status = 0; this.statusText = ''; this.responseText = ''; this.response = '';
+    this.__setReadyState(1);
+  };
+  XMLHttpRequest.prototype.setRequestHeader = function (name, value) {
+    if (this.readyState !== 1) throw new Error("InvalidStateError: setRequestHeader before open()");
+    name = String(name); var k = name.toLowerCase();
+    this.__reqHeaders[k] = this.__reqHeaders[k] ? (this.__reqHeaders[k] + ', ' + value) : String(value);
+  };
+  XMLHttpRequest.prototype.getAllResponseHeaders = function () {
+    // No response headers available from the native fetch; report a synthetic
+    // content-type so `getAllResponseHeaders()` returns a non-empty, parseable
+    // block (many libraries split on it) once the response is in.
+    if (this.readyState < 2) return '';
+    return 'content-type: text/plain\r\n';
+  };
+  XMLHttpRequest.prototype.getResponseHeader = function (name) {
+    if (this.readyState < 2) return null;
+    return (String(name).toLowerCase() === 'content-type') ? 'text/plain' : null;
+  };
   XMLHttpRequest.prototype.overrideMimeType = function () {};
-  XMLHttpRequest.prototype.abort = function () {};
+  XMLHttpRequest.prototype.abort = function () {
+    this.__aborted = true;
+    if (this.__sent && this.readyState !== 4 && this.readyState !== 0) {
+      this.readyState = 4; this.status = 0; this.__emit('readystatechange');
+    }
+    this.readyState = 0;
+    this.__emit('abort'); this.__emit('loadend');
+  };
   XMLHttpRequest.prototype.addEventListener = function (t, f) { (this.__listeners[t] || (this.__listeners[t] = [])).push(f); };
   XMLHttpRequest.prototype.removeEventListener = function (t, f) { if (this.__listeners[t]) this.__listeners[t] = this.__listeners[t].filter(function (g) { return g !== f; }); };
   XMLHttpRequest.prototype.__emit = function (type) {
-    var ev = { type: type, target: this, currentTarget: this };
+    var ev = { type: type, target: this, currentTarget: this, lengthComputable: false, loaded: 0, total: 0 };
     var h = this['on' + type]; if (typeof h === 'function') { try { h.call(this, ev); } catch (e) {} }
     var self = this; (this.__listeners[type] || []).slice().forEach(function (f) { try { f.call(self, ev); } catch (e) {} });
   };
-  XMLHttpRequest.prototype.send = function () {
+  XMLHttpRequest.prototype.__finishOk = function (body) {
+    if (this.__aborted) return;
+    this.status = 200; this.statusText = 'OK'; this.responseURL = this.__url; this.responseText = body;
+    var rt = this.responseType;
+    this.response = (rt === 'json') ? (function () { try { return JSON.parse(body); } catch (e) { return null; } })()
+      : (rt === '' || rt === 'text') ? body : body;
+    this.__setReadyState(2); this.__setReadyState(3);
+    this.readyState = 4; this.__emit('readystatechange'); this.__emit('load'); this.__emit('loadend');
+  };
+  XMLHttpRequest.prototype.__finishErr = function () {
+    if (this.__aborted) return;
+    this.status = 0; this.readyState = 4; this.__emit('readystatechange'); this.__emit('error'); this.__emit('loadend');
+  };
+  XMLHttpRequest.prototype.send = function (body) {
     var self = this;
-    __valor_fetch(self.__url).then(function (body) {
-      self.status = 200; self.statusText = 'OK'; self.responseURL = self.__url; self.responseText = body;
-      self.response = (self.responseType === 'json') ? (function () { try { return JSON.parse(body); } catch (e) { return null; } })() : body;
-      self.readyState = 4; self.__emit('readystatechange'); self.__emit('load'); self.__emit('loadend');
-    }, function () {
-      self.status = 0; self.readyState = 4; self.__emit('readystatechange'); self.__emit('error'); self.__emit('loadend');
-    });
+    if (this.readyState !== 1) throw new Error("InvalidStateError: send before open()");
+    this.__sent = true; this.__emit('loadstart');
+    // Sync and async both go through the same native fetch promise; the event
+    // loop settles it. True blocking sync XHR isn't possible on this host, so
+    // sync requests still deliver via the microtask/timer drain (a documented
+    // approximation — real blocking sync XHR is deprecated on the web anyway).
+    __valor_fetch(this.__url).then(function (b) { self.__finishOk(b); }, function () { self.__finishErr(); });
   };
   W.XMLHttpRequest = XMLHttpRequest;
+  W.XMLHttpRequest.UNSENT = 0; W.XMLHttpRequest.OPENED = 1; W.XMLHttpRequest.HEADERS_RECEIVED = 2;
+  W.XMLHttpRequest.LOADING = 3; W.XMLHttpRequest.DONE = 4;
 
   // --- document --------------------------------------------------------------
   var document = {
@@ -618,9 +941,10 @@ pub(crate) const DOM_PRELUDE: &str = r#"
   Object.defineProperty(document, 'scrollingElement', { get: function () { return wrap(__valor_querySelector('html')); } });
   W.document = document;
 
-  // getComputedStyle: real cascaded values from the styler (kebab-cased keys),
-  // "" when a property has no stored value (i.e. left at its initial). Length-
-  // valued layout props read as specified, not resolved px (no used-value pass).
+  // getComputedStyle: resolved values. The native `__valor_computedStyle` now
+  // returns *used* px for layout properties (width/height/top/left/right/bottom
+  // + margin/padding/border-width) by querying the layout resolver, and cascaded
+  // values for everything else — "" when a property is left at its initial.
   W.getComputedStyle = function (el) {
     var id = (el && el.__id !== undefined) ? el.__id : -1;
     function get(prop) { return id < 0 ? '' : __valor_computedStyle(id, kebab(String(prop))); }

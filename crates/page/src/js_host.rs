@@ -71,6 +71,35 @@ impl LiveLayout {
             computed.height.map_or(0.0, |v| v.to_f32()),
         ])
     }
+
+    /// Resolve a box-model property (kebab-case `name`, e.g. `margin-top`) to
+    /// its used px value via the layout resolver, for `getComputedStyle`.
+    fn used_value(&self, node: NodeId, name: &str) -> Option<f32> {
+        let prop_id = box_model_property_id(name)?;
+        let state = self.ensure();
+        state.used_property(node, &prop_id).map(|value| value.to_f32())
+    }
+}
+
+/// Map a kebab-case box-model property name to its `PropertyId`. Only the
+/// per-side margin/padding/border-width properties that
+/// [`LayoutState::used_property`] can resolve are recognized.
+fn box_model_property_id(name: &str) -> Option<PropertyId<'static>> {
+    Some(match name {
+        "margin-top" => PropertyId::MarginTop,
+        "margin-right" => PropertyId::MarginRight,
+        "margin-bottom" => PropertyId::MarginBottom,
+        "margin-left" => PropertyId::MarginLeft,
+        "padding-top" => PropertyId::PaddingTop,
+        "padding-right" => PropertyId::PaddingRight,
+        "padding-bottom" => PropertyId::PaddingBottom,
+        "padding-left" => PropertyId::PaddingLeft,
+        "border-top-width" => PropertyId::BorderTopWidth,
+        "border-right-width" => PropertyId::BorderRightWidth,
+        "border-bottom-width" => PropertyId::BorderBottomWidth,
+        "border-left-width" => PropertyId::BorderLeftWidth,
+        _ => return None,
+    })
 }
 
 /// Forwards subscription events into a [`LiveLayout`]'s `LayoutState`. Holds a
@@ -177,7 +206,11 @@ pub(super) fn execute_scripts(page: &Page<'_>, scripts: Vec<ScriptSource>, base:
         viewport: page.viewport,
         state: RefCell::new(None),
     });
+    let live_used = live.clone();
     engine.set_rect_query(Box::new(move |node| live.rect(node)));
+    // Back `getComputedStyle` layout properties with the same resolver, so
+    // frameworks that read used values (e.g. width "200px", not "100%") work.
+    engine.set_used_value_query(Box::new(move |node, name| live_used.used_value(node, name)));
 
     // Arm the runaway-script watchdog: a thread that, once the JS phase outlasts
     // `JS_DEADLINE`, sets the engine's interrupt flag (to stop the event loop
@@ -295,6 +328,15 @@ pub(super) fn execute_scripts(page: &Page<'_>, scripts: Vec<ScriptSource>, base:
     page.styler.apply_replaced_size_hints_all();
     page.subscriptions.notify_finalize();
     prof.mark("flush_finalize");
+
+    // Layout has settled: run the observer pump so IntersectionObserver /
+    // ResizeObserver callbacks fire against the final geometry, then drain the
+    // microtasks/timers they schedule. Guarded by the same time budget so a
+    // callback that re-observes in a loop can't spin past the deadline.
+    if !timed_out() {
+        let _ = engine.eval("globalThis.__valor_observers_pump && __valor_observers_pump();");
+        let _ = engine.run_event_loop();
+    }
 
     prof.report(script_count, total_bytes, restyle_before, restyle_after);
 }
@@ -449,13 +491,68 @@ const BOOTSTRAP_JS: &str = r#"
   var W = globalThis;
   W.window = W; W.self = W; W.top = W; W.parent = W; W.frames = W;
   var u = W.__valor_url || {};
-  W.location = {
+  // location + history are wired together so a same-document URL update
+  // (pushState/replaceState, location.hash=, back/forward) keeps the two views
+  // consistent and fires popstate/hashchange without a full navigation. A
+  // cross-document navigation (assign/replace/reload to a different path) can't
+  // actually load in this headless host, so it degrades to a same-document URL
+  // rewrite (the SPA router that owns the page reacts to popstate either way).
+  function parseHref(href) {
+    var m = /^([a-zA-Z][a-zA-Z0-9+.-]*:)?(?:\/\/([^/?#]*))?([^?#]*)(\?[^#]*)?(#.*)?$/.exec(String(href)) || [];
+    var host = m[2] || '';
+    var hp = host.split(':');
+    return {
+      protocol: m[1] || 'https:', host: host, hostname: hp[0] || '', port: hp[1] || '',
+      pathname: m[3] || '/', search: m[4] || '', hash: m[5] || ''
+    };
+  }
+  function resolveHref(next) {
+    next = String(next);
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(next) || next.indexOf('//') === 0) return next;
+    var base = W.location.href;
+    if (next.charAt(0) === '#') return base.replace(/#.*$/, '') + next;
+    if (next.charAt(0) === '?') return base.replace(/[?#].*$/, '') + next;
+    if (next.charAt(0) === '/') {
+      var origin = base.match(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/?#]*/);
+      return (origin ? origin[0] : '') + next;
+    }
+    return base.replace(/[^/?#]*([?#].*)?$/, '') + next;
+  }
+  var locState = {
     href: u.href || 'about:blank', protocol: u.protocol || 'https:',
     host: u.host || '', hostname: u.hostname || '', port: u.port || '',
     pathname: u.pathname || '/', search: u.search || '', hash: u.hash || '',
-    origin: u.origin || 'null',
-    assign: function () {}, replace: function () {}, reload: function () {},
-    toString: function () { return this.href; }
+    origin: u.origin || 'null'
+  };
+  // Apply a resolved absolute href to the location fields, firing hashchange
+  // when only the fragment changed (never a cross-document load here).
+  function applyLocation(href, fireHash) {
+    var oldHref = locState.href;
+    var parts = parseHref(href);
+    locState.href = href; locState.protocol = parts.protocol; locState.host = parts.host;
+    locState.hostname = parts.hostname; locState.port = parts.port;
+    locState.pathname = parts.pathname; locState.search = parts.search; locState.hash = parts.hash;
+    if (fireHash && oldHref.replace(/#.*$/, '') === href.replace(/#.*$/, '') && oldHref !== href) {
+      var e = new W.Event('hashchange'); e.oldURL = oldHref; e.newURL = href;
+      e.target = W; e.currentTarget = W; W.dispatchEvent(e);
+    }
+  }
+  W.location = {
+    get href() { return locState.href; },
+    set href(v) { applyLocation(resolveHref(v), true); },
+    get protocol() { return locState.protocol; }, set protocol(v) { locState.protocol = v; },
+    get host() { return locState.host; }, get hostname() { return locState.hostname; },
+    get port() { return locState.port; }, get origin() { return locState.origin; },
+    get pathname() { return locState.pathname; },
+    set pathname(v) { applyLocation(resolveHref(v), false); },
+    get search() { return locState.search; },
+    set search(v) { applyLocation(resolveHref(v.charAt(0) === '?' ? v : '?' + v), false); },
+    get hash() { return locState.hash; },
+    set hash(v) { applyLocation(resolveHref(v.charAt(0) === '#' ? v : '#' + v), true); },
+    assign: function (url) { applyLocation(resolveHref(url), true); },
+    replace: function (url) { applyLocation(resolveHref(url), true); },
+    reload: function () {},
+    toString: function () { return locState.href; }
   };
   W.navigator = {
     userAgent: u.ua || 'Mozilla/5.0', appName: 'Netscape', appVersion: '5.0',
@@ -472,10 +569,43 @@ const BOOTSTRAP_JS: &str = r#"
     orientation: { type: 'landscape-primary', angle: 0,
                    addEventListener: function () {}, removeEventListener: function () {} }
   };
+  // A real session-history stack over the same-document location. pushState/
+  // replaceState update the current URL + state; back/forward/go move the
+  // cursor and fire popstate with the target entry's state (the SPA-router seam).
+  var histStack = [{ state: null, url: locState.href }];
+  var histIndex = 0;
+  function firePopstate(state) {
+    var e = new W.Event('popstate'); e.state = state; e.target = W; e.currentTarget = W;
+    W.dispatchEvent(e);
+  }
   W.history = {
-    length: 1, scrollRestoration: 'auto', state: null,
-    pushState: function () {}, replaceState: function () {},
-    back: function () {}, forward: function () {}, go: function () {}
+    scrollRestoration: 'auto',
+    get length() { return histStack.length; },
+    get state() { return histStack[histIndex].state; },
+    pushState: function (state, title, url) {
+      var href = (url == null) ? locState.href : resolveHref(url);
+      histStack.splice(histIndex + 1);
+      histStack.push({ state: state == null ? null : state, url: href });
+      histIndex = histStack.length - 1;
+      applyLocation(href, false);
+    },
+    replaceState: function (state, title, url) {
+      var href = (url == null) ? locState.href : resolveHref(url);
+      histStack[histIndex] = { state: state == null ? null : state, url: href };
+      applyLocation(href, false);
+    },
+    back: function () { this.go(-1); },
+    forward: function () { this.go(1); },
+    go: function (delta) {
+      delta = delta | 0;
+      if (delta === 0) { applyLocation(histStack[histIndex].url, false); return; }
+      var target = histIndex + delta;
+      if (target < 0 || target >= histStack.length) return;
+      histIndex = target;
+      var entry = histStack[histIndex];
+      applyLocation(entry.url, true);
+      firePopstate(entry.state);
+    }
   };
   W.devicePixelRatio = 1;
   W.innerWidth = 1280; W.innerHeight = 800; W.outerWidth = 1280; W.outerHeight = 800;
