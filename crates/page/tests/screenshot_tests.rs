@@ -104,7 +104,11 @@ fn valor_render(html: &str, width: u32, height: u32) -> Vec<u8> {
     page.load_html(stream::iter(vec![html_with_reset]));
 
     let layout = collector.layout.lock().expect("lock");
-    let images = rewrite_paint::ImageStore::new();
+    // Inline `<svg>` elements paint through the image store (rasterized at
+    // their laid-out box size), mirroring the valor binary's pipeline.
+    let mut svg_srcs = rewrite_paint::svg::SvgSources::new();
+    let mut images = rewrite_paint::svg::collect_inline_svgs(&page.tree, &page.db, &mut svg_srcs);
+    rewrite_paint::svg::rasterize_svgs_at_box_size(&svg_srcs, &layout, &mut images);
     let bg_images = rewrite_paint::ImageStore::new();
     let canvas = rewrite_paint::paint_page(
         &page.tree,

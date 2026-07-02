@@ -11,6 +11,8 @@
 //! over an opaque white base), encodable to PNG — the first visible rendering
 //! of the engine, and the substrate a window backend blits to the screen.
 
+pub mod svg;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 

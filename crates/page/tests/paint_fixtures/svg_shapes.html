@@ -1,0 +1,28 @@
+<!doctype html>
+<html>
+  <head><meta charset="utf-8" />
+    <style>
+      body { background: #ffffff; }
+      svg { display: block; }
+      .tinted { color: rgb(200, 40, 40); }
+    </style>
+  </head>
+  <body style="margin: 0">
+    <!-- big solid shapes: AA only affects thin edges, so the diff stays low -->
+    <svg width="300" height="200" viewBox="0 0 300 200">
+      <rect x="0" y="0" width="150" height="200" fill="#2255aa"></rect>
+      <rect x="150" y="0" width="150" height="100" fill="#22aa55"></rect>
+      <circle cx="225" cy="150" r="45" fill="#aa2255"></circle>
+    </svg>
+    <!-- upscaled from a small viewBox: exercises box-size re-rasterization -->
+    <svg width="200" height="200" viewBox="0 0 10 10">
+      <rect x="1" y="1" width="8" height="8" fill="#333333"></rect>
+    </svg>
+    <!-- currentColor inherits the embedding element's computed color -->
+    <div class="tinted">
+      <svg width="160" height="80" viewBox="0 0 160 80">
+        <rect x="0" y="0" width="160" height="80" fill="currentColor"></rect>
+      </svg>
+    </div>
+  </body>
+</html>

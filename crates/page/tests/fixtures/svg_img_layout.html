@@ -1,0 +1,23 @@
+<!doctype html>
+<html>
+  <head><meta charset="utf-8" />
+    <style>
+      img { display: inline-block; }
+      .css-sized { width: 96px; height: 96px; }
+      .bg {
+        width: 80px; height: 40px;
+        background-image: url("svg_img_icon.svg");
+        background-size: cover;
+      }
+    </style>
+  </head>
+  <body style="margin: 0">
+    <!-- attribute-sized SVG image: layout must not depend on the fetch, so
+         both dimensions are explicit (intrinsic sizing from the SVG itself is
+         exercised by the valor binary's image pipeline, not this harness) -->
+    <div><img id="a" src="svg_img_icon.svg" width="48" height="48"></div>
+    <div><img id="b" src="svg_img_icon.svg" class="css-sized" width="24" height="24"></div>
+    <!-- CSS background-image SVG: background never affects layout -->
+    <div id="c" class="bg"></div>
+  </body>
+</html>

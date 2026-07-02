@@ -12,6 +12,7 @@ rewrite_text = { path = "../text" }
 lightningcss = { workspace = true }
 cosmic-text = "0.17"
 png = "0.17"
+resvg = { version = "0.45", default-features = false }
 
 [lints]
 workspace = true
