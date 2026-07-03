@@ -146,6 +146,12 @@ impl StylerAccess for NodeStylerContext {
                 let tree = self.styler.tree();
                 let mut current = self.node;
                 while let Some(parent_id) = tree.parent(current) {
+                    // Anchor a dependency on each ancestor's `display`: a display
+                    // change (e.g. inline → block) can change which ancestor is
+                    // the block container, so anything routed through
+                    // `BlockContainer` must re-resolve. `db.get_property` does not
+                    // record a read on its own here.
+                    rewrite_core::record_css_read(parent_id, &PropertyId::Display);
                     let display = self.db.get_property(parent_id, &PropertyId::Display);
                     let is_inline = matches!(
                         display,

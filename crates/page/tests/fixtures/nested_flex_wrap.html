@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font: 16px monospace; }
+    .outer { display: flex; flex-direction: row; width: 400px; }
+    .outer-item { flex: 1 1 0; min-width: 0; }
+    .inner { display: flex; flex-direction: row; }
+    .inner-item { flex: 1 1 0; min-width: 0; }
+    .pad { flex: 3 1 0; min-width: 0; }
+  </style>
+</head>
+<body>
+  <div class="outer">
+    <div class="outer-item">
+      <div class="inner">
+        <div class="inner-item">The quick brown fox jumps over the lazy dog again today ok</div>
+        <div class="pad">x</div>
+      </div>
+    </div>
+    <div class="outer-item">side</div>
+    <div class="outer-item">side</div>
+    <div class="outer-item">side</div>
+  </div>
+</body>
+</html>
