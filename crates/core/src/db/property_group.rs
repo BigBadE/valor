@@ -89,7 +89,23 @@ pub fn classify(prop_id: &PropertyId<'static>) -> Option<PropertyGroup> {
         | PropertyId::Opacity
         | PropertyId::OutlineColor
         | PropertyId::OutlineStyle
-        | PropertyId::OutlineWidth => Some(PropertyGroup::Background),
+        | PropertyId::OutlineWidth
+        // Animation / transition configuration (non-inherited). Not visual
+        // themselves, but stored so the animator can read a node's
+        // transition/animation setup from the cascade. Routed to the
+        // Background group (misc non-inherited bucket).
+        | PropertyId::TransitionProperty(..)
+        | PropertyId::TransitionDuration(..)
+        | PropertyId::TransitionDelay(..)
+        | PropertyId::TransitionTimingFunction(..)
+        | PropertyId::AnimationName(..)
+        | PropertyId::AnimationDuration(..)
+        | PropertyId::AnimationTimingFunction(..)
+        | PropertyId::AnimationIterationCount(..)
+        | PropertyId::AnimationDirection(..)
+        | PropertyId::AnimationPlayState(..)
+        | PropertyId::AnimationDelay(..)
+        | PropertyId::AnimationFillMode(..) => Some(PropertyGroup::Background),
 
         // ── Box model (non-inherited) ────────────────────────────
         PropertyId::Width

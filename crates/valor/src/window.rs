@@ -21,6 +21,12 @@ type Surface = softbuffer::Surface<Rc<Window>, Rc<Window>>;
 /// repositioned for that scroll. `None` → a static canvas (no re-layout).
 type Repaint = Box<dyn FnMut(u32) -> Canvas>;
 
+/// Advances the animation clock to the given document time (ms since the
+/// window opened) and re-paints. Returns `Some(canvas)` when anything moved
+/// (or a final settle frame), `None` once all transitions/animations are done
+/// — the loop then stops scheduling frames until another event arrives.
+type Animate = Box<dyn FnMut(f64) -> Option<Canvas>>;
+
 struct App {
     canvas: Canvas,
     view_w: u32,
@@ -30,6 +36,12 @@ struct App {
     surface: Option<Surface>,
     /// When set, scrolling re-lays-out + re-paints so fixed/sticky update.
     repaint: Option<Repaint>,
+    /// When set, CSS transitions/animations drive per-frame re-paints: each
+    /// frame advances the shared animation clock (see
+    /// `LayoutState::advance_clock`) and repaints while anything is running.
+    animate: Option<Animate>,
+    /// Document time origin for the animation clock.
+    start: std::time::Instant,
 }
 
 impl App {
@@ -140,21 +152,54 @@ impl ApplicationHandler for App {
             _ => {}
         }
     }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        use winit::event_loop::ControlFlow;
+        let Some(animate) = self.animate.as_mut() else {
+            return;
+        };
+        let now_ms = self.start.elapsed().as_secs_f64() * 1000.0;
+        if let Some(canvas) = animate(now_ms) {
+            self.canvas = canvas;
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+            // ~60 fps while transitions/animations run.
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                std::time::Instant::now() + std::time::Duration::from_millis(16),
+            ));
+        } else {
+            event_loop.set_control_flow(ControlFlow::Wait);
+        }
+    }
 }
 
 /// Open a window showing `canvas`, with a `view_w`×`view_h` viewport. Blocks
 /// until the window is closed. Static: scrolling just pans the bitmap.
 pub fn run(canvas: Canvas, view_w: u32, view_h: u32) {
-    run_with(canvas, view_w, view_h, None);
+    run_with(canvas, view_w, view_h, None, None);
 }
 
 /// As [`run`], but `repaint` re-lays-out + re-paints on each scroll so
-/// `position: fixed`/`sticky` elements update live.
-pub fn run_dynamic(canvas: Canvas, view_w: u32, view_h: u32, repaint: Repaint) {
-    run_with(canvas, view_w, view_h, Some(repaint));
+/// `position: fixed`/`sticky` elements update live, and `animate` (when set)
+/// drives the CSS transition/animation clock each frame.
+pub fn run_dynamic(
+    canvas: Canvas,
+    view_w: u32,
+    view_h: u32,
+    repaint: Repaint,
+    animate: Option<Animate>,
+) {
+    run_with(canvas, view_w, view_h, Some(repaint), animate);
 }
 
-fn run_with(canvas: Canvas, view_w: u32, view_h: u32, repaint: Option<Repaint>) {
+fn run_with(
+    canvas: Canvas,
+    view_w: u32,
+    view_h: u32,
+    repaint: Option<Repaint>,
+    animate: Option<Animate>,
+) {
     let event_loop = EventLoop::new().expect("event loop");
     let mut app = App {
         canvas,
@@ -164,6 +209,8 @@ fn run_with(canvas: Canvas, view_w: u32, view_h: u32, repaint: Option<Repaint>) 
         window: None,
         surface: None,
         repaint,
+        animate,
+        start: std::time::Instant::now(),
     };
     let _ = event_loop.run_app(&mut app);
 }

@@ -439,7 +439,34 @@ impl LayoutState {
     pub fn resize(&mut self, viewport_width: u32, viewport_height: u32) {
         self.factory_vw.store(viewport_width, Ordering::Relaxed);
         self.factory_vh.store(viewport_height, Ordering::Relaxed);
+        // Re-evaluate `@media` gating first: a resize can turn media-gated rules
+        // on/off, which re-cascades the affected nodes and notifies changed
+        // properties (invalidating the layout entries that read them) *before*
+        // the viewport input itself is bumped below. Cheap when the document has
+        // no `@media` rules.
+        self.styler
+            .reevaluate_media(viewport_width, viewport_height);
         self.ctx.resize(viewport_width, viewport_height);
+    }
+
+    /// Advance the animation/transition clock to `now_ms` (elapsed document
+    /// time): tick the styler's animator (which recomputes every in-flight
+    /// transition/animation and writes the interpolated values into the
+    /// database's override overlay), invalidate the layout entries that read
+    /// any value that moved, and bump the resolver's clock input for
+    /// `Formula::Clock` readers. Called once per frame by the app loop.
+    /// Returns `true` while any transition/animation is still running (the
+    /// caller keeps scheduling frames).
+    pub fn advance_clock(&mut self, now_ms: f64) -> bool {
+        let tick = self.styler.tick_animations(now_ms);
+        for (node, property) in &tick.changed {
+            self.on_property_change(*node, property);
+        }
+        for (node, prop_id) in &tick.removed {
+            self.on_property_removed(*node, prop_id);
+        }
+        self.ctx.advance_clock(now_ms);
+        tick.active
     }
 
     /// Set the viewport's block-axis scroll offset (used by `position: fixed`/

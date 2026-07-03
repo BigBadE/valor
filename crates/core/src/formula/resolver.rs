@@ -130,11 +130,22 @@ const VIEWPORT_H_SENTINEL: usize = 56;
 /// dep on `(NodeId::ROOT, SCROLL_SENTINEL)` so a scroll bump invalidates exactly
 /// those offsets (and nothing else).
 const SCROLL_SENTINEL: usize = 57;
+/// Sentinel anchoring the animation/transition **clock** (elapsed document time
+/// in milliseconds). Time-varying computed values (transition/animation
+/// interpolation via `Formula::Clock`) record a read of
+/// `(NodeId::ROOT, CLOCK_SENTINEL)`, so advancing the clock — via
+/// [`ResolveContext::advance_clock`] — invalidates exactly the interpolated
+/// entries and nothing else. Mirrors `VIEWPORT_*`/`SCROLL` exactly.
+///
+/// INTEGRATION NOTE (for the layout-track merge): this is the ONLY new sentinel
+/// added by the animation track. It is `58`, one past `SCROLL_SENTINEL` (57),
+/// and `SENTINEL_MAX` was bumped from `SCROLL_SENTINEL` to `CLOCK_SENTINEL`.
+const CLOCK_SENTINEL: usize = 58;
 
 /// Highest sentinel id. Any second key component `<= SENTINEL_MAX` is a
 /// sentinel (a per-property / structural dependency anchor); anything larger
 /// is a real `&'static Formula` pointer.
-const SENTINEL_MAX: usize = SCROLL_SENTINEL;
+const SENTINEL_MAX: usize = CLOCK_SENTINEL;
 
 /// High bit OR-ed into an imperative formula pointer to form a **batch key**
 /// `(container, imp_ptr | BATCH_BIT)`, kept distinct from the item-value key
@@ -380,6 +391,14 @@ pub fn record_scroll_read() {
     record_dep((NodeId::ROOT, SCROLL_SENTINEL));
 }
 
+/// Record that the current force depends on the animation/transition CLOCK, so
+/// advancing time (via [`ResolveContext::advance_clock`]) invalidates it. Called
+/// by `Formula::Clock` and by any interpolating value formula that reads the
+/// current document time.
+pub fn record_clock_read() {
+    record_dep((NodeId::ROOT, CLOCK_SENTINEL));
+}
+
 /// Which side an element floats to (`float: left | right`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FloatSide {
@@ -611,6 +630,12 @@ pub struct ResolveContext {
     pub viewport_width: u32,
     /// Viewport height in pixels.
     pub viewport_height: u32,
+
+    /// Animation/transition clock: elapsed document time in milliseconds.
+    /// Advanced by the app frame loop via [`Self::advance_clock`]; read by
+    /// `Formula::Clock`. An `AtomicU64` (bits of an `f64`) so a shared `&self`
+    /// interpolation read is lock-free, mirroring `current`/`track_deps`.
+    clock_ms: std::sync::atomic::AtomicU64,
 }
 
 thread_local! {
@@ -640,7 +665,31 @@ impl ResolveContext {
             factory,
             viewport_width,
             viewport_height,
+            clock_ms: std::sync::atomic::AtomicU64::new(0.0f64.to_bits()),
         }
+    }
+
+    /// The current animation clock (elapsed document time, ms).
+    #[must_use]
+    pub fn clock_ms(&self) -> f64 {
+        f64::from_bits(self.clock_ms.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Advance (set) the animation clock to `now_ms` and invalidate exactly the
+    /// formulas that read it (transition/animation interpolation). Called once
+    /// per frame by the app loop. No-op'ing this leaves the last rendered frame
+    /// pinned — time-varying values only change when the clock does.
+    pub fn advance_clock(&mut self, now_ms: f64) {
+        self.clock_ms
+            .store(now_ms.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        self.invalidate_inputs(&[(NodeId::ROOT, CLOCK_SENTINEL)]);
+    }
+
+    /// The dependency anchor for the animation clock (invalidate to refresh
+    /// every interpolated value). Paired with [`Self::advance_clock`].
+    #[must_use]
+    pub fn clock_key() -> Key {
+        (NodeId::ROOT, CLOCK_SENTINEL)
     }
 
     /// Number of materialized cache entries (for profiling working-set size).
@@ -668,6 +717,7 @@ impl ResolveContext {
                     match unsafe { &*(ptr as *const Formula) } {
                         Formula::Constant(_) => "Constant",
                         Formula::ViewportWidth | Formula::ViewportHeight => "Viewport",
+                        Formula::Clock => "Clock",
                         Formula::BinOp(..) => "BinOp",
                         Formula::CssValue(_) => "CssValue",
                         Formula::CssValueOrDefault(..) => "CssValueOrDefault",
@@ -991,12 +1041,14 @@ impl ResolveContext {
                 }
             }
             // Everything else: opaque to the affine analysis, recompute.
+            // (`Clock` is a time input, never affine in the viewport.)
             Formula::InlineMeasure(..)
             | Formula::LineAggregate(_)
             | Formula::LineItemAggregate(_)
             | Formula::PrevLinesAggregate(_)
             | Formula::Imperative(_)
-            | Formula::Compute(_) => None,
+            | Formula::Compute(_)
+            | Formula::Clock => None,
         }
     }
 
@@ -1265,9 +1317,10 @@ impl ResolveContext {
         styler: &dyn StylerAccess,
     ) -> Option<Subpixel> {
         match formula {
-            Formula::BinOp(..) | Formula::ViewportWidth | Formula::ViewportHeight => {
-                self.resolve_inner(formula, node, styler)
-            }
+            Formula::BinOp(..)
+            | Formula::ViewportWidth
+            | Formula::ViewportHeight
+            | Formula::Clock => self.resolve_inner(formula, node, styler),
             _ => self.resolve(formula, node, styler),
         }
     }
@@ -1505,6 +1558,14 @@ impl ResolveContext {
             Formula::ViewportHeight => {
                 record_dep((NodeId::ROOT, VIEWPORT_H_SENTINEL));
                 Some(Subpixel::from_px(self.viewport_height as i32))
+            }
+            Formula::Clock => {
+                record_clock_read();
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    reason = "clock ms fits f32 for any realistic session length"
+                )]
+                Some(Subpixel::from_f32(self.clock_ms() as f32))
             }
             Formula::BinOp(oper, lhs, rhs) => {
                 // Fuse same-node arithmetic into THIS entry: inlineable operands

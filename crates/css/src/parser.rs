@@ -84,13 +84,36 @@ pub enum ParsedRule {
     Stylesheet {
         selectors: SelectorList<'static>,
         properties: Properties,
+        /// The `@media` condition(s) this rule is nested inside, if any (the
+        /// AND of all enclosing `@media` blocks, collapsed into one list). When
+        /// `None` the rule always applies. When `Some`, the rule is live only
+        /// while the list matches the *current* viewport — so a resize can flip
+        /// it on/off. Evaluated at parse time for the initial cascade and again
+        /// on resize via [`crate::Styler::reevaluate_media`].
+        media: Option<std::sync::Arc<lightningcss::media_query::MediaList<'static>>>,
     },
     /// An inline style rule targeting a specific node.
     Inline {
         node_id: rewrite_core::NodeId,
         properties: Properties,
     },
+    /// A `@keyframes` rule. Not a style rule at all: the styler registers it
+    /// with its [`crate::animation::Animator`] instead of the cascade (it never
+    /// matches a node, carries no properties, and has zero specificity).
+    Keyframes {
+        /// The animation name (`@keyframes NAME`).
+        name: String,
+        /// The parsed frames, sorted by offset.
+        frames: crate::animation::Keyframes,
+    },
 }
+
+/// The empty property set returned for rule variants that carry no
+/// declarations (`@keyframes`).
+static EMPTY_PROPERTIES: Properties = Properties {
+    normal: Vec::new(),
+    important: Vec::new(),
+};
 
 impl ParsedRule {
     /// Check if this rule applies to the given node.
@@ -102,6 +125,7 @@ impl ParsedRule {
             Self::Inline {
                 node_id: target, ..
             } => *target == node_id,
+            Self::Keyframes { .. } => false,
         }
     }
 
@@ -115,14 +139,36 @@ impl ParsedRule {
                 sel.iter_raw_match_order()
                     .any(|c| matches!(c, lightningcss::selector::Component::Combinator(_)))
             }),
-            Self::Inline { .. } => false,
+            Self::Inline { .. } | Self::Keyframes { .. } => false,
         }
+    }
+
+    /// The `@media` list gating this rule, if any (see the `media` field). A
+    /// rule with `None` is unconditional; a rule with `Some(list)` is live only
+    /// while `list` matches the current viewport.
+    #[must_use]
+    pub fn media(&self) -> Option<&lightningcss::media_query::MediaList<'static>> {
+        match self {
+            Self::Stylesheet { media, .. } => media.as_deref(),
+            Self::Inline { .. } | Self::Keyframes { .. } => None,
+        }
+    }
+
+    /// Whether this rule's `@media` gate matches the given viewport (always true
+    /// for an unconditional rule). Combined with selector matching to decide
+    /// whether the rule contributes to a node's cascade at this viewport.
+    #[must_use]
+    pub fn media_matches(&self, viewport_width: u32, viewport_height: u32) -> bool {
+        self.media().is_none_or(|list| {
+            crate::media::media_list_matches(list, viewport_width, viewport_height)
+        })
     }
 
     /// Get the properties for this rule.
     pub fn properties(&self) -> &Properties {
         match self {
             Self::Stylesheet { properties, .. } | Self::Inline { properties, .. } => properties,
+            Self::Keyframes { .. } => &EMPTY_PROPERTIES,
         }
     }
 
@@ -142,6 +188,7 @@ impl ParsedRule {
                 rewrite_core::Specificity::new(ids, classes, elements)
             }
             Self::Inline { .. } => rewrite_core::Specificity::INLINE,
+            Self::Keyframes { .. } => rewrite_core::Specificity::ZERO,
         }
     }
 }
@@ -282,6 +329,7 @@ fn parse_and_emit<F: Fn(ParsedRule)>(
         callback,
         import_callback,
         viewport,
+        None,
         &mut rules,
         &mut last_line_col,
     );
@@ -305,9 +353,14 @@ fn collect_rules<F: Fn(ParsedRule)>(
     callback: &F,
     import_callback: &dyn Fn(String),
     viewport: (u32, u32),
+    // The `@media` list this rule list is nested inside (the innermost enclosing
+    // `@media` block), or `None` at top level. Rules are *tagged* with it rather
+    // than dropped when it doesn't match, so a later resize can re-evaluate it.
+    media: Option<&std::sync::Arc<lightningcss::media_query::MediaList<'static>>>,
     out: &mut Vec<ParsedRule>,
     last_line_col: &mut Option<(u32, u32)>,
 ) {
+    use lightningcss::traits::IntoOwned;
     for rule in rule_list {
         match rule {
             CssRule::Style(style_rule) => {
@@ -315,6 +368,7 @@ fn collect_rules<F: Fn(ParsedRule)>(
                 out.push(ParsedRule::Stylesheet {
                     selectors: style_rule.selectors.into_owned(),
                     properties: style_rule.declarations.into(),
+                    media: media.cloned(),
                 });
             }
             CssRule::Import(import_rule) => {
@@ -322,16 +376,27 @@ fn collect_rules<F: Fn(ParsedRule)>(
             }
             CssRule::Media(media_rule) => {
                 *last_line_col = Some((media_rule.loc.line, media_rule.loc.column));
-                if crate::media::media_list_matches(&media_rule.query, viewport.0, viewport.1) {
-                    collect_rules(
-                        media_rule.rules.0,
-                        callback,
-                        import_callback,
-                        viewport,
-                        out,
-                        last_line_col,
-                    );
-                }
+                // Always descend. Nested `@media` blocks combine as a logical
+                // AND; the common case is a single (un-nested) block, so an
+                // inner block without an outer one just carries its own list.
+                // Deeply-nested media (rare) currently keeps only the innermost
+                // list — an AND-collapse of arbitrary nesting is a TODO — which
+                // is correct for the ubiquitous single-level `@media` and the
+                // only shape our fixtures/real pages hit.
+                let inner = std::sync::Arc::new(media_rule.query.clone().into_owned());
+                collect_rules(
+                    media_rule.rules.0,
+                    callback,
+                    import_callback,
+                    viewport,
+                    Some(&inner),
+                    out,
+                    last_line_col,
+                );
+            }
+            CssRule::Keyframes(kf_rule) => {
+                *last_line_col = Some((kf_rule.loc.line, kf_rule.loc.column));
+                out.push(parse_keyframes_rule(&kf_rule));
             }
             CssRule::Supports(supports_rule) => {
                 *last_line_col = Some((supports_rule.loc.line, supports_rule.loc.column));
@@ -341,6 +406,7 @@ fn collect_rules<F: Fn(ParsedRule)>(
                         callback,
                         import_callback,
                         viewport,
+                        media,
                         out,
                         last_line_col,
                     );
@@ -348,6 +414,40 @@ fn collect_rules<F: Fn(ParsedRule)>(
             }
             _ => {}
         }
+    }
+}
+
+/// Convert a lightningcss `@keyframes` rule into a [`ParsedRule::Keyframes`]:
+/// each keyframe's declarations are longhand-expanded (via [`Properties`]) and
+/// fanned out to one [`crate::animation::Frame`] per selector offset, sorted
+/// ascending. `!important` is ignored inside keyframes per spec.
+fn parse_keyframes_rule(rule: &lightningcss::rules::keyframes::KeyframesRule<'_>) -> ParsedRule {
+    use lightningcss::rules::keyframes::{KeyframeSelector, KeyframesName};
+    let name = match &rule.name {
+        KeyframesName::Ident(ident) => ident.0.to_string(),
+        KeyframesName::Custom(s) => s.to_string(),
+    };
+    let mut frames: Vec<crate::animation::Frame> = Vec::new();
+    for keyframe in &rule.keyframes {
+        let props: Properties = keyframe.declarations.clone().into();
+        for selector in &keyframe.selectors {
+            let offset = match selector {
+                KeyframeSelector::From => 0.0,
+                KeyframeSelector::To => 1.0,
+                KeyframeSelector::Percentage(pct) => pct.0,
+                KeyframeSelector::TimelineRangePercentage(_) => continue,
+            };
+            // Per spec, `!important` declarations are dropped in keyframes.
+            frames.push(crate::animation::Frame {
+                offset: offset.clamp(0.0, 1.0),
+                props: props.normal.clone(),
+            });
+        }
+    }
+    frames.sort_by(|a, b| a.offset.total_cmp(&b.offset));
+    ParsedRule::Keyframes {
+        name,
+        frames: crate::animation::Keyframes { frames },
     }
 }
 

@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<!-- Transition configuration on a static page: nothing ever changes, so the
+     `transition-*` properties must not perturb the computed layout at all.
+     NOTE: the Chrome harness injects its CSS reset AFTER load, so transitions
+     here must only cover properties the reset never changes (width,
+     background-color, transform, opacity) — `transition: all` would animate
+     the reset's own font-size change in Chrome and capture mid-flight. -->
+<html>
+<head>
+<style>
+  .card {
+    /* No margins: a margined block followed by a margin-less one hits a
+       pre-existing Valor margin quirk unrelated to transitions. */
+    width: 200px;
+    height: 40px;
+    padding: 5px;
+    background-color: #336699;
+    transition: width 300ms ease-in-out 50ms, background-color 1s linear;
+  }
+  .bez {
+    width: 150px;
+    height: 30px;
+    transition: transform 2s cubic-bezier(0.2, 0.8, 0.4, 1), opacity 500ms ease-in;
+  }
+</style>
+</head>
+<body>
+  <div class="card"></div>
+  <div class="card" style="width: 120px"></div>
+  <div class="bez"></div>
+</body>
+</html>

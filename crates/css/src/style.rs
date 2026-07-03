@@ -160,11 +160,30 @@ pub struct Styler {
     /// The safe form of incremental matching: no work for a write that provably
     /// can't affect style (the framework `data-`/`aria-*` churn pattern).
     referenced_attrs: dashmap::DashSet<Box<str>, FxBuildHasher>,
+    /// Current viewport `(width, height)` in CSS px, packed as `(w << 32) | h`.
+    /// Drives `@media` gating: a rule nested in `@media` contributes to a node's
+    /// cascade only while its query matches this viewport. Updated on resize by
+    /// [`Self::reevaluate_media`], which then re-cascades the affected nodes.
+    viewport: std::sync::atomic::AtomicU64,
+    /// CSS transitions + animations engine: `@keyframes` registry, in-flight
+    /// transition/animation state, and the tick that writes interpolated values
+    /// into the database's override overlay. See [`crate::animation`].
+    animator: crate::animation::Animator,
 }
 
 impl Styler {
     /// Create a new Styler with the given tree, database, and subscriptions.
-    pub fn new(tree: Arc<DomTree>, db: Arc<Database>, subscriptions: Arc<Subscriptions>) -> Self {
+    ///
+    /// `viewport` is the initial `(width, height)` in CSS px used to evaluate
+    /// `@media` gating for the first cascade; a resize updates it via
+    /// [`Self::reevaluate_media`].
+    pub fn new(
+        tree: Arc<DomTree>,
+        db: Arc<Database>,
+        subscriptions: Arc<Subscriptions>,
+        viewport: (u32, u32),
+    ) -> Self {
+        let packed = (u64::from(viewport.0) << 32) | u64::from(viewport.1);
         Self {
             rules: boxcar::Vec::new(),
             matched_rules: boxcar::Vec::new(),
@@ -182,7 +201,94 @@ impl Styler {
             subscriptions,
             pending_restyle: std::sync::Mutex::new(Vec::new()),
             referenced_attrs: dashmap::DashSet::with_hasher(FxBuildHasher),
+            viewport: std::sync::atomic::AtomicU64::new(packed),
+            animator: crate::animation::Animator::default(),
         }
+    }
+
+    /// The page's animation/transition engine (`@keyframes` registry + running
+    /// state). Exposed for the frame loop (`tick_animations`) and tests.
+    #[must_use]
+    pub fn animator(&self) -> &crate::animation::Animator {
+        &self.animator
+    }
+
+    /// Advance the animation clock to `now_ms` (elapsed document time in ms):
+    /// recompute every in-flight transition/animation and write the
+    /// interpolated values into the database overlay. Returns the tick result —
+    /// the caller invalidates layout for the changed/removed properties and
+    /// keeps scheduling frames while `active`.
+    pub fn tick_animations(&self, now_ms: f64) -> crate::animation::TickResult {
+        self.animator.tick(now_ms, &self.db)
+    }
+
+    /// The current viewport `(width, height)` in CSS px used for `@media` gating.
+    #[must_use]
+    pub fn viewport(&self) -> (u32, u32) {
+        let packed = self.viewport.load(std::sync::atomic::Ordering::Relaxed);
+        #[allow(clippy::cast_possible_truncation)]
+        (((packed >> 32) as u32), (packed & 0xFFFF_FFFF) as u32)
+    }
+
+    /// Whether stylesheet rule `idx`'s `@media` gate matches the current
+    /// viewport. Unconditional rules (no `@media`) are always active. Fast path:
+    /// if no `@media` rules have ever been seen, this is a single load + branch.
+    #[must_use]
+    fn media_active(&self, idx: usize) -> bool {
+        let (w, h) = self.viewport();
+        self.rules[idx].media_matches(w, h)
+    }
+
+    /// Selector-match AND media-gate for rule `idx` against `node`. Every place
+    /// that decides whether a stylesheet rule contributes to a node's cascade
+    /// funnels through here so `@media` gating is applied uniformly.
+    #[must_use]
+    fn rule_active(&self, idx: usize, node: NodeId) -> bool {
+        self.media_active(idx) && self.rules[idx].matches(node, &self.tree)
+    }
+
+    /// Re-evaluate `@media` gating for a new viewport and re-cascade any node
+    /// whose set of active rules changes. Called by the app/renderer on resize
+    /// *before* laying out at the new size, so the cascade (and thus layout)
+    /// reflects the media rules that apply at the new viewport. Zero-cost when
+    /// the document has no `@media` rules, and only touches nodes that are
+    /// candidates of a media-gated rule whose match actually flipped.
+    pub fn reevaluate_media(&self, viewport_width: u32, viewport_height: u32) {
+        let old = self.viewport();
+        let new = (viewport_width, viewport_height);
+        if old == new {
+            return;
+        }
+        // Collect the candidate nodes of every media-gated rule whose match
+        // state differs between the old and new viewport. Those are exactly the
+        // nodes whose active-rule set can change; re-cascade them.
+        let mut affected: Vec<NodeId> = Vec::new();
+        for (_idx, rule) in self.rules.iter() {
+            let Some(list) = rule.media() else { continue };
+            let was = crate::media::media_list_matches(list, old.0, old.1);
+            let now = crate::media::media_list_matches(list, new.0, new.1);
+            if was == now {
+                continue;
+            }
+            // This rule turns on or off — every node it could match is affected.
+            if let ParsedRule::Stylesheet { selectors, .. } = rule {
+                let keys = selector_list_keys(selectors, &self.tree.interner);
+                for node in self.candidate_nodes(&keys) {
+                    affected.push(node);
+                }
+            }
+        }
+        // Publish the new viewport before re-cascading so `rule_active` /
+        // `cascade_winner` see the new gating.
+        let packed = (u64::from(new.0) << 32) | u64::from(new.1);
+        self.viewport
+            .store(packed, std::sync::atomic::Ordering::Relaxed);
+        if affected.is_empty() {
+            return;
+        }
+        affected.sort_unstable_by_key(|n| n.0);
+        affected.dedup();
+        self.restyle_node_set(&affected);
     }
 
     /// Queue `node` for a coalesced re-cascade (see [`Self::flush_pending_restyles`]).
@@ -406,10 +512,29 @@ impl Styler {
     /// overwrites. `set_property` returns `false` when the value is unchanged
     /// (or unclassified), letting us skip the expensive incremental relayout.
     fn notify_if_changed(&self, node: NodeId, property: &Property<'static>) {
+        // Transition trigger: once the cascade is final (post-parse dynamic
+        // changes only), capture the outgoing computed value of an animatable
+        // property BEFORE overwriting it, so a covering `transition-*` config
+        // can interpolate from it. Cheap gate: never reads for non-animatable
+        // properties or during initial parse.
+        let prop_id = property.property_id();
+        let old = if self.parse_done.load(std::sync::atomic::Ordering::Acquire)
+            && crate::animation::is_animatable(&prop_id)
+        {
+            self.db.get_property_base(node, &prop_id)
+        } else {
+            None
+        };
         if self
             .db
             .set_property(node, property.clone(), Specificity::INLINE)
         {
+            if let Some(old_value) = old {
+                self.animator
+                    .maybe_start_transition(node, &old_value, property, &self.db);
+            }
+            // Register/rebuild animations when `animation-*` longhands land.
+            self.animator.observe_property(node, property, &self.db);
             self.subscriptions.notify_property(node, property);
         }
     }
@@ -419,6 +544,12 @@ impl Styler {
     /// The rule is indexed by its subject-compound key(s); only nodes carrying
     /// one of those keys (or every node, for a universal selector) are tested.
     pub fn add_rule(&self, rule: ParsedRule) {
+        // `@keyframes` rules feed the animator's registry, not the cascade:
+        // they never match a node and carry no cascading declarations.
+        if let ParsedRule::Keyframes { name, frames } = rule {
+            self.animator.add_keyframes(name, frames);
+            return;
+        }
         let rule_idx = self.rules.count();
         let keys = match &rule {
             ParsedRule::Stylesheet { selectors, .. } => {
@@ -430,6 +561,8 @@ impl Styler {
                 Some(selector_list_keys(selectors, &self.tree.interner))
             }
             ParsedRule::Inline { .. } => None,
+            // Handled (and returned) above; never stored in the rule table.
+            ParsedRule::Keyframes { .. } => unreachable!("keyframes intercepted above"),
         };
         self.rules.push(rule);
 
@@ -462,13 +595,13 @@ impl Styler {
         if candidates.len() >= PARALLEL_MATCH_THRESHOLD {
             use rayon::prelude::*;
             candidates.into_par_iter().for_each(|node_id| {
-                if self.rules[rule_idx].matches(node_id, &self.tree) {
+                if self.rule_active(rule_idx, node_id) {
                     self.apply_rule(node_id, rule_idx);
                 }
             });
         } else {
             for node_id in candidates {
-                if self.rules[rule_idx].matches(node_id, &self.tree) {
+                if self.rule_active(rule_idx, node_id) {
                     self.apply_rule(node_id, rule_idx);
                 }
             }
@@ -511,7 +644,7 @@ impl Styler {
 
         // Apply candidate stylesheet rules in source order.
         for idx in self.candidate_rules_from_keys(&keys) {
-            if self.rules[idx].matches(node_id, &self.tree) {
+            if self.rule_active(idx, node_id) {
                 self.apply_rule(node_id, idx);
             }
         }
@@ -866,7 +999,7 @@ impl Styler {
             if node_rules.iter().any(|(_, &i)| i == idx) {
                 continue;
             }
-            if self.rules[idx].matches(node_id, &self.tree) {
+            if self.rule_active(idx, node_id) {
                 self.apply_rule(node_id, idx);
             }
         }
@@ -981,6 +1114,12 @@ impl Styler {
         let mut best_spec = Specificity::ZERO;
 
         for (_, &rule_idx) in node_rules.iter() {
+            // A media-gated rule contributes only while its query matches the
+            // current viewport (a resize can turn it off without rebuilding
+            // `matched_rules`).
+            if !self.media_active(rule_idx) {
+                continue;
+            }
             let rule = &self.rules[rule_idx];
             let spec = rule.specificity();
             let props = rule.properties();
@@ -1271,7 +1410,7 @@ impl Styler {
         s.matched.clear();
         for i in 0..s.candidates.len() {
             let idx = s.candidates[i];
-            if self.rules[idx].matches(node, &self.tree) {
+            if self.rule_active(idx, node) {
                 s.matched.push(idx);
             }
         }
@@ -1284,7 +1423,7 @@ impl Styler {
             let keep = if self.inline_rules.contains(&idx) {
                 current_inline == Some(idx)
             } else {
-                self.rules[idx].matches(node, &self.tree)
+                self.rule_active(idx, node)
             };
             if keep && !s.matched.contains(&idx) {
                 s.matched.push(idx);
@@ -1320,6 +1459,13 @@ impl Styler {
         for i in 0..s.db_pids.len() {
             let pid = s.db_pids[i].clone();
             if !s.now_set.contains(&pid) && self.db.remove_property(node, &pid) {
+                // `animation-name` going away cancels the node's animations and
+                // drops their overrides (reads revert to the cascade).
+                if matches!(pid, PropertyId::AnimationName(..)) {
+                    for cleared in self.animator.clear_node_animations(node, &self.db) {
+                        self.subscriptions.notify_property_removed(node, &cleared);
+                    }
+                }
                 self.subscriptions.notify_property_removed(node, &pid);
             }
         }
@@ -1415,7 +1561,12 @@ impl Styler {
             .collect();
 
         // Notify changed properties sequentially (gated no-op during flush).
+        // Animation registration also happens here (the parallel apply wrote
+        // every `animation-*` longhand already, so the config reads are
+        // complete) — applying each animation's t=0 state before finalize, so
+        // the initial layout pull sees it.
         for (node_id, winner) in changed {
+            self.animator.observe_property(node_id, winner, &self.db);
             self.subscriptions.notify_property(node_id, winner);
         }
 

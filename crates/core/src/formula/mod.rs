@@ -243,6 +243,12 @@ pub enum Formula {
     /// The viewport height in pixels.
     ViewportHeight,
 
+    /// The animation/transition clock: elapsed document time in milliseconds,
+    /// as a `Subpixel` (whole-ms granularity is ample for interpolation). Reads
+    /// record a dependency on the clock input, so advancing the clock
+    /// re-resolves the interpolated value. See `ResolveContext::advance_clock`.
+    Clock,
+
     /// Binary operation: lhs op rhs.
     BinOp(Operation, &'static Self, &'static Self),
 
@@ -505,6 +511,7 @@ impl Formula {
             Formula::Constant(_)
             | Formula::ViewportWidth
             | Formula::ViewportHeight
+            | Formula::Clock
             | Formula::InlineMeasure(_, _, _)
             | Formula::Imperative(_)
             | Formula::Compute(_) => {}
@@ -560,7 +567,10 @@ impl Formula {
                     | PropertyId::FontStyle
                     | PropertyId::LineHeight
             ),
-            Formula::Constant(_) | Formula::ViewportWidth | Formula::ViewportHeight => false,
+            Formula::Constant(_)
+            | Formula::ViewportWidth
+            | Formula::ViewportHeight
+            | Formula::Clock => false,
         }
     }
 
@@ -614,7 +624,10 @@ impl Formula {
     /// Recursive helper for `dependency_flags`.
     fn collect_dependency_flags(&self, flags: &mut DependencyFlags) {
         match self {
-            Formula::Constant(_) => {}
+            // Clock is a time input: invalidation flows through the resolver's
+            // CLOCK sentinel (recorded at resolve time), not the eager-push
+            // DependencyFlags graph, so it contributes no flags here.
+            Formula::Constant(_) | Formula::Clock => {}
             Formula::ViewportWidth | Formula::ViewportHeight => {
                 flags.insert(DependencyFlags::VIEWPORT);
             }

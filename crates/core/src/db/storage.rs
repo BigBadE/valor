@@ -9,6 +9,7 @@ use crate::db::property_group::{PropertyGroup, classify};
 use crate::db::sparse_tree::SparseTree;
 use crate::db::tree_access::TreeAccess;
 use crate::{NodeId, Specificity};
+use dashmap::DashMap;
 use lightningcss::properties::border::LineStyle;
 use lightningcss::properties::{Property, PropertyId};
 use std::sync::Arc;
@@ -41,6 +42,20 @@ pub struct Database {
     /// multicol routing skip its per-node container probe on the (overwhelmingly
     /// common) multicol-free page. Per-database, like [`Self::has_floats`].
     has_columns: AtomicBool,
+    /// Animated computed-value overrides (CSS transitions / animations).
+    ///
+    /// While a transition or animation is running on a `(node, property)`, the
+    /// animator writes the *interpolated* value here each clock tick; reads via
+    /// [`Self::get_property`] see the override instead of the cascade value (the
+    /// cascade keeps the underlying target, readable via
+    /// [`Self::get_property_base`]). Both layout (through the styler context)
+    /// and paint read `get_property`, so an override drives every consumer.
+    /// Small per node (only the animated properties), so a linear scan matches.
+    animation_overrides: DashMap<NodeId, Vec<Property<'static>>>,
+    /// Fast gate for [`Self::get_property`]: set the first time any override is
+    /// stored, so animation-free pages (the overwhelmingly common case) pay one
+    /// relaxed load per read and never touch the override map.
+    has_overrides: AtomicBool,
 }
 
 impl Database {
@@ -55,7 +70,53 @@ impl Database {
             tree,
             has_floats: AtomicBool::new(false),
             has_columns: AtomicBool::new(false),
+            animation_overrides: DashMap::new(),
+            has_overrides: AtomicBool::new(false),
         }
+    }
+
+    /// The current animated override for `(node, prop_id)`, if any.
+    fn override_for(
+        &self,
+        node: NodeId,
+        prop_id: &PropertyId<'static>,
+    ) -> Option<Property<'static>> {
+        let entry = self.animation_overrides.get(&node)?;
+        entry
+            .iter()
+            .find(|prop| prop.property_id() == *prop_id)
+            .cloned()
+    }
+
+    /// Store (or update) an animated computed-value override for `node`.
+    /// Returns `true` when the stored value actually changed — the caller uses
+    /// this to notify/invalidate only values that moved this tick.
+    pub fn set_override(&self, node: NodeId, property: Property<'static>) -> bool {
+        self.has_overrides.store(true, Ordering::Relaxed);
+        let mut entry = self.animation_overrides.entry(node).or_default();
+        let prop_id = property.property_id();
+        if let Some(slot) = entry.iter_mut().find(|prop| prop.property_id() == prop_id) {
+            if *slot == property {
+                false
+            } else {
+                *slot = property;
+                true
+            }
+        } else {
+            entry.push(property);
+            true
+        }
+    }
+
+    /// Remove the animated override for `(node, prop_id)`, so reads fall back to
+    /// the cascade (base) value. Returns `true` when an override was present.
+    pub fn remove_override(&self, node: NodeId, prop_id: &PropertyId<'static>) -> bool {
+        let Some(mut entry) = self.animation_overrides.get_mut(&node) else {
+            return false;
+        };
+        let before = entry.len();
+        entry.retain(|prop| prop.property_id() != *prop_id);
+        before != entry.len()
     }
 
     /// Whether any `float` declaration has been stored on this document.
@@ -145,6 +206,25 @@ impl Database {
     /// Applies computed-value dependencies: `border-*-width` returns
     /// `None` when the corresponding `border-*-style` is absent or `none`.
     pub fn get_property(
+        &self,
+        node: NodeId,
+        prop_id: &PropertyId<'static>,
+    ) -> Option<Property<'static>> {
+        // A running transition/animation overrides the cascade value with the
+        // current interpolated one. One relaxed load on animation-free pages.
+        if self.has_overrides.load(Ordering::Relaxed)
+            && let Some(over) = self.override_for(node, prop_id)
+        {
+            return Some(over);
+        }
+        self.get_property_base(node, prop_id)
+    }
+
+    /// As [`Self::get_property`] but IGNORING animated overrides: the underlying
+    /// cascade value. The animator interpolates *toward* this (the transition
+    /// target / the animation's underlying value), so it must not read its own
+    /// override back.
+    pub fn get_property_base(
         &self,
         node: NodeId,
         prop_id: &PropertyId<'static>,
@@ -249,6 +329,9 @@ impl Database {
         self.box_model.remove_node(node);
         self.layout.remove_node(node);
         self.position.remove_node(node);
+        if self.has_overrides.load(Ordering::Relaxed) {
+            self.animation_overrides.remove(&node);
+        }
     }
 }
 
