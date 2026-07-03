@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font: 16px monospace; }
+    .grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1fr); width: 400px; }
+    .cell { min-width: 0; }
+  </style>
+</head>
+<body>
+  <div class="grid">
+    <div class="cell">The quick brown fox jumps over the lazy dog again today ok</div>
+    <div class="cell">alpha</div>
+    <div class="cell">beta</div>
+    <div class="cell">gamma</div>
+  </div>
+</body>
+</html>

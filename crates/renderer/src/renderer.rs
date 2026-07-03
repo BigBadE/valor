@@ -7,7 +7,9 @@ use rewrite_core::{
     Subscriber, classify_property,
 };
 use rewrite_css::{NodeStylerContext, Styler};
-use rewrite_layout::{offset_query, property_query, size_query};
+use rewrite_layout::{
+    available_inline_width_formula, offset_query, property_query, size_query,
+};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -97,7 +99,8 @@ impl LayoutState {
             )
         });
         Self {
-            ctx: ResolveContext::new(viewport_width, viewport_height, factory),
+            ctx: ResolveContext::new(viewport_width, viewport_height, factory)
+                .with_avail_inline_width(available_inline_width_formula()),
             styler,
             db,
             factory_vw,

@@ -14,7 +14,7 @@ mod macros;
 pub mod queries;
 
 // Re-export query entry points
-pub use queries::{offset_query, property_query, size_query};
+pub use queries::{available_inline_width_formula, offset_query, property_query, size_query};
 
 // Core layout modules
 mod layout_tree;

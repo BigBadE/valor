@@ -636,6 +636,14 @@ pub struct ResolveContext {
     /// `Formula::Clock`. An `AtomicU64` (bits of an `f64`) so a shared `&self`
     /// interpolation read is lock-free, mirroring `current`/`track_deps`.
     clock_ms: std::sync::atomic::AtomicU64,
+    /// Layout-supplied formula that resolves a node's *used* available inline
+    /// (content) width — the containing block's USED content width from the
+    /// layout algorithm (flex/grid track sizing, shrink/grow), not merely its
+    /// explicit CSS width. Used ONLY by `resolve_inline_measure` to pick a
+    /// text-wrap width; every other caller keeps using `containing_block_width`.
+    /// `None` (the default) preserves the pre-existing behaviour byte-identically.
+    /// Set by the renderer at construction via [`Self::with_avail_inline_width`].
+    pub avail_inline_width: Option<&'static Formula>,
 }
 
 thread_local! {
@@ -666,6 +674,7 @@ impl ResolveContext {
             viewport_width,
             viewport_height,
             clock_ms: std::sync::atomic::AtomicU64::new(0.0f64.to_bits()),
+            avail_inline_width: None,
         }
     }
 
@@ -690,6 +699,14 @@ impl ResolveContext {
     #[must_use]
     pub fn clock_key() -> Key {
         (NodeId::ROOT, CLOCK_SENTINEL)
+    }
+
+    /// Install the layout-supplied available-inline-width formula (see the
+    /// [`Self::avail_inline_width`] field). Called by the renderer once at
+    /// construction, before any resolve.
+    pub fn with_avail_inline_width(mut self, f: &'static Formula) -> Self {
+        self.avail_inline_width = Some(f);
+        self
     }
 
     /// Number of materialized cache entries (for profiling working-set size).
@@ -1871,7 +1888,18 @@ impl ResolveContext {
                 MeasureMode::FitAvailable | MeasureMode::InlineBoxHeight
                     if !white_space_no_wrap(styler) =>
                 {
-                    Some((self.containing_block_width(styler) - inset_px).max(0.0))
+                    // Prefer the layout-supplied USED content width of the
+                    // containing block (reflects flex/grid track sizing +
+                    // shrink/grow), so text wraps to an item's algorithm-assigned
+                    // width even when its CSS `width` is `auto`. Falls back to the
+                    // CSS-only `containing_block_width` walk when no formula is
+                    // installed or it cannot resolve — byte-identical to before.
+                    let avail = self
+                        .avail_inline_width
+                        .and_then(|f| self.resolve(f, node, styler))
+                        .map(|s| s.to_f32())
+                        .unwrap_or_else(|| self.containing_block_width(styler));
+                    Some((avail - inset_px).max(0.0))
                 }
                 // `white-space: pre`/`pre-wrap` preserve newlines as forced line
                 // breaks, so text containing one must be measured multi-line (the
@@ -1919,6 +1947,10 @@ impl ResolveContext {
         }
 
         // Inline element (e.g. <span>): recurse into children.
+        // Record a children read so min/max-content over this element's children
+        // invalidates when a descendant is added or removed (the aggregate below
+        // reads the child set but did not anchor a dependency on it).
+        record_children_read(node);
         let children = styler.related_iter(MultiRelationship::Children);
         if children.is_empty() {
             return None;

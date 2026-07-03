@@ -527,6 +527,24 @@ fn percentage_size_fraction(prop: &lightningcss::properties::Property<'static>) 
     }
 }
 
+/// Formula that resolves a node's available inline (content) width: its
+/// containing block's USED content width from the layout algorithm. Resolved
+/// via `SingleRelationship::BlockContainer` (the nearest non-inline ancestor)
+/// + `content_size_query`, exactly like [`pct_used_width`] routes a percentage
+/// width through its containing block's used content width. Unlike the CSS-only
+/// `ResolveContext::containing_block_width` walk, this reflects flex/grid track
+/// sizing and shrink/grow (a flex item's CSS width is `auto` but its used width
+/// is algorithm-assigned), so text inside a shrunk item wraps to the item width.
+///
+/// Acyclicity: a box's used inline size derives only from intrinsic
+/// min/max-content (measured unwrapped — never reads containing-block width) +
+/// external constraints (container size, flex factors, track sizes), never a
+/// descendant's wrapped size. So resolving this from a text node cannot cycle
+/// back through that text node's own wrapped measurement.
+pub fn available_inline_width_formula() -> &'static Formula {
+    related!(BlockContainer, content_size_query, Axis::Horizontal)
+}
+
 /// Used border-box width for a `width: <pct>%` element, resolving the percentage
 /// against the containing block's USED content width (from the layout resolver),
 /// not its raw CSS width. With the default `content-box` sizing the percentage is

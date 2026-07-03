@@ -21,7 +21,7 @@ pub mod table;
 
 pub use offset::offset_query;
 pub use property::property_query;
-pub use size::size_query;
+pub use size::{available_inline_width_formula, size_query};
 
 /// True if this element is `display: inline-block` (outside `inline`, inside
 /// `flow-root`). `DisplayType` folds it to `Block` (it sizes and formats its
