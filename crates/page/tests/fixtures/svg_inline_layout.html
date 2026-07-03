@@ -1,0 +1,32 @@
+<!doctype html>
+<html>
+  <head><meta charset="utf-8" />
+    <style>
+      /* Layout fixture: the svg box geometry is what's compared, so hide the
+         svg's internal content from both serializers (Valor rasterizes the
+         subtree; it doesn't lay out SVG internals). */
+      svg * { display: none; }
+      svg { display: block; }
+      .sized { width: 120px; height: 60px; }
+      .h32 { height: 32px; }
+    </style>
+  </head>
+  <body style="margin: 0">
+    <!-- explicit width/height attributes -->
+    <svg id="a" width="100" height="50" viewBox="0 0 10 5">
+      <rect x="0" y="0" width="10" height="5" fill="red"></rect>
+    </svg>
+    <!-- CSS-sized, viewBox only -->
+    <svg id="b" class="sized" viewBox="0 0 12 6">
+      <circle cx="6" cy="3" r="3" fill="blue"></circle>
+    </svg>
+    <!-- one definite dimension + viewBox aspect ratio -->
+    <svg id="c" class="h32" viewBox="0 0 16 16">
+      <rect width="16" height="16" fill="green"></rect>
+    </svg>
+    <!-- no sizing info at all: 300x150 default -->
+    <svg id="d">
+      <rect width="10" height="10" fill="black"></rect>
+    </svg>
+  </body>
+</html>

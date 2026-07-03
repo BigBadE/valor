@@ -48,7 +48,7 @@ abbr, cite, code, kbd, samp, var, q, mark, label { \
 br, input { display: inline; } \
 select { display: inline-block; border: 1px solid; align-items: center; } \
 option, optgroup { display: none; } \
-img { display: inline-block; } \
+img { display: inline-block; overflow: clip; } \
 svg { display: inline-block; } \
 input[type=\"checkbox\"], input[type=\"radio\"] { \
     display: inline-block; width: 13px; height: 13px; \

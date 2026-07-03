@@ -22,6 +22,8 @@ use url::Url;
 
 mod window;
 
+use rewrite_paint::svg::{SvgSource, SvgSources};
+
 /// Fetch and decode every `<img>`'s source into a paint-ready image store.
 /// `base` resolves relative `src` values; failures (missing/unsupported/404)
 /// are skipped so one bad image never aborts the render.
@@ -29,6 +31,7 @@ fn collect_images(
     tree: &rewrite_html::DomTree,
     base: &Url,
     runtime: &tokio::runtime::Runtime,
+    svg_srcs: &mut SvgSources,
 ) -> rewrite_paint::ImageStore {
     let mut store = rewrite_paint::ImageStore::new();
     for n in 0..tree.nodes.count() as u32 {
@@ -50,6 +53,20 @@ fn collect_images(
             continue;
         };
         let Ok(decoded) = image::load_from_memory(&bytes) else {
+            // Not a raster format `image` understands — try SVG. The SVG is
+            // rasterized at its natural size here; `blit_image` scales it to the
+            // used box during paint (a later pass re-rasterizes at box size for
+            // crispness — see `rasterize_svgs_at_box_size`).
+            if let Some(svg) = rewrite_paint::svg::rasterize_svg(&bytes, None, None) {
+                svg_srcs.insert(
+                    node,
+                    SvgSource {
+                        bytes,
+                        current_color: None,
+                    },
+                );
+                store.insert(node, svg);
+            }
             continue;
         };
         let rgba = decoded.to_rgba8();
@@ -73,6 +90,7 @@ fn collect_bg_images(
     db: &rewrite_core::Database,
     base: &Url,
     runtime: &tokio::runtime::Runtime,
+    svg_srcs: &mut SvgSources,
 ) -> rewrite_paint::ImageStore {
     use lightningcss::properties::{Property, PropertyId};
     use lightningcss::values::image::Image;
@@ -97,6 +115,16 @@ fn collect_bg_images(
             continue;
         };
         let Ok(decoded) = image::load_from_memory(&bytes) else {
+            if let Some(svg) = rewrite_paint::svg::rasterize_svg(&bytes, None, None) {
+                svg_srcs.insert(
+                    node,
+                    SvgSource {
+                        bytes,
+                        current_color: None,
+                    },
+                );
+                store.insert(node, svg);
+            }
             continue;
         };
         let rgba = decoded.to_rgba8();
@@ -138,6 +166,15 @@ fn inject_image_intrinsics(
     let mut guard = layout.lock().expect("lock");
     let mut any = false;
     for (&node, img) in images {
+        // Inline `<svg>` intrinsic sizing (viewBox ratio, 300×150 default) is owned
+        // by the styler; only `<img>` (raster & svg) derives intrinsics here.
+        let is_svg_el = matches!(
+            tree.get_node(node),
+            Some(NodeData::Element { tag, .. }) if tree.interner.resolve(tag).eq_ignore_ascii_case("svg")
+        );
+        if is_svg_el {
+            continue;
+        }
         if tree.node_attribute(node, "width").is_some()
             || tree.node_attribute(node, "height").is_some()
         {
@@ -297,16 +334,23 @@ fn main() {
             .ok()
             .and_then(|p| Url::from_file_path(p).ok())
     };
-    let (images, bg_images) = match &base {
+    let mut svg_srcs: SvgSources = SvgSources::new();
+    let (mut images, bg_images) = match &base {
         Some(b) => (
-            collect_images(&page.tree, b, browser.runtime()),
-            collect_bg_images(&page.tree, &page.db, b, browser.runtime()),
+            collect_images(&page.tree, b, browser.runtime(), &mut svg_srcs),
+            collect_bg_images(&page.tree, &page.db, b, browser.runtime(), &mut svg_srcs),
         ),
         None => (
             rewrite_paint::ImageStore::new(),
             rewrite_paint::ImageStore::new(),
         ),
     };
+    // Inline `<svg>` elements (rasterized from their serialized subtree) share the
+    // `<img>` image store and paint path.
+    for (node, img) in rewrite_paint::svg::collect_inline_svgs(&page.tree, &page.db, &mut svg_srcs)
+    {
+        images.insert(node, img);
+    }
 
     // Feed decoded images' intrinsic size into layout, then re-resolve. A plain
     // `<img>` with no width/height attributes (the responsive pattern: `srcset`
@@ -314,6 +358,10 @@ fn main() {
     inject_image_intrinsics(&page.tree, &page.db, &collector.layout, &images);
 
     let layout = collector.layout.lock().expect("lock");
+
+    // Now that boxes are sized, re-rasterize SVGs (inline `<svg>` and
+    // `<img src=*.svg>`) at their used box size for crisp, non-blurry output.
+    rewrite_paint::svg::rasterize_svgs_at_box_size(&svg_srcs, &layout, &mut images);
 
     // Image height = the document's content height (clamped), so the render
     // captures content below the viewport fold.
