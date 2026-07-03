@@ -12,6 +12,10 @@
 //! of the engine, and the substrate a window backend blits to the screen.
 
 pub mod svg;
+mod blend;
+mod clip_path;
+mod filter;
+mod text_decoration;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -46,7 +50,7 @@ impl Canvas {
     }
 
     /// A new fully-transparent canvas (an isolated layer, e.g. for `opacity`).
-    fn transparent(width: u32, height: u32) -> Self {
+    pub(crate) fn transparent(width: u32, height: u32) -> Self {
         Self {
             width,
             height,
@@ -58,7 +62,7 @@ impl Canvas {
     /// the destination alpha, so it is correct over both the opaque page base
     /// (alpha stays 255) and a transparent layer.
     #[inline]
-    fn blend(&mut self, x: i32, y: i32, r: u8, g: u8, b: u8, a: f32) {
+    pub(crate) fn blend(&mut self, x: i32, y: i32, r: u8, g: u8, b: u8, a: f32) {
         if a <= 0.0 || x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
             return;
         }
@@ -79,7 +83,7 @@ impl Canvas {
 
     /// Bilinear straight-alpha sample of `layer` at `(sx, sy)` (premultiplied
     /// internally to avoid edge fringing). Returns `(r, g, b, alpha-0..1)`.
-    fn sample_bilinear(layer: &Canvas, sx: f32, sy: f32) -> (u8, u8, u8, f32) {
+    pub(crate) fn sample_bilinear(layer: &Canvas, sx: f32, sy: f32) -> (u8, u8, u8, f32) {
         let x0 = sx.floor();
         let y0 = sy.floor();
         let fx = sx - x0;
@@ -154,7 +158,7 @@ impl Canvas {
 
     /// Composite an isolated `layer` (same dimensions) onto this canvas at a
     /// global `opacity` — the CSS group-opacity operation.
-    fn composite(&mut self, layer: &Canvas, opacity: f32) {
+    pub(crate) fn composite(&mut self, layer: &Canvas, opacity: f32) {
         if opacity <= 0.0 {
             return;
         }
@@ -197,7 +201,7 @@ impl Canvas {
 
     /// Source-over fill a rounded rectangle (per-corner radii `[tl,tr,br,bl]`),
     /// anti-aliased at the corners, optionally intersected with `clip`.
-    fn fill_round_rect(&mut self, rect: RectF, radii: [f32; 4], c: Rgba, clip: Option<&Clip>) {
+    pub(crate) fn fill_round_rect(&mut self, rect: RectF, radii: [f32; 4], c: Rgba, clip: Option<&Clip>) {
         if rect.w <= 0.0 || rect.h <= 0.0 || c.3 <= 0.0 {
             return;
         }
@@ -247,15 +251,15 @@ pub struct DecodedImage {
 pub type ImageStore = HashMap<NodeId, DecodedImage>;
 
 /// An (r, g, b, alpha-0..1) color.
-type Rgba = (u8, u8, u8, f32);
+pub(crate) type Rgba = (u8, u8, u8, f32);
 
 /// A float rectangle in device pixels.
 #[derive(Clone, Copy, Default)]
-struct RectF {
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
+pub(crate) struct RectF {
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+    pub(crate) w: f32,
+    pub(crate) h: f32,
 }
 
 /// A rounded-rectangle clip region (for `overflow` and rounded image/content
@@ -269,7 +273,7 @@ const CLIP_MAX: usize = 8;
 /// `overflow:hidden` boxes all constrain descendants. Kept `Copy` (inline
 /// array) so it threads cheaply through the paint walk.
 #[derive(Clone, Copy)]
-struct Clip {
+pub(crate) struct Clip {
     rects: [(RectF, [f32; 4]); CLIP_MAX],
     len: usize,
 }
@@ -289,7 +293,7 @@ impl Clip {
         self
     }
 
-    fn coverage(&self, px: f32, py: f32) -> f32 {
+    pub(crate) fn coverage(&self, px: f32, py: f32) -> f32 {
         let mut cov = 1.0;
         for &(rect, radii) in &self.rects[..self.len] {
             cov *= round_rect_coverage(px, py, rect, radii);
@@ -327,7 +331,7 @@ fn round_rect_sdf(px: f32, py: f32, rect: RectF, radii: [f32; 4]) -> f32 {
 }
 
 /// Anti-aliased coverage of a point inside a rounded rect (1px AA from the SDF).
-fn round_rect_coverage(px: f32, py: f32, rect: RectF, radii: [f32; 4]) -> f32 {
+pub(crate) fn round_rect_coverage(px: f32, py: f32, rect: RectF, radii: [f32; 4]) -> f32 {
     (0.5 - round_rect_sdf(px, py, rect, radii)).clamp(0.0, 1.0)
 }
 
@@ -596,7 +600,7 @@ fn paint_inset_shadow(
 }
 
 /// Resolve a `LengthPercentage` to px against `base` (px + percentage only).
-fn lp_px(lp: &lightningcss::values::length::LengthPercentage, base: f32) -> f32 {
+pub(crate) fn lp_px(lp: &lightningcss::values::length::LengthPercentage, base: f32) -> f32 {
     use lightningcss::values::length::LengthValue;
     use lightningcss::values::percentage::DimensionPercentage;
     match lp {
@@ -639,12 +643,17 @@ fn has_radius(r: [f32; 4]) -> bool {
 }
 
 /// Convert a CSS color to `Rgba`, resolving `currentColor` against `current`.
-fn css_rgba(color: &CssColor, current: Option<Rgba>) -> Option<Rgba> {
+pub(crate) fn css_rgba(color: &CssColor, current: Option<Rgba>) -> Option<Rgba> {
     match color {
         CssColor::RGBA(c) => Some((c.red, c.green, c.blue, c.alpha as f32 / 255.0)),
         CssColor::CurrentColor => current,
-        // LAB / predefined / float color spaces aren't converted yet.
-        _ => None,
+        // hsl/hwb, lab/lch, oklab/oklch, color() predefined spaces and the
+        // (already-resolved) color-mix() result all convert to sRGB via
+        // lightningcss's colorimetry (LAB→XYZ D50→D65→sRGB, OKLab→linear→sRGB).
+        _ => color.to_rgb().ok().and_then(|c| match c {
+            CssColor::RGBA(c) => Some((c.red, c.green, c.blue, c.alpha as f32 / 255.0)),
+            _ => None,
+        }),
     }
 }
 
@@ -664,10 +673,11 @@ fn background_color(db: &Database, node: NodeId) -> Option<Rgba> {
     }
 }
 
-/// Draw a `background-image` raster into the element box per `background-size`
-/// (cover / contain / natural), clipped to the box (rounded) and any ancestor
-/// clip. `cover`/`contain` are centered (the common pairing); natural sizing
-/// anchors top-left. Single draw — `repeat` tiling is not modeled.
+/// Draw a `background-image` raster into the element box honoring
+/// `background-size` (cover/contain/lengths/percentages/auto),
+/// `background-position`, and `background-repeat` (repeat/repeat-x/repeat-y/
+/// no-repeat/space/round on each axis). Clipped to the box (rounded) and any
+/// ancestor clip.
 fn draw_bg_image(
     canvas: &mut Canvas,
     db: &Database,
@@ -677,38 +687,37 @@ fn draw_bg_image(
     radii: [f32; 4],
     clip: Option<&Clip>,
 ) {
-    use lightningcss::properties::background::BackgroundSize;
+    use lightningcss::properties::background::BackgroundRepeatKeyword as RK;
     let (iw, ih) = (img.width as f32, img.height as f32);
     if iw <= 0.0 || ih <= 0.0 || rect.w <= 0.0 || rect.h <= 0.0 {
         return;
     }
-    let size = match db.get_property(node, &PropertyId::BackgroundSize) {
-        Some(Property::BackgroundSize(list)) => list.first().cloned(),
-        _ => None,
-    };
-    let (dw, dh, dx, dy) = match size {
-        Some(BackgroundSize::Cover) => {
-            let s = (rect.w / iw).max(rect.h / ih);
-            let (dw, dh) = (iw * s, ih * s);
-            (
-                dw,
-                dh,
-                rect.x + (rect.w - dw) * 0.5,
-                rect.y + (rect.h - dh) * 0.5,
-            )
-        }
-        Some(BackgroundSize::Contain) => {
-            let s = (rect.w / iw).min(rect.h / ih);
-            let (dw, dh) = (iw * s, ih * s);
-            (
-                dw,
-                dh,
-                rect.x + (rect.w - dw) * 0.5,
-                rect.y + (rect.h - dh) * 0.5,
-            )
-        }
-        _ => (iw, ih, rect.x, rect.y),
-    };
+
+    // ---- background-size → single tile size (dw, dh) ----
+    let (mut dw, mut dh) = bg_tile_size(db, node, iw, ih, rect);
+    if dw <= 0.0 || dh <= 0.0 {
+        return;
+    }
+
+    // ---- background-repeat per axis ----
+    let (rx, ry) = bg_repeat(db, node);
+
+    // `round` adjusts the tile size so a whole number fit exactly.
+    if matches!(rx, RK::Round) {
+        let n = (rect.w / dw).round().max(1.0);
+        dw = rect.w / n;
+    }
+    if matches!(ry, RK::Round) {
+        let n = (rect.h / dh).round().max(1.0);
+        dh = rect.h / n;
+    }
+
+    // ---- background-position → position of the first tile's top-left ----
+    let (px_pos, py_pos) = bg_position(db, node, rect, dw, dh);
+
+    // For `space`: tiles pinned to both edges with even gaps; ≥2 copies needed.
+    let (start_x, step_x) = axis_layout(rx, rect.x, rect.w, px_pos - rect.x, dw);
+    let (start_y, step_y) = axis_layout(ry, rect.y, rect.h, py_pos - rect.y, dh);
 
     let x0 = rect.x.floor() as i32;
     let y0 = rect.y.floor() as i32;
@@ -717,13 +726,16 @@ fn draw_bg_image(
     for py in y0..y1 {
         for px in x0..x1 {
             let (sxp, syp) = (px as f32 + 0.5, py as f32 + 0.5);
-            // Map the box pixel to image space via the destination rect.
-            let u = (sxp - dx) / dw * iw;
-            let v = (syp - dy) / dh * ih;
-            if u < 0.0 || v < 0.0 || u >= iw || v >= ih {
+            // Map to the tile lattice; skip gaps (space/no-repeat).
+            let Some(u) = tile_sample(rx, sxp, start_x, step_x, dw, iw) else {
                 continue;
-            }
-            let i = ((v as u32 * img.width + u as u32) * 4) as usize;
+            };
+            let Some(v) = tile_sample(ry, syp, start_y, step_y, dh, ih) else {
+                continue;
+            };
+            let i = ((v as u32).min(img.height - 1) * img.width + (u as u32).min(img.width - 1))
+                as usize
+                * 4;
             let mut a = img.rgba[i + 3] as f32 / 255.0;
             a *= round_rect_coverage(sxp, syp, rect, radii);
             if let Some(clip) = clip {
@@ -733,6 +745,184 @@ fn draw_bg_image(
                 continue;
             }
             canvas.blend(px, py, img.rgba[i], img.rgba[i + 1], img.rgba[i + 2], a);
+        }
+    }
+}
+
+/// Resolve `background-size` to a single tile's device size (`dw`, `dh`).
+fn bg_tile_size(db: &Database, node: NodeId, iw: f32, ih: f32, rect: RectF) -> (f32, f32) {
+    use lightningcss::properties::background::BackgroundSize;
+    use lightningcss::values::length::LengthPercentageOrAuto as LPA;
+    let size = match db.get_property(node, &PropertyId::BackgroundSize) {
+        Some(Property::BackgroundSize(list)) => list.first().cloned(),
+        _ => None,
+    };
+    match size {
+        Some(BackgroundSize::Cover) => {
+            let s = (rect.w / iw).max(rect.h / ih);
+            (iw * s, ih * s)
+        }
+        Some(BackgroundSize::Contain) => {
+            let s = (rect.w / iw).min(rect.h / ih);
+            (iw * s, ih * s)
+        }
+        Some(BackgroundSize::Explicit { width, height }) => {
+            let w = match &width {
+                LPA::Auto => None,
+                LPA::LengthPercentage(lp) => Some(lp_px(lp, rect.w)),
+            };
+            let h = match &height {
+                LPA::Auto => None,
+                LPA::LengthPercentage(lp) => Some(lp_px(lp, rect.h)),
+            };
+            match (w, h) {
+                (Some(w), Some(h)) => (w, h),
+                (Some(w), None) => (w, w / iw * ih),
+                (None, Some(h)) => (h / ih * iw, h),
+                (None, None) => (iw, ih),
+            }
+        }
+        None => (iw, ih),
+    }
+}
+
+/// The `background-repeat` keyword for each axis (defaults to repeat/repeat).
+fn bg_repeat(
+    db: &Database,
+    node: NodeId,
+) -> (
+    lightningcss::properties::background::BackgroundRepeatKeyword,
+    lightningcss::properties::background::BackgroundRepeatKeyword,
+) {
+    use lightningcss::properties::background::BackgroundRepeatKeyword as RK;
+    match db.get_property(node, &PropertyId::BackgroundRepeat) {
+        Some(Property::BackgroundRepeat(list)) => match list.first() {
+            Some(r) => (r.x, r.y),
+            None => (RK::Repeat, RK::Repeat),
+        },
+        _ => (RK::Repeat, RK::Repeat),
+    }
+}
+
+/// Resolve `background-position` to the first tile's device top-left corner.
+/// A percentage `p` aligns the image's `p` point to the box's `p` point.
+fn bg_position(db: &Database, node: NodeId, rect: RectF, dw: f32, dh: f32) -> (f32, f32) {
+    use lightningcss::values::position::PositionComponent as PC;
+    let (mut fx, mut fy) = (0.0f32, 0.0f32);
+    if let Some(Property::BackgroundPosition(list)) =
+        db.get_property(node, &PropertyId::BackgroundPosition)
+    {
+        if let Some(bp) = list.first() {
+            let p: lightningcss::values::position::Position = bp.into();
+            fx = resolve_pos_axis(&p.x, rect.w, dw);
+            fy = resolve_pos_axis(&p.y, rect.h, dh);
+            let _ = (PC::Center::<()>,);
+        }
+    }
+    (rect.x + fx, rect.y + fy)
+}
+
+/// One axis of background-position: the offset of the tile's top-left within the
+/// box, where percentages align matching points (`(box - tile) * p`).
+fn resolve_pos_axis<S: lightningcss::traits::ToCss>(
+    pc: &lightningcss::values::position::PositionComponent<S>,
+    box_len: f32,
+    tile: f32,
+) -> f32 {
+    use lightningcss::values::position::PositionComponent as PC;
+    match pc {
+        PC::Center => (box_len - tile) * 0.5,
+        PC::Length(lp) => match lp {
+            lightningcss::values::length::LengthPercentage::Percentage(p) => {
+                (box_len - tile) * p.0
+            }
+            other => lp_px(other, box_len),
+        },
+        PC::Side { side, offset } => {
+            let s = {
+                let mut buf = String::new();
+                let mut pr = lightningcss::printer::Printer::new(
+                    &mut buf,
+                    lightningcss::stylesheet::PrinterOptions::default(),
+                );
+                let _ = side.to_css(&mut pr);
+                buf
+            };
+            let off = offset
+                .as_ref()
+                .map(|l| lp_px(l, box_len))
+                .unwrap_or(0.0);
+            if s.eq_ignore_ascii_case("right") || s.eq_ignore_ascii_case("bottom") {
+                box_len - tile - off
+            } else {
+                off
+            }
+        }
+    }
+}
+
+/// For one axis, compute `(start, step)` such that tiles are drawn at
+/// `start + k*step`. For `space` with ≥2 tiles, pin to both edges with even
+/// gaps; otherwise `step == tile`.
+fn axis_layout(
+    rk: lightningcss::properties::background::BackgroundRepeatKeyword,
+    origin: f32,
+    box_len: f32,
+    offset: f32,
+    tile: f32,
+) -> (f32, f32) {
+    use lightningcss::properties::background::BackgroundRepeatKeyword as RK;
+    match rk {
+        RK::Space => {
+            let n = (box_len / tile).floor().max(1.0);
+            if n <= 1.0 {
+                (origin + offset, tile)
+            } else {
+                let gap = (box_len - n * tile) / (n - 1.0);
+                (origin, tile + gap)
+            }
+        }
+        _ => (origin + offset, tile),
+    }
+}
+
+/// Sample coordinate within the source image for a device coordinate, honoring
+/// the repeat mode. Returns `None` where nothing is painted (gaps / outside a
+/// non-repeated tile).
+fn tile_sample(
+    rk: lightningcss::properties::background::BackgroundRepeatKeyword,
+    coord: f32,
+    start: f32,
+    step: f32,
+    tile: f32,
+    img_len: f32,
+) -> Option<f32> {
+    use lightningcss::properties::background::BackgroundRepeatKeyword as RK;
+    let rel = coord - start;
+    match rk {
+        RK::NoRepeat => {
+            if rel < 0.0 || rel >= tile {
+                None
+            } else {
+                Some(rel / tile * img_len)
+            }
+        }
+        RK::Space => {
+            if rel < 0.0 {
+                return None;
+            }
+            let k = (rel / step).floor();
+            let within = rel - k * step;
+            if within >= tile {
+                None // in the gap
+            } else {
+                Some(within / tile * img_len)
+            }
+        }
+        // Repeat and Round both tile continuously.
+        _ => {
+            let m = rel.rem_euclid(step);
+            Some(m / tile * img_len)
         }
     }
 }
@@ -1417,30 +1607,54 @@ fn paint_node(node: NodeId, ctx: &mut Ctx<'_>, canvas: &mut Canvas) {
             // subtree into a layer, then composite it (faded, and/or through the
             // affine transform about the box center).
             let opacity = element_opacity(&ctx.db, node);
-            let transform = {
+            let rectf = {
                 let b = ctx.layout.get_node(node);
                 match (b.x, b.y, b.width, b.height) {
-                    (Some(x), Some(y), Some(w), Some(h)) => element_transform(
-                        &ctx.db,
-                        node,
-                        RectF {
-                            x: x.to_f32(),
-                            y: y.to_f32(),
-                            w: w.to_f32(),
-                            h: h.to_f32(),
-                        },
-                    ),
+                    (Some(x), Some(y), Some(w), Some(h)) => Some(RectF {
+                        x: x.to_f32(),
+                        y: y.to_f32(),
+                        w: w.to_f32(),
+                        h: h.to_f32(),
+                    }),
                     _ => None,
                 }
             };
-            if opacity < 1.0 || transform.is_some() {
+            let transform = rectf.and_then(|r| element_transform(&ctx.db, node, r));
+            let filters = filter::filter_list(&ctx.db, node);
+            let backdrop = filter::backdrop_filter_list(&ctx.db, node);
+            let blend_mode = blend::mix_blend_mode(&ctx.db, node);
+            let clip_shape = rectf.and_then(|r| clip_path::resolve(&ctx.db, node, r));
+
+            let isolate = opacity < 1.0
+                || transform.is_some()
+                || filters.is_some()
+                || blend_mode.is_some()
+                || clip_shape.is_some();
+
+            if isolate {
+                // `backdrop-filter` samples the already-painted backdrop within
+                // the element box and blurs it before the element paints.
+                if let (Some(bf), Some(r)) = (backdrop.as_ref(), rectf) {
+                    apply_backdrop_filter(canvas, r, bf);
+                }
                 let mut layer = Canvas::transparent(canvas.width, canvas.height);
                 paint_element(node, ctx, &mut layer);
-                match transform {
-                    Some(t) => canvas.composite_transformed(&layer, &t, opacity),
-                    None => canvas.composite(&layer, opacity),
+                if let Some(fs) = &filters {
+                    filter::apply_filters(&mut layer, fs);
+                }
+                if let Some(shape) = &clip_shape {
+                    clip_path::apply_clip(&mut layer, shape);
+                }
+                match (blend_mode, transform) {
+                    (Some(mode), _) => blend::composite_blend(canvas, &layer, mode, opacity),
+                    (None, Some(t)) => canvas.composite_transformed(&layer, &t, opacity),
+                    (None, None) => canvas.composite(&layer, opacity),
                 }
             } else {
+                // A lone `backdrop-filter` still blurs the backdrop.
+                if let (Some(bf), Some(r)) = (backdrop.as_ref(), rectf) {
+                    apply_backdrop_filter(canvas, r, bf);
+                }
                 paint_element(node, ctx, canvas);
             }
         }
@@ -1454,6 +1668,33 @@ fn paint_node(node: NodeId, ctx: &mut Ctx<'_>, canvas: &mut Canvas) {
             }
         }
         _ => {}
+    }
+}
+
+/// Best-effort `backdrop-filter`: copy the current canvas into a scratch layer,
+/// filter it, then write the filtered result back only inside the element's box.
+fn apply_backdrop_filter(
+    canvas: &mut Canvas,
+    rect: RectF,
+    filters: &[lightningcss::properties::effects::Filter<'_>],
+) {
+    if rect.w <= 0.0 || rect.h <= 0.0 {
+        return;
+    }
+    // Filter a full-frame copy (blur needs neighborhood beyond the box), then
+    // blit the box region back. Opaque backdrop → alpha stays 255.
+    let mut layer = Canvas::transparent(canvas.width, canvas.height);
+    layer.data.copy_from_slice(&canvas.data);
+    filter::apply_filters(&mut layer, filters);
+    let x0 = rect.x.floor().max(0.0) as i32;
+    let y0 = rect.y.floor().max(0.0) as i32;
+    let x1 = ((rect.x + rect.w).ceil() as i32).min(canvas.width as i32);
+    let y1 = ((rect.y + rect.h).ceil() as i32).min(canvas.height as i32);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let i = ((y as usize) * (canvas.width as usize) + (x as usize)) * 4;
+            canvas.data[i..i + 4].copy_from_slice(&layer.data[i..i + 4]);
+        }
     }
 }
 
@@ -1582,10 +1823,37 @@ fn paint_text(node: NodeId, text: &str, ctx: &mut Ctx<'_>, canvas: &mut Canvas) 
     let font_sys = get_font_system();
     let mut fs = font_sys.lock().unwrap_or_else(|e| e.into_inner());
 
+    // `text-overflow: ellipsis` on the nearest block ancestor that clips: if the
+    // (single-line, unwrapped) run overflows the box, truncate + append U+2026.
+    let ellipsis_box = text_overflow_ellipsis_box(ctx, node, ox);
     let mut buffer = Buffer::new(&mut fs, Metrics::new(font_size, line_height));
-    buffer.set_size(&mut fs, Some(wf.ceil()), None);
-    buffer.set_text(&mut fs, text, &attrs, Shaping::Advanced, None);
-    buffer.shape_until_scroll(&mut fs, false);
+    if let Some(avail) = ellipsis_box {
+        // Shape unwrapped to measure, then truncate to fit `avail`.
+        buffer.set_size(&mut fs, None, None);
+        buffer.set_text(&mut fs, text, &attrs, Shaping::Advanced, None);
+        buffer.shape_until_scroll(&mut fs, false);
+        let full = line_run_width(&buffer);
+        if full > avail {
+            let truncated = truncate_to_width(&mut fs, &attrs, text, avail, font_size, line_height);
+            buffer.set_text(&mut fs, &truncated, &attrs, Shaping::Advanced, None);
+            buffer.shape_until_scroll(&mut fs, false);
+        }
+    } else {
+        buffer.set_size(&mut fs, Some(wf.ceil()), None);
+        buffer.set_text(&mut fs, text, &attrs, Shaping::Advanced, None);
+        buffer.shape_until_scroll(&mut fs, false);
+    }
+
+    // Font metrics for decoration placement. `line_y` is the baseline within
+    // the run; the ascent is the baseline's offset above the run top.
+    let (run_baseline_off, run_ascent, run_width) = buffer
+        .layout_runs()
+        .next()
+        .map(|run| (run.line_y, (run.line_y - run.line_top).max(0.0), run.line_w))
+        .unwrap_or((font_size * 0.8, font_size * 0.8, wf));
+    let baseline = oy + run_baseline_off;
+    let text_rgba = (r, g, bl, 1.0);
+    let decoration = text_decoration::resolve(&ctx.db, parent, font_size, text_rgba);
 
     let clip = ctx.clip;
     let color = CtColor::rgba(r, g, bl, 255);
@@ -1608,4 +1876,134 @@ fn paint_text(node: NodeId, text: &str, ctx: &mut Ctx<'_>, canvas: &mut Canvas) 
             }
         }
     });
+    drop(fs);
+    if let Some(dec) = decoration {
+        text_decoration::paint(
+            canvas,
+            &dec,
+            ox,
+            ox + run_width,
+            baseline,
+            run_ascent,
+            font_size,
+            clip.as_ref(),
+        );
+    }
+}
+
+/// Width of the first (single) laid-out line's glyph run.
+fn line_run_width(buffer: &Buffer) -> f32 {
+    buffer
+        .layout_runs()
+        .next()
+        .map(|run| run.line_w)
+        .unwrap_or(0.0)
+}
+
+/// If the nearest block ancestor has `text-overflow: ellipsis` together with a
+/// clipping `overflow` and single-line (`white-space: nowrap`), return the
+/// available inline width for the ellipsized run.
+fn text_overflow_ellipsis_box(ctx: &Ctx<'_>, node: NodeId, text_x: f32) -> Option<f32> {
+    use lightningcss::properties::overflow::TextOverflow;
+    use lightningcss::properties::text::WhiteSpace;
+    let mut cur = ctx.tree.parent(node)?;
+    // Walk up a few levels to find the formatting block.
+    for _ in 0..4 {
+        let has_ellipsis = matches!(
+            ctx.db.get_property(cur, &PropertyId::TextOverflow(Default::default())),
+            Some(Property::TextOverflow(TextOverflow::Ellipsis, _))
+        );
+        if has_ellipsis && clips_overflow(&ctx.db, cur) {
+            // Confirm single-line (nowrap / pre).
+            let nowrap = matches!(
+                ctx.db.get_property(cur, &PropertyId::WhiteSpace),
+                Some(Property::WhiteSpace(WhiteSpace::NoWrap | WhiteSpace::Pre))
+            );
+            if nowrap {
+                let b = ctx.layout.get_node(cur);
+                if let (Some(bx), Some(w)) = (b.x, b.width) {
+                    // Available inline space: from the text run's own start to
+                    // the clipping box's right edge (the run may be inset by
+                    // padding or nested inline boxes).
+                    return Some((bx.to_f32() + w.to_f32() - text_x).max(0.0));
+                }
+            }
+            return None;
+        }
+        cur = ctx.tree.parent(cur)?;
+    }
+    None
+}
+
+/// Binary-truncate `text` so it plus an ellipsis fits within `avail` px.
+fn truncate_to_width(
+    fs: &mut cosmic_text::FontSystem,
+    attrs: &cosmic_text::Attrs<'_>,
+    text: &str,
+    avail: f32,
+    font_size: f32,
+    line_height: f32,
+) -> String {
+    let mut measure = |s: &str| -> f32 {
+        let mut buf = Buffer::new(fs, Metrics::new(font_size, line_height));
+        buf.set_size(fs, None, None);
+        buf.set_text(fs, s, attrs, Shaping::Advanced, None);
+        buf.shape_until_scroll(fs, false);
+        buf.layout_runs().next().map(|r| r.line_w).unwrap_or(0.0)
+    };
+    let chars: Vec<char> = text.chars().collect();
+    let mut n = chars.len();
+    // Shrink until the candidate + ellipsis fits.
+    while n > 0 {
+        let mut cand: String = chars[..n].iter().collect();
+        cand.push('\u{2026}');
+        if measure(&cand) <= avail {
+            return cand;
+        }
+        n -= 1;
+    }
+    "\u{2026}".to_string()
+}
+
+#[cfg(test)]
+mod bg_tiling_tests {
+    use super::{axis_layout, tile_sample};
+    use lightningcss::properties::background::BackgroundRepeatKeyword as RK;
+
+    #[test]
+    fn repeat_tiles_continuously() {
+        // 100px box, 30px tile, offset 0: every coord maps into [0, img).
+        let (start, step) = axis_layout(RK::Repeat, 0.0, 100.0, 0.0, 30.0);
+        assert_eq!((start, step), (0.0, 30.0));
+        // Coord 35 → 5px into the second tile → sample 5/30 of the image.
+        let s = tile_sample(RK::Repeat, 35.0, start, step, 30.0, 60.0).unwrap();
+        assert!((s - 10.0).abs() < 1e-4);
+        // Negative-relative coords wrap (offset positioning).
+        let s = tile_sample(RK::Repeat, 5.0, 10.0, 30.0, 30.0, 60.0).unwrap();
+        assert!((s - 50.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn no_repeat_paints_single_tile() {
+        let (start, step) = axis_layout(RK::NoRepeat, 0.0, 100.0, 20.0, 30.0);
+        assert_eq!((start, step), (20.0, 30.0));
+        assert!(tile_sample(RK::NoRepeat, 10.0, start, step, 30.0, 60.0).is_none());
+        assert!(tile_sample(RK::NoRepeat, 25.0, start, step, 30.0, 60.0).is_some());
+        assert!(tile_sample(RK::NoRepeat, 55.0, start, step, 30.0, 60.0).is_none());
+    }
+
+    #[test]
+    fn space_pins_edges_with_gaps() {
+        // 100px box, 30px tile → 3 tiles, 2 gaps of 5px; step = 35.
+        let (start, step) = axis_layout(RK::Space, 0.0, 100.0, 12.0, 30.0);
+        assert_eq!(start, 0.0); // offset ignored when spacing
+        assert!((step - 35.0).abs() < 1e-4);
+        // 32 is in the first gap [30, 35).
+        assert!(tile_sample(RK::Space, 32.0, start, step, 30.0, 60.0).is_none());
+        // 36 is 1px into the second tile.
+        let s = tile_sample(RK::Space, 36.0, start, step, 30.0, 60.0).unwrap();
+        assert!((s - 2.0).abs() < 1e-4);
+        // Last tile ends flush at 100 (start 70 + 30).
+        assert!(tile_sample(RK::Space, 99.0, start, step, 30.0, 60.0).is_some());
+    }
 }
