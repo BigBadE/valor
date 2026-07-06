@@ -52,6 +52,22 @@ pub(crate) fn has_explicit_line_height(styler: &dyn StylerAccess) -> bool {
     )
 }
 
+/// True for `position: absolute` or `fixed` (an out-of-flow box).
+pub(crate) fn is_out_of_flow(styler: &dyn StylerAccess) -> bool {
+    use lightningcss::properties::position::Position;
+    matches!(
+        styler.get_css_property(&PropertyId::Position),
+        Some(lightningcss::properties::Property::Position(
+            Position::Absolute | Position::Fixed
+        ))
+    )
+}
+
+/// True if this element is floated (`float: left` / `right`).
+pub(crate) fn is_floated(styler: &dyn StylerAccess) -> bool {
+    styler.float_side().is_some()
+}
+
 /// True if this element's own `display` is exactly `none`. Distinct from
 /// `DisplayType::of_element` returning `None`, which also covers table-column
 /// boxes and a not-yet-resolved `display` property.
@@ -125,8 +141,31 @@ impl DisplayType {
         Self::of_element(styler)
     }
 
-    /// Determine the display type from an element's own Display property.
+    /// Determine the display type from an element's own Display property,
+    /// applying CSS Display §2.7 blockification.
     pub(crate) fn of_element(styler: &dyn StylerAccess) -> Option<Self> {
+        let raw = Self::of_element_raw(styler)?;
+        // CSS Display §2.7 (blockification): an out-of-flow box (`position:
+        // absolute`/`fixed`) or a floated box takes on the block-level (block
+        // outside) form of its computed `display`. The common consequence is an
+        // `inline` element (e.g. a `<span class="sr-only">` sized `width:1px;
+        // height:1px`, or any absolutely-positioned inline anchor/icon) whose
+        // explicit width/height are silently dropped by the inline path, so it
+        // gets no box — Chrome lays such elements out at their specified size.
+        // `inline-flex` blockifies to (block-level) `flex`. Other inner display
+        // types keep their inside; only the outside changes.
+        if is_out_of_flow(styler) || is_floated(styler) {
+            return Some(match raw {
+                Self::Inline => Self::Block,
+                Self::Flex(dir, true) => Self::Flex(dir, false),
+                other => other,
+            });
+        }
+        Some(raw)
+    }
+
+    /// Determine the display type from an element's own Display property.
+    fn of_element_raw(styler: &dyn StylerAccess) -> Option<Self> {
         // The initial value of `display` is `inline` (CSS Display §2). An element
         // with no cascaded `display` — a custom/unknown element (web components
         // like `gu-island`, `mdn-search`) or any tag the UA sheet doesn't cover
