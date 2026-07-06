@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Flex-wrap item sized by text + a stacked fixed-size icon (Stripe hds-link)</title>
+  <style>
+    /* Mimic Stripe a.hds-link: a wrapping flex row of items, each an auto-width
+       flex item whose content is a text label plus a fixed-size block icon.
+       The item's min-content main size must include the icon's width; a prior
+       bug measured only inline text and let the icon (a sized block) contribute
+       0, collapsing the item on the wrap line. */
+    .row { display: flex; flex-wrap: wrap; gap: 16px; width: 600px; }
+    .hds-link { display: flex; align-items: center; gap: 4px; text-decoration: none; }
+    /* Chrome blockifies flex-item children; set it explicitly so this fixture
+       asserts on the flex-item main-size collapse, not on child blockification. */
+    .label { display: block; }
+    .icon { display: block; width: 16px; height: 16px; background: #635bff; }
+  </style>
+</head>
+<body>
+  <div class="row">
+    <a class="hds-link" href="#"><span class="label">Pricing</span><span class="icon"></span></a>
+    <a class="hds-link" href="#"><span class="label">Documentation</span><span class="icon"></span></a>
+    <a class="hds-link" href="#"><span class="label">Contact sales</span><span class="icon"></span></a>
+  </div>
+</body>
+</html>

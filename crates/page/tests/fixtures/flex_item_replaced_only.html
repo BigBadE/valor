@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Flex item sized only by a stacked fixed-size child (Stripe case-study-card)</title>
+  <style>
+    /* Mimic the Stripe carousel: a flex row of li cards, each an auto-width
+       flex COLUMN whose content is fixed-size stacked blocks (an image + a
+       smaller logo). The card and li have no explicit width, so their width
+       comes entirely from the MAX of their stacked children (200), not the
+       sum (280). Regression guard for flex items collapsing to 0. */
+    .carousel__inner { display: flex; gap: 16px; }
+    .carousel__item { list-style: none; }
+    .case-study-card { display: flex; flex-direction: column; }
+    .case-study-card__image { display: block; width: 200px; height: 120px; background: #ccc; }
+    .case-study-card__logo { display: block; width: 80px; height: 24px; background: #635bff; }
+    ul { margin: 0; padding: 0; }
+  </style>
+</head>
+<body>
+  <ul class="carousel__inner">
+    <li class="carousel__item">
+      <div class="case-study-card">
+        <div class="case-study-card__image"></div>
+        <div class="case-study-card__logo"></div>
+      </div>
+    </li>
+    <li class="carousel__item">
+      <div class="case-study-card">
+        <div class="case-study-card__image"></div>
+        <div class="case-study-card__logo"></div>
+      </div>
+    </li>
+  </ul>
+</body>
+</html>
