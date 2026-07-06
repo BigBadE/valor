@@ -156,6 +156,9 @@ pub struct CssParser<F> {
     /// Called with the raw url of each `@import` rule encountered, in source
     /// order. Defaults to a no-op; set via [`CssParser::with_imports`].
     import_callback: Arc<dyn Fn(String) + Send + Sync>,
+    /// Called with each `@font-face` rule encountered, in source order.
+    /// Defaults to a no-op; set via [`CssParser::with_callbacks`].
+    font_face_callback: Arc<dyn Fn(crate::font_face::FontFaceRule) + Send + Sync>,
     /// Viewport size (CSS px) used to evaluate `@media` queries at parse time.
     viewport: (u32, u32),
     #[allow(dead_code)]
@@ -181,10 +184,26 @@ impl<F: Fn(ParsedRule) + Send + Sync + 'static> CssParser<F> {
         interner: Arc<ThreadedRodeo>,
         viewport: (u32, u32),
     ) -> Self {
+        Self::with_callbacks(callback, import_callback, |_face| {}, interner, viewport)
+    }
+
+    /// Create a CSS parser that reports both `@import` urls and `@font-face`
+    /// rules to their respective callbacks (in source order).
+    ///
+    /// `viewport` is the `(width, height)` in CSS pixels used to evaluate
+    /// `@media` queries.
+    pub fn with_callbacks(
+        callback: F,
+        import_callback: impl Fn(String) + Send + Sync + 'static,
+        font_face_callback: impl Fn(crate::font_face::FontFaceRule) + Send + Sync + 'static,
+        interner: Arc<ThreadedRodeo>,
+        viewport: (u32, u32),
+    ) -> Self {
         Self {
             buffer: String::new(),
             callback: Arc::new(callback),
             import_callback: Arc::new(import_callback),
+            font_face_callback: Arc::new(font_face_callback),
             viewport,
             interner,
         }
@@ -198,6 +217,7 @@ impl<F: Fn(ParsedRule) + Send + Sync + 'static> CssParser<F> {
         let mut buffer = std::mem::take(&mut self.buffer);
         let callback = self.callback.clone();
         let import_callback = self.import_callback.clone();
+        let font_face_callback = self.font_face_callback.clone();
         let viewport = self.viewport;
 
         self.buffer = rayon_dispatch(move || {
@@ -205,6 +225,7 @@ impl<F: Fn(ParsedRule) + Send + Sync + 'static> CssParser<F> {
                 &buffer,
                 callback.as_ref(),
                 import_callback.as_ref(),
+                font_face_callback.as_ref(),
                 viewport,
                 true,
             );
@@ -223,6 +244,7 @@ impl<F: Fn(ParsedRule) + Send + Sync + 'static> CssParser<F> {
         let buffer = self.buffer;
         let callback = self.callback.clone();
         let import_callback = self.import_callback.clone();
+        let font_face_callback = self.font_face_callback.clone();
         let viewport = self.viewport;
 
         rayon_dispatch(move || {
@@ -230,6 +252,7 @@ impl<F: Fn(ParsedRule) + Send + Sync + 'static> CssParser<F> {
                 &buffer,
                 callback.as_ref(),
                 import_callback.as_ref(),
+                font_face_callback.as_ref(),
                 viewport,
                 false,
             );
@@ -263,6 +286,7 @@ fn parse_and_emit<F: Fn(ParsedRule)>(
     css_text: &str,
     callback: &F,
     import_callback: &dyn Fn(String),
+    font_face_callback: &dyn Fn(crate::font_face::FontFaceRule),
     viewport: (u32, u32),
     error_recovery: bool,
 ) -> usize {
@@ -281,6 +305,7 @@ fn parse_and_emit<F: Fn(ParsedRule)>(
         stylesheet.rules.0,
         callback,
         import_callback,
+        font_face_callback,
         viewport,
         &mut rules,
         &mut last_line_col,
@@ -304,6 +329,7 @@ fn collect_rules<F: Fn(ParsedRule)>(
     rule_list: Vec<CssRule<'_>>,
     callback: &F,
     import_callback: &dyn Fn(String),
+    font_face_callback: &dyn Fn(crate::font_face::FontFaceRule),
     viewport: (u32, u32),
     out: &mut Vec<ParsedRule>,
     last_line_col: &mut Option<(u32, u32)>,
@@ -327,6 +353,7 @@ fn collect_rules<F: Fn(ParsedRule)>(
                         media_rule.rules.0,
                         callback,
                         import_callback,
+                        font_face_callback,
                         viewport,
                         out,
                         last_line_col,
@@ -340,10 +367,17 @@ fn collect_rules<F: Fn(ParsedRule)>(
                         supports_rule.rules.0,
                         callback,
                         import_callback,
+                        font_face_callback,
                         viewport,
                         out,
                         last_line_col,
                     );
+                }
+            }
+            CssRule::FontFace(font_face_rule) => {
+                *last_line_col = Some((font_face_rule.loc.line, font_face_rule.loc.column));
+                if let Some(parsed) = crate::font_face::FontFaceRule::from_lightningcss(&font_face_rule) {
+                    font_face_callback(parsed);
                 }
             }
             _ => {}

@@ -1,11 +1,13 @@
 //! CSS parsing.
 
+pub mod font_face;
 mod media;
 mod parser;
 mod selectors;
 mod style;
 mod styler_context;
 pub mod value_resolver;
+pub use font_face::{FontFaceRule, FontFaceSource, FontFaceStyle, FontFormatHint};
 pub use parser::{CssParser, ParsedRule, Properties, parse_selector_list};
 pub use selectors::matches_selector_list;
 pub use style::Styler;
