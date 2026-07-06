@@ -42,6 +42,16 @@ impl Subpixel {
         Self((pixels * Self::SCALE as f32).round() as i64)
     }
 
+    /// Create from a float pixel value, TRUNCATING toward zero to the subpixel
+    /// grid (matching Chrome's `LayoutUnit` conversion). Used for sizes derived
+    /// arithmetically (e.g. an `aspect-ratio` transfer `width × h/w`) where
+    /// Chrome floors the fixed-point result rather than rounding it — e.g.
+    /// `192 × 120/200 = 115.2px` becomes `7372/64 = 115.1875`, not `7373/64`.
+    #[must_use]
+    pub fn from_f32_trunc(pixels: f32) -> Self {
+        Self((pixels * Self::SCALE as f32).trunc() as i64)
+    }
+
     /// Create from a raw integer without scaling.
     /// Used for divisors, counts, and indices that are not pixel values.
     #[must_use]

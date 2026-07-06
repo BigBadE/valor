@@ -611,7 +611,11 @@ fn fused_aspect_ratio_height(
         return None;
     }
     let width = size_query(styler, Axis::Horizontal).and_then(|f| resolve(f, node, styler))?;
-    Some(Subpixel::from_f32(width.to_f32() * ratio.1 / ratio.0))
+    // Transfer through the ratio in the fixed-point (1/64) domain and TRUNCATE,
+    // matching Chrome's `LayoutUnit` arithmetic: e.g. width 192 with ratio
+    // 200/120 gives 192×120/200 = 115.2 → 7372/64 = 115.1875, not a rounded
+    // 7373/64. Rounding here left aspect-ratio-derived heights 1/64 too large.
+    Some(Subpixel::from_f32_trunc(width.to_f32() * ratio.1 / ratio.0))
 }
 
 /// If `aspect-ratio` specifies a ratio AND the element has a definite (explicit
