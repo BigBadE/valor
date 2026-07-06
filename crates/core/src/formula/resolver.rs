@@ -255,6 +255,77 @@ fn white_space_no_wrap(styler: &dyn StylerAccess) -> bool {
 /// derived from its containing block: floats, absolutely/fixed-positioned boxes,
 /// and inline-level atomic boxes (inline-block / inline-flex / inline-table).
 /// The containing-block walk stops at these to stay acyclic.
+/// Whether `styler` is a block-level box for intrinsic inline-size aggregation:
+/// it stacks vertically (breaking an inline run) rather than flowing inline.
+/// Text nodes and replaced/intrinsic nodes are inline-level (return false); an
+/// element is block-level when its outer display is not `inline` — including
+/// `block`, `flex`, `grid`, `table`, and `list-item`. Missing display defaults
+/// to inline (matches an unstyled anonymous/inline context).
+fn child_is_block_level(styler: &dyn StylerAccess) -> bool {
+    use lightningcss::properties::display::{Display, DisplayOutside};
+    if styler.is_intrinsic() {
+        return false;
+    }
+    match styler.get_css_property(&PropertyId::Display) {
+        Some(Property::Display(Display::Pair(pair))) => {
+            !matches!(pair.outside, DisplayOutside::Inline)
+        }
+        // `display: list-item` and keyword forms not captured as a Pair, plus any
+        // element with no explicit `display`, are treated as inline here so we
+        // never wrongly break an inline text run.
+        _ => false,
+    }
+}
+
+/// A node's border-box size in `axis` when it has a DEFINITE (absolute-length)
+/// explicit size there — otherwise `None`. Used for min/max-content: such a box
+/// contributes exactly this to its ancestor's intrinsic size regardless of its
+/// own (possibly empty/replaced) content. Content-box sizes are widened to the
+/// border box by adding padding+border; `box-sizing: border-box` already
+/// includes them so is returned unchanged.
+fn definite_axis_border_box_size(
+    styler: &dyn StylerAccess,
+    axis: MeasureAxis,
+) -> Option<Subpixel> {
+    use lightningcss::properties::size::BoxSizing;
+    use lightningcss::vendor_prefix::VendorPrefix;
+    let size_prop = match axis {
+        MeasureAxis::Width => PropertyId::Width,
+        MeasureAxis::Height => PropertyId::Height,
+    };
+    let css = styler.get_css_property(&size_prop)?;
+    if !property_is_absolute_length(&css) {
+        return None;
+    }
+    let size = styler.get_property(&size_prop)?;
+    let is_border_box = matches!(
+        styler.get_css_property(&PropertyId::BoxSizing(VendorPrefix::None)),
+        Some(Property::BoxSizing(BoxSizing::BorderBox, _))
+    );
+    if is_border_box {
+        return Some(size);
+    }
+    let edges = match axis {
+        MeasureAxis::Width => [
+            PropertyId::PaddingLeft,
+            PropertyId::PaddingRight,
+            PropertyId::BorderLeftWidth,
+            PropertyId::BorderRightWidth,
+        ],
+        MeasureAxis::Height => [
+            PropertyId::PaddingTop,
+            PropertyId::PaddingBottom,
+            PropertyId::BorderTopWidth,
+            PropertyId::BorderBottomWidth,
+        ],
+    };
+    let extra = edges
+        .iter()
+        .filter_map(|prop| styler.get_property(prop))
+        .fold(Subpixel::ZERO, |acc, edge| acc + edge);
+    Some(size + extra)
+}
+
 fn is_content_sized_width(styler: &dyn StylerAccess) -> bool {
     use lightningcss::properties::display::{Display, DisplayInside, DisplayOutside};
     use lightningcss::properties::position::Position;
@@ -1946,6 +2017,19 @@ impl ResolveContext {
             }));
         }
 
+        // A descendant with a DEFINITE (absolute-length) size in the measured
+        // axis contributes exactly that size to its ancestor's min/max-content —
+        // its own content cannot make it any narrower or wider (CSS Sizing §4.1).
+        // Recursing into such a node instead would measure ITS content, which for
+        // an empty/replaced box (e.g. an `<img width>` or a fixed-size card image)
+        // is 0, wrongly collapsing the ancestor to zero. Only for the intrinsic
+        // (min/max-content) width/height modes; sizing/wrapping modes still flow.
+        if matches!(mode, MeasureMode::MinContent | MeasureMode::MaxContent)
+            && let Some(border_box) = definite_axis_border_box_size(styler, axis)
+        {
+            return Some(border_box);
+        }
+
         // Inline element (e.g. <span>): recurse into children.
         // Record a children read so min/max-content over this element's children
         // invalidates when a descendant is added or removed (the aggregate below
@@ -1961,14 +2045,31 @@ impl ResolveContext {
         // recomputing the whole subtree on every parent measurement.
         match axis {
             MeasureAxis::Width => {
-                // Sum children's widths (inline elements flow horizontally).
-                let mut total = Subpixel::ZERO;
+                // Min/max-content width of a subtree: inline children flow
+                // horizontally and their widths SUM within a run; a block-level
+                // child (`display:block`, `flex`, `grid`, `table`, `list-item`, …)
+                // stacks vertically, breaking the run — so it does not add to the
+                // inline run but instead competes via MAX. The result is the widest
+                // of every block child and every inline run. Treating block
+                // children as summed (the old inline-only assumption) over-widened
+                // e.g. a flex-column card to the SUM of its stacked image + logo
+                // instead of their MAX (CSS Sizing §4.1 / §5).
+                let mut max_block = Subpixel::ZERO;
+                let mut run = Subpixel::ZERO;
                 for child in &children {
-                    if let Some(val) = self.resolve(formula, child.node_id(), child.as_ref()) {
-                        total = total + val;
+                    let Some(val) = self.resolve(formula, child.node_id(), child.as_ref()) else {
+                        continue;
+                    };
+                    if child_is_block_level(child.as_ref()) {
+                        // Block child breaks the current inline run and competes
+                        // via MAX against it and against prior blocks.
+                        max_block = max_block.max(run).max(val);
+                        run = Subpixel::ZERO;
+                    } else {
+                        run += val;
                     }
                 }
-                Some(total)
+                Some(max_block.max(run))
             }
             MeasureAxis::Height => {
                 // Max of children's heights (tallest child determines line height).
