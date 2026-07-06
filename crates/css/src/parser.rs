@@ -323,6 +323,62 @@ pub fn parse_selector_list(selector: &str) -> Option<SelectorList<'static>> {
     })
 }
 
+/// The fully-parsed output of a single author stylesheet: its cascade rules in
+/// source order, plus the side-channel `@import` urls and `@font-face` rules it
+/// declared. Produced by [`parse_stylesheet_collect`] so a batch of sheets can
+/// be parsed in parallel and then drained back into the cascade in source order.
+#[derive(Clone)]
+pub struct ParsedSheet {
+    pub rules: Vec<ParsedRule>,
+    pub imports: Vec<String>,
+    pub font_faces: Vec<crate::font_face::FontFaceRule>,
+}
+
+/// Parse one author stylesheet in full (no streaming) and collect its output.
+///
+/// This performs the exact same work as the streaming path's `parse_and_emit`
+/// (lightningcss parse + `collect_rules` flattening), but buffers the results
+/// instead of invoking callbacks, so many sheets can be parsed concurrently on
+/// the rayon pool and then fed into the shared cascade sink in source order.
+/// Pure CPU work — safe to call from a rayon worker.
+pub fn parse_stylesheet_collect(css_text: &str, viewport: (u32, u32)) -> ParsedSheet {
+    let options = ParserOptions {
+        error_recovery: true,
+        ..Default::default()
+    };
+    let Ok(stylesheet) = StyleSheet::parse(css_text, options) else {
+        return ParsedSheet {
+            rules: Vec::new(),
+            imports: Vec::new(),
+            font_faces: Vec::new(),
+        };
+    };
+
+    let imports = std::cell::RefCell::new(Vec::new());
+    let font_faces = std::cell::RefCell::new(Vec::new());
+    let mut rules = Vec::new();
+    let mut last_line_col = None;
+    {
+        let import_cb = |u: String| imports.borrow_mut().push(u);
+        let face_cb = |f: crate::font_face::FontFaceRule| font_faces.borrow_mut().push(f);
+        collect_rules(
+            stylesheet.rules.0,
+            &|_r: ParsedRule| {},
+            &import_cb,
+            &face_cb,
+            viewport,
+            None,
+            &mut rules,
+            &mut last_line_col,
+        );
+    }
+    ParsedSheet {
+        rules,
+        imports: imports.into_inner(),
+        font_faces: font_faces.into_inner(),
+    }
+}
+
 /// Parse CSS text and invoke callback for each rule. Returns bytes consumed.
 ///
 /// `@media` blocks are evaluated against `viewport` (CSS px) and, when matching,
