@@ -82,6 +82,63 @@ pub fn selector_list_attr_names(list: &SelectorList) -> Vec<String> {
     out
 }
 
+/// Every class/id name that appears in a *non-subject* (ancestor or sibling)
+/// compound of a combinator selector in `list` — i.e. a class/id whose presence
+/// on an element gates whether some *descendant/later-sibling* matches. Used to
+/// decide, when JS changes a class/id on a node, whether the change can affect
+/// the node's descendants (subtree restyle) or only the node itself (self
+/// restyle). A class/id absent from this set can only ever appear in a subject
+/// compound, so changing it never re-matches any other element.
+///
+/// Conservative-but-safe: we do NOT descend into `:is/:where/:not/:has` here.
+/// Those wrap their inner selector's combinators into the wrapper compound, so a
+/// class used only inside one is reported via the outer walk if it sits before a
+/// combinator; treating the whole functional pseudo as opaque (so callers fall
+/// back to a subtree restyle when one is involved) stays correct.
+pub fn selector_list_descendant_keys(
+    list: &SelectorList,
+    out_classes: &mut Vec<String>,
+    out_ids: &mut Vec<String>,
+    out_has_functional_combinator: &mut bool,
+) {
+    for sel in list.0.iter() {
+        collect_descendant_keys(sel, out_classes, out_ids, out_has_functional_combinator);
+    }
+}
+
+fn collect_descendant_keys(
+    sel: &Selector,
+    out_classes: &mut Vec<String>,
+    out_ids: &mut Vec<String>,
+    out_functional: &mut bool,
+) {
+    // Walk the compounds in match order (subject first). Everything from the
+    // first *real* combinator onward is a non-subject compound: its class/id
+    // conditions gate a related element, so a change to such a class/id can
+    // alter another element's match.
+    let mut past_subject = false;
+    for comp in sel.iter_raw_match_order() {
+        match comp {
+            // The pseudo-element separator is not a real combinator (subject is
+            // unchanged) — don't treat it as crossing into an ancestor compound.
+            Component::Combinator(parcel_selectors::parser::Combinator::PseudoElement) => {}
+            Component::Combinator(_) => past_subject = true,
+            Component::Class(c) if past_subject => out_classes.push(c.0.as_ref().to_owned()),
+            Component::ID(id) if past_subject => out_ids.push(id.0.as_ref().to_owned()),
+            // A functional pseudo (`:is/:where/:not/:has`) can hide combinators
+            // and class/id conditions in either position. Rather than reason
+            // about each, flag it so the styler keeps the safe subtree restyle
+            // whenever any such rule exists.
+            Component::Negation(_)
+            | Component::Is(_)
+            | Component::Where(_)
+            | Component::Has(_)
+            | Component::Any(_, _) => *out_functional = true,
+            _ => {}
+        }
+    }
+}
+
 fn collect_attr_names(sel: &Selector, out: &mut Vec<String>) {
     for comp in sel.iter_raw_match_order() {
         match comp {

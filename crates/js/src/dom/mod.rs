@@ -960,10 +960,27 @@ impl DomBindings {
     /// detached node is styled when its ancestor attaches).
     fn set_class(&self, handle: i32, class_list: &str) {
         if let Some(node) = self.node(handle) {
+            // Diff old vs new class tokens: a change only needs to re-cascade the
+            // node's descendants if a class that was *added or removed* gates a
+            // related element via a combinator (see
+            // `Styler::class_change_affects_descendants`). A component toggling a
+            // state class its own rules key on — the common case — then restyles
+            // just the one node instead of its whole subtree.
+            let old = self
+                .tree
+                .node_attribute(node, "class")
+                .map(|value| value.into_string())
+                .unwrap_or_default();
             self.tree.set_class(node, class_list);
             self.touch();
             if self.should_restyle(node) {
-                self.styler.queue_restyle(node);
+                let changed = symmetric_class_diff(&old, class_list);
+                let changed_refs: Vec<&str> = changed.iter().map(String::as_str).collect();
+                if self.styler.class_change_affects_descendants(&changed_refs) {
+                    self.styler.queue_restyle(node);
+                } else {
+                    self.styler.queue_restyle_self(node);
+                }
             }
         }
     }
@@ -1170,6 +1187,27 @@ impl DomBindings {
 /// Format a used px length the way `getComputedStyle` serializes it: a decimal
 /// with no trailing zeros, suffixed with `px` (e.g. `200px`, `12.5px`). Chrome
 /// rounds resolved values to a fixed precision; we trim to avoid float noise.
+/// The class tokens that differ between `old` and `new` (added or removed),
+/// whitespace-split. Order/duplicates don't matter for the descendant-affect
+/// check, so this is a simple set-symmetric-difference over the two token lists.
+/// Small (class lists are short), so linear membership tests are fine.
+fn symmetric_class_diff(old: &str, new: &str) -> Vec<String> {
+    let old_tokens: Vec<&str> = old.split_whitespace().collect();
+    let new_tokens: Vec<&str> = new.split_whitespace().collect();
+    let mut out = Vec::new();
+    for t in &new_tokens {
+        if !old_tokens.contains(t) && !out.iter().any(|s: &String| s == t) {
+            out.push((*t).to_owned());
+        }
+    }
+    for t in &old_tokens {
+        if !new_tokens.contains(t) && !out.iter().any(|s: &String| s == t) {
+            out.push((*t).to_owned());
+        }
+    }
+    out
+}
+
 fn format_px(value: f32) -> String {
     // Round to hundredths to suppress subpixel float noise, then trim zeros.
     let rounded = (f64::from(value) * 100.0).round() / 100.0;

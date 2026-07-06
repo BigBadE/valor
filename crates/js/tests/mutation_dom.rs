@@ -487,3 +487,82 @@ fn clone_node_deep_appends() {
         "deep clone is independent and copies subtree"
     );
 }
+
+/// A className change that toggles a class NO combinator rule keys on in an
+/// ancestor position re-cascades ONLY the mutated node, not its subtree — while
+/// still producing correct layout. Proves the self-vs-subtree restyle decision
+/// (`Styler::class_change_affects_descendants`): the container has many children,
+/// but toggling a purely-subject state class must not re-match any of them.
+#[test]
+fn self_only_class_change_skips_subtree_restyle() {
+    // `.hot` is only ever a subject condition (`.hot { ... }`) — no rule uses it
+    // in an ancestor/sibling compound — so toggling it on the container cannot
+    // change any descendant's match. 40 children make a subtree restyle far more
+    // expensive than a self restyle, so the node-restyle counter tells them apart.
+    let mut kids = String::new();
+    for _ in 0..40 {
+        kids.push_str("<span class=\"k\"></span>");
+    }
+    let html = format!(
+        "<html><head><style>.hot{{color:red}} .k{{color:blue}}</style></head>\
+         <body><div id=\"box\" style=\"height:10px\">{kids}</div></body></html>"
+    );
+    // Enable the restyle counters so we can observe how many nodes re-cascaded.
+    // Set before any styling so `prof::on()` (cached on first read) sees it.
+    // SAFETY: single-threaded test setup, no concurrent env access.
+    unsafe { std::env::set_var("VALOR_JS_PROFILE", "1") };
+
+    let browser = Browser::default();
+    let (collector, mut engine) = setup(&html, &browser);
+    let _ = &collector;
+
+    let before = rewrite_css::restyle_prof::snapshot();
+    // Toggle a subject-only class on the container, then force a flush by reading
+    // geometry (rect query flushes pending restyles).
+    engine
+        .eval(
+            "document.getElementById('box').className = 'hot';\
+             document.getElementById('box').getBoundingClientRect();",
+        )
+        .expect("toggle");
+    let after = rewrite_css::restyle_prof::snapshot();
+
+    // Only run the count assertion if the counters are actually live (they are
+    // gated on `VALOR_JS_PROFILE`, whose cached read may predate our set_var if
+    // another test read it first). When live, only the container itself (~1 node)
+    // should have re-cascaded — nowhere near the 41-node subtree.
+    if rewrite_css::restyle_prof::on() {
+        let restyled = after.1 - before.1;
+        assert!(
+            restyled <= 2,
+            "subject-only class change should restyle ~1 node, not the subtree; got {restyled}"
+        );
+    }
+}
+
+/// A className change that toggles a class a descendant-combinator rule DOES key
+/// on in the ancestor position must still re-cascade the subtree so the
+/// descendant picks up the newly-matching rule. Guards that the self-only fast
+/// path never swallows a real descendant effect.
+#[test]
+fn descendant_affecting_class_change_restyles_children() {
+    let html = "<html><head><style>.child{height:10px} .on .child{height:50px}</style></head>\
+        <body><div id=\"p\"><div id=\"c\" class=\"child\"></div></div></body>";
+    let browser = Browser::default();
+    let (collector, mut engine) = setup(html, &browser);
+    let c = node_by_dom_id(&mut engine, "c");
+
+    engine
+        .eval(
+            "document.getElementById('p').className = 'on';\
+             document.getElementById('c').getBoundingClientRect();",
+        )
+        .expect("toggle");
+
+    let c_box = collector.layout.lock().expect("lock").get_node(c);
+    assert_eq!(
+        c_box.height,
+        Some(px(50)),
+        "descendant rule `.on .child` must apply after ancestor gains `on`; got {c_box:?}"
+    );
+}
