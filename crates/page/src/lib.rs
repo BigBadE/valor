@@ -3,9 +3,11 @@
 use futures::Stream;
 use futures::StreamExt;
 use futures::stream;
-use lasso::ThreadedRodeo;
 use rewrite_core::{Database, DomBroadcast, NodeId, Parser, Subscriptions};
-use rewrite_css::{CssParser, FontFaceRule, FontFaceSource, ParsedRule, Styler};
+use rewrite_css::{
+    CssParser, FontFaceRule, FontFaceSource, ParsedRule, ParsedSheet, Styler,
+    parse_stylesheet_collect,
+};
 use rewrite_html::{DomTree, DomUpdate, HtmlParser, NodeData};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -278,24 +280,23 @@ impl<'br> Page<'br> {
                         Arc::new(Mutex::new(Vec::new()));
 
                     if !texts.is_empty() {
-                        // Each author sheet is parsed independently (a fresh
-                        // parser per source) so that `@import` — which must
-                        // precede style rules in its own sheet — is seen first,
-                        // and so concatenation across sheets can't reorder rules.
-                        // Source order is preserved (sheets fed in order into the
-                        // shared `add_rule` sink). @import urls are collected for
-                        // a second fetch+cascade pass.
-                        let imports: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-                        for text in texts {
-                            feed_stylesheet(
-                                &self.styler,
-                                &css_interner,
-                                &imports,
-                                &font_faces,
-                                &text,
-                                viewport,
-                            )
-                            .await;
+                        // Parse every author sheet concurrently on the rayon pool,
+                        // then drain the results into the cascade in source order.
+                        // Each sheet is parsed independently so that `@import` —
+                        // which must precede style rules in its own sheet — is seen
+                        // first, and so cross-sheet concatenation can't reorder
+                        // rules. Feeding the buffered results back in source order
+                        // keeps the cascade byte-for-byte identical to the old
+                        // sequential path. @import urls are collected for a second
+                        // fetch+cascade pass.
+                        let parsed = parse_sheets_parallel(texts, viewport).await;
+                        let mut import_urls: Vec<String> = Vec::new();
+                        for sheet in parsed {
+                            for rule in sheet.rules {
+                                self.styler.add_rule(rule);
+                            }
+                            import_urls.extend(sheet.imports);
+                            font_faces.lock().unwrap().extend(sheet.font_faces);
                         }
 
                         // Resolve @import urls against the document base, fetch
@@ -303,7 +304,7 @@ impl<'br> Page<'br> {
                         // within imported sheets are not followed); imported rules
                         // are appended after the importing sheet (a minor
                         // source-order simplification).
-                        let import_urls = dedup(std::mem::take(&mut *imports.lock().unwrap()));
+                        let import_urls = dedup(import_urls);
                         let resolved: Vec<CssSource> = import_urls
                             .iter()
                             .filter_map(|href| match &base {
@@ -313,17 +314,13 @@ impl<'br> Page<'br> {
                             .map(CssSource::External)
                             .collect();
                         let import_texts = resolve_css_sources(resolved).await;
-                        let no_more_imports = Arc::new(Mutex::new(Vec::new()));
-                        for text in import_texts {
-                            feed_stylesheet(
-                                &self.styler,
-                                &css_interner,
-                                &no_more_imports,
-                                &font_faces,
-                                &text,
-                                viewport,
-                            )
-                            .await;
+                        let imported = parse_sheets_parallel(import_texts, viewport).await;
+                        for sheet in imported {
+                            for rule in sheet.rules {
+                                self.styler.add_rule(rule);
+                            }
+                            // @import within an imported sheet is not followed.
+                            font_faces.lock().unwrap().extend(sheet.font_faces);
                         }
                     }
 
@@ -407,29 +404,63 @@ async fn resolve_css_sources(sources: Vec<CssSource>) -> Vec<String> {
         .collect()
 }
 
-/// Parse one complete stylesheet through a fresh parser into the styler's
-/// cascade, collecting any `@import` urls into `imports`. A per-sheet parser
-/// keeps each sheet's rules independent (so `@import` ordering is correct).
-async fn feed_stylesheet(
-    styler: &Arc<Styler>,
-    interner: &Arc<ThreadedRodeo>,
-    imports: &Arc<Mutex<Vec<String>>>,
-    font_faces: &Arc<Mutex<Vec<FontFaceRule>>>,
-    text: &str,
-    viewport: (u32, u32),
-) {
-    let styler = styler.clone();
-    let imports = imports.clone();
-    let font_faces = font_faces.clone();
-    let mut parser = CssParser::with_callbacks(
-        move |rule: ParsedRule| styler.add_rule(rule),
-        move |url| imports.lock().unwrap().push(url),
-        move |face| font_faces.lock().unwrap().push(face),
-        interner.clone(),
-        viewport,
-    );
-    parser.push_chunk(text).await;
-    parser.finish().await;
+/// Parse a batch of author stylesheets concurrently on the rayon pool,
+/// preserving source order in the returned `Vec` (result `i` is `texts[i]`).
+///
+/// Each sheet is a self-contained parse (lightningcss + rule flattening) with no
+/// cross-sheet dependency, so they parallelize cleanly across cores — replacing
+/// the old loop that awaited one sheet's parse before starting the next.
+///
+/// Byte-identical duplicate sheets (real pages ship them — GitHub serves the
+/// same 289 KB sheet three times) are parsed only once and cloned into their
+/// other slots, since identical text always flattens to identical rules. Source
+/// order is preserved: each slot receives the rules for the text at that
+/// position.
+async fn parse_sheets_parallel(texts: Vec<String>, viewport: (u32, u32)) -> Vec<ParsedSheet> {
+    if texts.is_empty() {
+        return Vec::new();
+    }
+
+    // Map each slot to the first slot carrying the same text; collect the set of
+    // distinct texts to actually parse.
+    let mut first_seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut rep_of: Vec<usize> = Vec::with_capacity(texts.len());
+    let mut uniques: Vec<usize> = Vec::new();
+    for (i, t) in texts.iter().enumerate() {
+        match first_seen.get(t.as_str()) {
+            Some(&rep) => rep_of.push(rep),
+            None => {
+                first_seen.insert(t.as_str(), i);
+                rep_of.push(i);
+                uniques.push(i);
+            }
+        }
+    }
+
+    // One rayon task per distinct sheet, all spawned before any is awaited, so
+    // they run concurrently across the rayon pool.
+    let tasks = uniques.into_iter().map(|i| {
+        let text = texts[i].clone();
+        async move {
+            (
+                i,
+                rewrite_core::rayon_dispatch(move || parse_stylesheet_collect(&text, viewport))
+                    .await,
+            )
+        }
+    });
+    let parsed: std::collections::HashMap<usize, ParsedSheet> =
+        futures::future::join_all(tasks).await.into_iter().collect();
+
+    // Reassemble in source order. A representative appears at its own slot and at
+    // every duplicate slot, so its output is cloned into all of them (the common
+    // no-duplicate case clones exactly once per sheet — unavoidable, since the
+    // map owns them).
+    let mut out = Vec::with_capacity(rep_of.len());
+    for rep in rep_of {
+        out.push(parsed[&rep].clone());
+    }
+    out
 }
 
 /// Fetch each `@font-face` font (first loadable `src` wins) and register it
@@ -518,7 +549,10 @@ fn report_timing(t0: Instant, t1: Instant, t2: Instant, t3: Instant, t4: Instant
     eprintln!("      [load internal breakdown]");
     eprintln!("        UA stylesheet parse:  {:>8.2?}", t1 - t0);
     eprintln!("        HTML parse + styling: {:>8.2?}", t2 - t1);
-    eprintln!("        author CSS parse:     {:>8.2?}", t3 - t2);
+    // t2..t3 spans external-sheet + @import fetches, the parallel parse, AND
+    // web-font fetch/registration — network I/O dominates this window on
+    // sheet-heavy pages, not the (rayon-parallel, ~tens-of-ms) parse itself.
+    eprintln!("        author CSS fetch+parse: {:>6.2?}", t3 - t2);
     eprintln!("        styler.flush():       {:>8.2?}", t4 - t3);
 }
 

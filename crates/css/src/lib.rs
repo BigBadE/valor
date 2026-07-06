@@ -9,7 +9,9 @@ mod style;
 mod styler_context;
 pub mod value_resolver;
 pub use font_face::{FontFaceRule, FontFaceSource, FontFaceStyle, FontFormatHint};
-pub use parser::{CssParser, ParsedRule, Properties, parse_selector_list};
+pub use parser::{
+    CssParser, ParsedRule, ParsedSheet, Properties, parse_selector_list, parse_stylesheet_collect,
+};
 pub use selectors::matches_selector_list;
 pub use style::Styler;
 /// JS-phase restyle profiling counters (written only when `VALOR_JS_PROFILE`
