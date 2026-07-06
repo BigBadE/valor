@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html>
+<head>
+<style>
+  /* CSS Display 2.7 blockification: an inline element that is out-of-flow
+     (position:absolute) or floated becomes block-level, so its explicit
+     width/height apply (they are ignored on non-replaced inline boxes). */
+  .rel { position: relative; height: 100px; }
+  .abs { position: absolute; top: 10px; left: 20px; width: 30px; height: 40px; }
+  .abs2 { position: absolute; top: 50px; left: 5px; width: 12px; height: 8px; }
+</style>
+</head>
+<body>
+  <div class="rel">
+    <span class="abs"></span>
+    <a class="abs2" href="#"></a>
+  </div>
+</body>
+</html>

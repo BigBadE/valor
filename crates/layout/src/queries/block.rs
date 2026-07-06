@@ -100,6 +100,16 @@ fn inline_main_size_query(styler: &dyn StylerAccess) -> Option<&'static Formula>
     if styler.is_intrinsic() {
         return Some(inline_width!());
     }
+    // Out-of-flow children (`position: absolute`/`fixed`, or floats) are not part
+    // of the inline flow: they must NOT force a line break the way an in-flow
+    // block child does (returning `None` would). Contribute zero advance so the
+    // following in-flow content stays on the same line — otherwise a blockified
+    // out-of-flow inline (e.g. a `.sr-only` span, now block-level per Display
+    // §2.7) would open an empty line whose strut floor adds a phantom line's
+    // height to the container. Their own box is still laid out and positioned.
+    if super::is_out_of_flow(styler) || styler.float_side().is_some() {
+        return Some(constant!(Subpixel::ZERO));
+    }
     if matches!(
         super::DisplayType::of_element(styler),
         Some(super::DisplayType::Inline)
@@ -162,6 +172,12 @@ fn block_child_height_query(styler: &dyn StylerAccess) -> Option<&'static Formul
 fn block_child_ascent_query(styler: &dyn StylerAccess) -> Option<&'static Formula> {
     if styler.is_intrinsic() {
         return Some(inline_baseline!());
+    }
+    // Out-of-flow children contribute nothing to the line box (see
+    // `inline_main_size_query`): zero ascent so they neither raise the line nor
+    // trip the per-line strut floor.
+    if super::is_out_of_flow(styler) || styler.float_side().is_some() {
+        return Some(constant!(Subpixel::ZERO));
     }
     // `<br>` carries the line's font metrics so it spans the full line box and
     // its baseline matches the strut (sits at the line top, y = 0).
@@ -360,6 +376,13 @@ pub(crate) fn block_has_atomic_inline(styler: &dyn StylerAccess) -> bool {
         }
         if super::is_inline_block(child) {
             has_inline_element = true;
+            continue;
+        }
+        // Out-of-flow children (abspos/fixed/float) are not in the inline flow and
+        // never occupy a line box, so they don't force the container out of the
+        // baseline (IFC) model — even though blockification (Display §2.7) makes
+        // their computed display block-level. Skip them here.
+        if super::is_out_of_flow(child) || child.float_side().is_some() {
             continue;
         }
         match super::DisplayType::of_element(child) {

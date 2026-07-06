@@ -261,6 +261,23 @@ fn serialize_style(node_id: NodeId, ctx: &SerCtx<'_>) -> JsonValue {
         ctx,
     );
     let position = query_css_string(node_id, &PropertyId::Position, ctx);
+    // CSS Display §2.7 blockification: `getComputedStyle().display` in Chrome
+    // reports the *used* (blockified) display for out-of-flow (absolute/fixed) or
+    // floated boxes — an inline element becomes `block`, `inline-flex` becomes
+    // `flex`, `inline-block` becomes `block`. Mirror that here so the serialized
+    // display matches Chrome for these elements.
+    let is_out_of_flow = matches!(position.as_str(), "absolute" | "fixed");
+    let display = if is_out_of_flow {
+        match display.as_str() {
+            "inline" | "inline-block" | "" => "block".to_string(),
+            "inline-flex" => "flex".to_string(),
+            "inline-grid" => "grid".to_string(),
+            "inline-table" => "table".to_string(),
+            _ => display,
+        }
+    } else {
+        display
+    };
     let overflow = query_css_string(node_id, &PropertyId::OverflowX, ctx);
     let font_size = query_css_string(node_id, &PropertyId::FontSize, ctx);
     let font_weight = query_css_string(node_id, &PropertyId::FontWeight, ctx);
