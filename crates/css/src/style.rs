@@ -2,8 +2,8 @@
 
 use crate::ParsedRule;
 use crate::selectors::{
-    BucketKey, PseudoKind, matches_pseudo, selector_list_attr_names, selector_list_keys,
-    selector_pseudo_kind,
+    BucketKey, PseudoKind, matches_pseudo, selector_list_attr_names,
+    selector_list_descendant_keys, selector_list_keys, selector_pseudo_kind,
 };
 use dashmap::DashMap;
 use lightningcss::declaration::DeclarationBlock;
@@ -153,6 +153,13 @@ pub struct Styler {
     /// JS phase. `Mutex` because the styler is shared (`Arc`) with layout threads,
     /// though only the single JS thread ever queues.
     pending_restyle: std::sync::Mutex<Vec<NodeId>>,
+    /// Nodes queued for a *self-only* re-cascade (no subtree expansion): a
+    /// class/id/attr change the styler proved cannot affect any descendant's
+    /// match (see [`Self::class_change_affects_descendants`]). Kept apart from
+    /// `pending_restyle` so the flush restyles exactly these nodes, not their
+    /// subtrees. On sites that toggle state classes on containers, this is the
+    /// difference between re-matching one node and re-matching its whole subtree.
+    pending_restyle_self: std::sync::Mutex<Vec<NodeId>>,
     /// Lowercased attribute names any selector references via an `[attr]`
     /// condition (collected as rules are added). An attribute write whose name is
     /// not here — and is not `class`/`id`/`style` — cannot change any selector's
@@ -160,6 +167,20 @@ pub struct Styler {
     /// The safe form of incremental matching: no work for a write that provably
     /// can't affect style (the framework `data-`/`aria-*` churn pattern).
     referenced_attrs: dashmap::DashSet<Box<str>, FxBuildHasher>,
+    /// Class names that appear in a *non-subject* (ancestor/sibling) compound of
+    /// some combinator rule. Changing such a class on a node can flip a
+    /// *descendant/later-sibling's* match, so it needs a subtree re-cascade; a
+    /// class absent here only ever gates the subject element itself, so changing
+    /// it restyles just that one node. Collected as rules are added.
+    descendant_affecting_classes: dashmap::DashSet<Box<str>, FxBuildHasher>,
+    /// As [`Self::descendant_affecting_classes`], but for ids.
+    descendant_affecting_ids: dashmap::DashSet<Box<str>, FxBuildHasher>,
+    /// Set once any rule uses a functional pseudo (`:is/:where/:not/:has`) whose
+    /// inner combinators we don't statically analyze. While true, a class/id
+    /// change conservatively restyles the whole subtree (the safe default),
+    /// disabling the self-only fast path. Zero real sites are all-simple, but the
+    /// flag keeps the optimization sound where it can't prove locality.
+    has_opaque_combinator_pseudo: std::sync::atomic::AtomicBool,
     /// Current viewport `(width, height)` in CSS px, packed as `(w << 32) | h`.
     /// Drives `@media` gating: a rule nested in `@media` contributes to a node's
     /// cascade only while its query matches this viewport. Updated on resize by
@@ -200,7 +221,11 @@ impl Styler {
             db,
             subscriptions,
             pending_restyle: std::sync::Mutex::new(Vec::new()),
+            pending_restyle_self: std::sync::Mutex::new(Vec::new()),
             referenced_attrs: dashmap::DashSet::with_hasher(FxBuildHasher),
+            descendant_affecting_classes: dashmap::DashSet::with_hasher(FxBuildHasher),
+            descendant_affecting_ids: dashmap::DashSet::with_hasher(FxBuildHasher),
+            has_opaque_combinator_pseudo: std::sync::atomic::AtomicBool::new(false),
             viewport: std::sync::atomic::AtomicU64::new(packed),
             animator: crate::animation::Animator::default(),
         }
@@ -302,6 +327,46 @@ impl Styler {
             .push(node);
     }
 
+    /// Queue `node` for a coalesced *self-only* re-cascade (no subtree): used
+    /// when the styler proved the mutation can't affect descendants (see
+    /// [`Self::class_change_affects_descendants`]).
+    pub fn queue_restyle_self(&self, node: NodeId) {
+        self.pending_restyle_self
+            .lock()
+            .expect("pending_restyle_self lock")
+            .push(node);
+    }
+
+    /// Whether a class/id change on a node must re-cascade its *descendants*
+    /// (subtree restyle), or can be confined to the node itself (self restyle).
+    ///
+    /// A subtree restyle is only needed when a class/id that changed appears in a
+    /// *non-subject* (ancestor/sibling) compound of some combinator rule — only
+    /// then can toggling it on this node flip a descendant's or later-sibling's
+    /// match. `changed` is the set of class/id names that were added *or* removed
+    /// by the mutation (the caller diffs old vs new). If none of them gate a
+    /// related element — the overwhelmingly common case, where a component toggles
+    /// a state class only its own rules key on — the descendants are unaffected
+    /// and re-matching them would be wasted work. Falls back to `true` (safe) when
+    /// any rule uses a functional pseudo we don't statically analyze.
+    ///
+    /// Correctness rests entirely on the collection in `add_rule`: every class/id
+    /// that could gate another element via a combinator is recorded, so a `false`
+    /// here provably means no other element's match depends on `changed`.
+    #[must_use]
+    pub fn class_change_affects_descendants(&self, changed: &[&str]) -> bool {
+        if self
+            .has_opaque_combinator_pseudo
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return true;
+        }
+        changed.iter().any(|name| {
+            self.descendant_affecting_classes.contains(*name)
+                || self.descendant_affecting_ids.contains(*name)
+        })
+    }
+
     /// Whether writing attribute `name` could change any selector's match (and
     /// so needs a re-cascade). `class`/`id` drive the bucket index and `style`
     /// the inline cascade, so they always do; any other attribute matters only
@@ -330,27 +395,40 @@ impl Styler {
     /// ancestor's subtree already covers it). Called before any layout/style read
     /// and at the end of the JS phase, so reads always see current style.
     pub fn flush_pending_restyles(&self) {
-        let mut queued = {
+        let queued = {
             let mut guard = self.pending_restyle.lock().expect("pending_restyle lock");
-            if guard.is_empty() {
-                return;
-            }
             std::mem::take(&mut *guard)
         };
-        // Dedup exact duplicates (same node mutated several times this batch).
-        queued.sort_unstable_by_key(|n| n.0);
-        queued.dedup();
-        let pending: rustc_hash::FxHashSet<NodeId> = queued.iter().copied().collect();
+        let self_only = {
+            let mut guard = self
+                .pending_restyle_self
+                .lock()
+                .expect("pending_restyle_self lock");
+            std::mem::take(&mut *guard)
+        };
+        if queued.is_empty() && self_only.is_empty() {
+            return;
+        }
         // Gather the union of all non-ancestor-covered queued subtrees into one
         // node list, then re-cascade it in a SINGLE (parallelizable) pass — a
         // whole JS task's mutations restyle together rather than as many small
         // serial subtree calls that never reach the parallel threshold.
         let mut all = Vec::new();
-        for &node in &queued {
-            if !self.has_pending_ancestor(node, &pending) {
-                self.collect_subtree_nodes(node, &mut all);
+        if !queued.is_empty() {
+            let mut queued = queued;
+            // Dedup exact duplicates (same node mutated several times this batch).
+            queued.sort_unstable_by_key(|n| n.0);
+            queued.dedup();
+            let pending: rustc_hash::FxHashSet<NodeId> = queued.iter().copied().collect();
+            for &node in &queued {
+                if !self.has_pending_ancestor(node, &pending) {
+                    self.collect_subtree_nodes(node, &mut all);
+                }
             }
         }
+        // Self-only nodes: add just the node itself (no subtree). A node here that
+        // is already covered by a subtree above is harmlessly deduped out below.
+        all.extend_from_slice(&self_only);
         // Subtrees can overlap (a queued node under another non-covered root via
         // a gap in the ancestor walk); dedup so each node restyles once.
         all.sort_unstable_by_key(|n| n.0);
@@ -557,6 +635,28 @@ impl Styler {
                 // JS attribute write can tell whether it could change a match.
                 for name in selector_list_attr_names(selectors) {
                     self.referenced_attrs.insert(name.into_boxed_str());
+                }
+                // Record class/id names that gate a *related* element (appear in
+                // an ancestor/sibling compound), so a JS class/id change knows
+                // whether it must re-cascade descendants or just the node.
+                let mut anc_classes = Vec::new();
+                let mut anc_ids = Vec::new();
+                let mut functional = false;
+                selector_list_descendant_keys(
+                    selectors,
+                    &mut anc_classes,
+                    &mut anc_ids,
+                    &mut functional,
+                );
+                for c in anc_classes {
+                    self.descendant_affecting_classes.insert(c.into_boxed_str());
+                }
+                for i in anc_ids {
+                    self.descendant_affecting_ids.insert(i.into_boxed_str());
+                }
+                if functional {
+                    self.has_opaque_combinator_pseudo
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
                 }
                 Some(selector_list_keys(selectors, &self.tree.interner))
             }
