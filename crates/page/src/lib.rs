@@ -5,7 +5,7 @@ use futures::StreamExt;
 use futures::stream;
 use lasso::ThreadedRodeo;
 use rewrite_core::{Database, DomBroadcast, NodeId, Parser, Subscriptions};
-use rewrite_css::{CssParser, ParsedRule, Styler};
+use rewrite_css::{CssParser, FontFaceRule, FontFaceSource, ParsedRule, Styler};
 use rewrite_html::{DomTree, DomUpdate, HtmlParser, NodeData};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -272,6 +272,11 @@ impl<'br> Page<'br> {
                     let sources = std::mem::take(&mut *css_sources.lock().unwrap());
                     let texts = resolve_css_sources(sources).await;
 
+                    // `@font-face` rules collected across every author sheet
+                    // (inline, external, and imported), in source order.
+                    let font_faces: Arc<Mutex<Vec<FontFaceRule>>> =
+                        Arc::new(Mutex::new(Vec::new()));
+
                     if !texts.is_empty() {
                         // Each author sheet is parsed independently (a fresh
                         // parser per source) so that `@import` — which must
@@ -282,8 +287,15 @@ impl<'br> Page<'br> {
                         // a second fetch+cascade pass.
                         let imports: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
                         for text in texts {
-                            feed_stylesheet(&self.styler, &css_interner, &imports, &text, viewport)
-                                .await;
+                            feed_stylesheet(
+                                &self.styler,
+                                &css_interner,
+                                &imports,
+                                &font_faces,
+                                &text,
+                                viewport,
+                            )
+                            .await;
                         }
 
                         // Resolve @import urls against the document base, fetch
@@ -307,12 +319,24 @@ impl<'br> Page<'br> {
                                 &self.styler,
                                 &css_interner,
                                 &no_more_imports,
+                                &font_faces,
                                 &text,
                                 viewport,
                             )
                             .await;
                         }
                     }
+
+                    // Fetch and register every `@font-face` font *before* the
+                    // cascade is finalized below, so text measurement at
+                    // finalize uses the web font's metrics. This whole load runs
+                    // inside a single `block_on`, and layout is only materialized
+                    // at `notify_finalize()` (triggered by `styler.flush()`), so
+                    // registering here means the first (and only) layout pass
+                    // already sees the correct fonts — no post-layout relayout
+                    // needed for the initial navigation.
+                    let faces = std::mem::take(&mut *font_faces.lock().unwrap());
+                    register_font_faces(faces, base.as_ref()).await;
 
                     let t3 = Instant::now();
 
@@ -390,19 +414,91 @@ async fn feed_stylesheet(
     styler: &Arc<Styler>,
     interner: &Arc<ThreadedRodeo>,
     imports: &Arc<Mutex<Vec<String>>>,
+    font_faces: &Arc<Mutex<Vec<FontFaceRule>>>,
     text: &str,
     viewport: (u32, u32),
 ) {
     let styler = styler.clone();
     let imports = imports.clone();
-    let mut parser = CssParser::with_imports(
+    let font_faces = font_faces.clone();
+    let mut parser = CssParser::with_callbacks(
         move |rule: ParsedRule| styler.add_rule(rule),
         move |url| imports.lock().unwrap().push(url),
+        move |face| font_faces.lock().unwrap().push(face),
         interner.clone(),
         viewport,
     );
     parser.push_chunk(text).await;
     parser.finish().await;
+}
+
+/// Fetch each `@font-face` font (first loadable `src` wins) and register it
+/// with the text system under its CSS family name.
+///
+/// `src: url(...)` entries are resolved against `base` and fetched (skipping
+/// formats we can't decode, e.g. svg/embedded-opentype); `src: local(...)`
+/// entries are skipped here (matched by the system font database directly).
+/// Fonts for all faces are fetched concurrently, then registered in source
+/// order (a later face for the same family shadows an earlier one, per CSS).
+async fn register_font_faces(faces: Vec<FontFaceRule>, base: Option<&Url>) {
+    if faces.is_empty() {
+        return;
+    }
+
+    let fetches = faces.into_iter().map(|face| async move {
+        let bytes = fetch_first_usable_source(&face.sources, base).await?;
+        Some((face, bytes))
+    });
+
+    let results = futures::future::join_all(fetches).await;
+    for loaded in results.into_iter().flatten() {
+        let (face, bytes) = loaded;
+        let style = match face.style {
+            rewrite_css::FontFaceStyle::Normal => rewrite_text::WebFontStyle::Normal,
+            rewrite_css::FontFaceStyle::Italic => rewrite_text::WebFontStyle::Italic,
+            rewrite_css::FontFaceStyle::Oblique => rewrite_text::WebFontStyle::Oblique,
+        };
+        // Register under the low end of the declared weight range. cosmic-text
+        // matches a requested weight to the nearest registered face; a single
+        // face covering a range is the common case (variable-ish declarations),
+        // and using the range floor keeps a plain `font-weight: 400` face at
+        // 400. (Multi-face weight fan-out is a future refinement.)
+        let weight = face.weight.0.round().clamp(1.0, 1000.0) as u16;
+        rewrite_text::register_web_font(&face.family, weight, style, bytes);
+    }
+}
+
+/// Fetch the first `src: url(...)` entry we can both resolve and decode,
+/// trying entries in declared preference order. Returns the raw bytes.
+async fn fetch_first_usable_source(
+    sources: &[FontFaceSource],
+    base: Option<&Url>,
+) -> Option<Vec<u8>> {
+    for source in sources {
+        let FontFaceSource::Url { url, format } = source else {
+            // local(...) is resolved by the system font DB, not fetched.
+            continue;
+        };
+        // Skip formats we can't decode into sfnt.
+        if matches!(
+            format,
+            Some(rewrite_css::FontFormatHint::Svg)
+                | Some(rewrite_css::FontFormatHint::EmbeddedOpenType)
+        ) {
+            continue;
+        }
+        let resolved = match base {
+            Some(base_url) => net::resolve(base_url, url).ok(),
+            None => Url::parse(url).ok(),
+        };
+        let Some(resolved) = resolved else {
+            continue;
+        };
+        if let Ok(bytes) = net::fetch_bytes(&resolved).await {
+            return Some(bytes);
+        }
+    }
+    None
 }
 
 /// Deduplicate strings, preserving first-seen order. Import lists are tiny, so a

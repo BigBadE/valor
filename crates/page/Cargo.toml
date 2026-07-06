@@ -9,6 +9,7 @@ rewrite_html = { path = "../html" }
 rewrite_css = { path = "../css" }
 rewrite_renderer = { path = "../renderer" }
 rewrite_net = { path = "../net" }
+rewrite_text = { path = "../text" }
 rewrite_js = { path = "../js", optional = true }
 lasso = { version = "0.7", features = ["multi-threaded"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync"] }

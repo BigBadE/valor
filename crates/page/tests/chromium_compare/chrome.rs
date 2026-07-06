@@ -317,6 +317,13 @@ pub async fn extract_layout(page: &Page, fixture_path: &Path) -> Result<JsonValu
         .map_err(|err| anyhow!("viewport params: {err}"))?;
     page.execute(viewport).await?;
 
+    // Wait for any `@font-face` web fonts to finish loading so layout is
+    // measured with the web font, not a fallback. A no-op for fixtures without
+    // web fonts (`document.fonts.ready` resolves immediately).
+    let _ = page
+        .evaluate("(async () => { await document.fonts.ready; return true; })()")
+        .await;
+
     // Extract layout
     let result = page.evaluate(EXTRACTION_JS).await?;
     let value = result

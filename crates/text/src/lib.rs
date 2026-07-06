@@ -14,6 +14,7 @@ pub mod cache;
 pub mod font_attrs;
 pub mod font_system;
 pub mod measure;
+pub mod web_font;
 pub mod whitespace;
 
 // Re-export the main public API at crate root.
@@ -23,4 +24,5 @@ pub use font_system::{get_font_system, map_font_family};
 pub use measure::{
     TextMetrics, WrappedTextMetrics, measure_text, measure_text_width, measure_text_wrapped,
 };
+pub use web_font::{WebFontStyle, register_web_font};
 pub use whitespace::collapse_whitespace;

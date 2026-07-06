@@ -104,6 +104,15 @@ pub fn lookup(key: &MeasureKey) -> Option<CachedMetrics> {
     cache().get(key).map(|entry| *entry)
 }
 
+/// Clear the entire measurement cache.
+///
+/// Needed when a global input that the key does *not* capture changes — namely
+/// registering a web font, which alters what a `(family, weight, style)` key
+/// resolves to in the shared font database.
+pub fn clear() {
+    cache().clear();
+}
+
 /// Insert a freshly computed measurement.
 ///
 /// Applies the [`MAX_ENTRIES`] growth cap by clearing the whole cache when it
