@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Flex card with a picture>img sized by attrs + aspect-ratio (Stripe case-study-card)</title>
+  <style>
+    /* Faithful reduction of Stripe's a.case-study-card:
+       a flex COLUMN whose media is `picture > img`. The img carries width/height
+       ATTRS (intrinsic size + aspect-ratio) and the responsive-image CSS
+       `width:100%; height:auto`. Because the card/`a` are shrink-to-fit
+       (auto main size), `width:100%` is indefinite, so the img's min/max-content
+       contribution must fall back to its intrinsic (attr) width — not collapse
+       to 0. `height:auto` then derives from the aspect ratio.
+
+       To keep the harness fetch-independent (no raster decode), the row is given
+       a DEFINITE width; the img's `width:100%` then resolves against the flex
+       item's stretched width and the ratio drives the height. Chrome lays the
+       whole chain out; Valor gave the media/img/card no box. */
+    .row { display: flex; gap: 16px; width: 400px; }
+    .case-study-card { display: flex; flex-direction: column; flex: 1; text-decoration: none; }
+    .case-study-card__media { display: block; }
+    picture { display: block; }
+    .case-study-card__image { display: block; width: 100%; height: auto; }
+  </style>
+</head>
+<body style="margin: 0">
+  <div class="row">
+    <a class="case-study-card" href="#">
+      <div class="case-study-card__media">
+        <picture>
+          <img class="case-study-card__image" width="200" height="120" alt="" src="case_study_image.png" />
+        </picture>
+      </div>
+    </a>
+    <a class="case-study-card" href="#">
+      <div class="case-study-card__media">
+        <picture>
+          <img class="case-study-card__image" width="200" height="120" alt="" src="case_study_image.png" />
+        </picture>
+      </div>
+    </a>
+  </div>
+</body>
+</html>
