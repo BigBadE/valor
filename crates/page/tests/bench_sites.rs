@@ -417,6 +417,10 @@ fn load_site(url: &str) -> Outcome {
                             .unwrap_or_default();
                         if !want.is_empty() && cls.contains(&want) {
                             eprintln!("[nobox-trace] chain for no-box .{want} #{}:", id.0);
+                            eprintln!(
+                                "[nobox-trace] display-rules: {}",
+                                page.styler.debug_prop_rules(id, "display")
+                            );
                             let mut cur = Some(id);
                             let mut depth = 0;
                             while let Some(c) = cur {
