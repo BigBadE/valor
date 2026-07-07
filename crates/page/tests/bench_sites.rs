@@ -133,6 +133,43 @@ struct Metrics {
     /// Debug-only: no-box renderable element counts, same keying. Lets the diff
     /// distinguish "Valor never built this" from "Valor built it but gave no box".
     nobox_keys: std::collections::BTreeMap<String, usize>,
+    /// Debug-only: no-box elements whose nearest renderable *ancestor* DID lay
+    /// out — i.e. the box generation broke HERE, not upstream. These are the
+    /// actionable root causes; a no-box element whose parent is also no-box is
+    /// just a downstream symptom. Separating them points at the real bug site on
+    /// any page (a general diagnostic, not a per-site one).
+    root_nobox_keys: std::collections::BTreeMap<String, usize>,
+}
+
+/// Whether `node`'s nearest renderable element ancestor laid out to a real box.
+/// Used to tell a root no-box (parent has a box, this child doesn't) from a
+/// downstream one (an ancestor already collapsed).
+fn parent_is_laid(
+    tree: &rewrite_html::DomTree,
+    layout: &rewrite_renderer::LayoutState,
+    node: NodeId,
+) -> bool {
+    let mut cursor = tree.parent(node);
+    let mut guard = tree.nodes.count() + 1;
+    while let Some(current) = cursor {
+        if guard == 0 {
+            break;
+        }
+        guard -= 1;
+        if let Some(rewrite_html::NodeData::Element { tag, .. }) = tree.get_node(current) {
+            let t = tree.interner.resolve(tag);
+            if t == "body" {
+                return true;
+            }
+            if is_renderable_tag(t) && !t.starts_with("::") {
+                let b = layout.get_node(current);
+                return b.width.is_some_and(|w| w > rewrite_core::Subpixel::ZERO)
+                    && b.height.is_some_and(|h| h > rewrite_core::Subpixel::ZERO);
+            }
+        }
+        cursor = tree.parent(current);
+    }
+    false
 }
 
 /// Category key for the per-element Valor↔Chrome diff: tag name plus its first
@@ -195,6 +232,34 @@ fn inside_svg(tree: &rewrite_html::DomTree, node: NodeId) -> bool {
         if matches!(
             tree.get_node(current),
             Some(rewrite_html::NodeData::Element { tag, .. }) if tree.interner.resolve(tag) == "svg"
+        ) {
+            return true;
+        }
+        if guard == 0 {
+            break;
+        }
+        guard -= 1;
+        cursor = tree.parent(current);
+    }
+    false
+}
+
+/// Whether `node` is inside a `<template>` element's content. HTML template
+/// content lives in an inert document fragment (HTML §4.12.3): it is parsed but
+/// NOT rendered, so Chrome's `body *` + `getBoundingClientRect` gives every such
+/// element no box. Counting template descendants as "renderable" therefore
+/// inflated the deficit with elements Chrome never lays out either — the bulk of
+/// GitHub's `svg.octicon` no-box (34 of 52 were octicons in `<template>` search
+/// suggestions / flash / dialog templates). Excludes them so the metric compares
+/// like with like.
+fn inside_template(tree: &rewrite_html::DomTree, node: NodeId) -> bool {
+    let mut cursor = tree.parent(node);
+    let mut guard = tree.nodes.count() + 1;
+    while let Some(current) = cursor {
+        if matches!(
+            tree.get_node(current),
+            Some(rewrite_html::NodeData::Element { tag, .. })
+                if tree.interner.resolve(tag) == "template"
         ) {
             return true;
         }
@@ -286,6 +351,8 @@ fn load_site(url: &str) -> Outcome {
         std::collections::BTreeMap::new();
     let mut nobox_keys: std::collections::BTreeMap<String, usize> =
         std::collections::BTreeMap::new();
+    let mut root_nobox_keys: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
     {
         let layout = &collector.layout;
         for n in 0..node_count {
@@ -303,6 +370,7 @@ fn load_site(url: &str) -> Outcome {
                         // Generated content (::before/::after text) is not in
                         // Chrome's innerText; don't let it inflate text parity.
                         && !page.tree.interner.resolve(tag).starts_with("::")
+                        && !inside_template(&page.tree, parent)
                         && layout.get_node(parent).width.is_some()
                     {
                         text_len += text.split_whitespace().map(|w| w.len() + 1).sum::<usize>();
@@ -318,6 +386,7 @@ fn load_site(url: &str) -> Outcome {
                         || tag.starts_with("::")
                         || !is_connected(&page.tree, id)
                         || inside_svg(&page.tree, id)
+                        || inside_template(&page.tree, id)
                     {
                         continue;
                     }
@@ -342,13 +411,15 @@ fn load_site(url: &str) -> Outcome {
                             })
                             .flatten();
                         let key = element_key(tag, class.as_deref());
-                        *if laid {
-                            &mut laid_keys
+                        if laid {
+                            *laid_keys.entry(key).or_default() += 1;
                         } else {
-                            &mut nobox_keys
+                            *nobox_keys.entry(key.clone()).or_default() += 1;
+                            // Root cause = box generation broke here, not upstream.
+                            if parent_is_laid(&page.tree, &layout, id) {
+                                *root_nobox_keys.entry(key).or_default() += 1;
+                            }
                         }
-                        .entry(key)
-                        .or_default() += 1;
                     }
                 }
                 _ => continue,
@@ -368,6 +439,14 @@ fn load_site(url: &str) -> Outcome {
              no-box=[{}]",
             top.join(" ")
         );
+        let mut roots: Vec<_> = root_nobox_keys.iter().collect();
+        roots.sort_by(|a, b| b.1.cmp(a.1));
+        let rtop: Vec<String> = roots
+            .iter()
+            .take(12)
+            .map(|(t, c)| format!("{t}:{c}"))
+            .collect();
+        eprintln!("        ROOT no-box (parent laid, box broke here)=[{}]", rtop.join(" "));
     }
 
     Outcome::Ok(Metrics {
@@ -379,6 +458,7 @@ fn load_site(url: &str) -> Outcome {
         text_len,
         laid_keys,
         nobox_keys,
+        root_nobox_keys,
     })
 }
 
