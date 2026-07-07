@@ -798,11 +798,88 @@ const BOOTSTRAP_JS: &str = r#"
   W.AbortController = function () { this.signal = { aborted: false, addEventListener: function () {}, removeEventListener: function () {} }; this.abort = function () { this.signal.aborted = true; }; };
   W.AbortSignal = { timeout: function () { return { aborted: false, addEventListener: function () {}, removeEventListener: function () {} }; }, abort: function () { return { aborted: true }; } };
 
-  // --- custom elements + DOM constructors (for instanceof / registration) ---
-  W.customElements = { define: function () {}, get: function () {}, whenDefined: function () { return Promise.resolve(); }, upgrade: function () {} };
+  // --- custom elements registry (real, so SSR'd custom elements upgrade) ---
+  // A no-op `define` was why framework-driven markup never came alive: elements
+  // like GitHub's `<react-partial>` (and every Catalyst/Stimulus controller)
+  // stayed inert SSR shells, so their JS-populated subtrees never rendered.
+  // We register the definition, resolve `whenDefined`, and upgrade every already
+  // -parsed matching element: reparent its prototype to the definition's, mark
+  // it, and invoke `connectedCallback` (where hydration/wiring runs). The element
+  // wrappers already chain to `HTMLElement.prototype`, and a definition class
+  // `extends HTMLElement`, so DOM methods survive the prototype swap.
+  W.customElements = (function () {
+    var defs = {}, waiters = {};
+    function upgradeOne(el, ctor) {
+      if (!el || el.__ceUpgraded) return;
+      el.__ceUpgraded = true;
+      try { Object.setPrototypeOf(el, ctor.prototype); } catch (e) {}
+      // Run observedAttributes callbacks for present attributes, then connect.
+      try {
+        var oa = ctor.observedAttributes;
+        if (oa && typeof el.connectedCallback !== 'undefined' && el.getAttribute) {
+          for (var k = 0; k < oa.length; k++) {
+            var v = el.getAttribute(oa[k]);
+            if (v !== null && typeof el.attributeChangedCallback === 'function') {
+              try { el.attributeChangedCallback(oa[k], null, v); } catch (e) {}
+            }
+          }
+        }
+      } catch (e) {}
+      try { if (typeof el.connectedCallback === 'function') el.connectedCallback(); } catch (e) {}
+    }
+    function upgradeAll(name, ctor) {
+      try {
+        var els = W.document.querySelectorAll(name);
+        for (var i = 0; i < els.length; i++) upgradeOne(els[i], ctor);
+      } catch (e) {}
+    }
+    return {
+      define: function (name, ctor) {
+        if (!name || !ctor || defs[name]) return;
+        defs[name] = ctor;
+        try { ctor.prototype.__ceName = name; } catch (e) {}
+        upgradeAll(name, ctor);
+        if (waiters[name]) { var ws = waiters[name]; delete waiters[name]; ws.forEach(function (r) { try { r(ctor); } catch (e) {} }); }
+      },
+      get: function (name) { return defs[name]; },
+      getName: function (ctor) { for (var k in defs) if (defs[k] === ctor) return k; return null; },
+      whenDefined: function (name) {
+        if (defs[name]) return Promise.resolve(defs[name]);
+        return new Promise(function (res) { (waiters[name] = waiters[name] || []).push(res); });
+      },
+      upgrade: function (root) {
+        if (!root || !root.querySelectorAll) return;
+        for (var name in defs) {
+          try { var els = root.querySelectorAll(name); for (var i = 0; i < els.length; i++) upgradeOne(els[i], defs[name]); } catch (e) {}
+        }
+      }
+    };
+  })();
   // Node/Element/HTMLElement/Text/CharacterData are the real wrapper constructor
   // (set by the DOM prelude) so `instanceof` holds — don't overwrite them here.
-  W.HTMLDivElement = W.HTMLElement; W.HTMLSpanElement = W.HTMLElement;
+  // Every concrete HTML*Element interface aliases the HTMLElement wrapper so that
+  // `class Foo extends HTMLButtonElement {}` (Catalyst/Stimulus/web-component
+  // controllers, ubiquitous on real sites) compiles instead of throwing
+  // `HTMLButtonElement is not defined` and aborting the whole script module.
+  [
+    'HTMLAnchorElement','HTMLAreaElement','HTMLAudioElement','HTMLBaseElement',
+    'HTMLQuoteElement','HTMLBodyElement','HTMLBRElement','HTMLButtonElement',
+    'HTMLCanvasElement','HTMLTableCaptionElement','HTMLTableColElement',
+    'HTMLDataElement','HTMLDataListElement','HTMLModElement','HTMLDetailsElement',
+    'HTMLDialogElement','HTMLDivElement','HTMLDListElement','HTMLEmbedElement',
+    'HTMLFieldSetElement','HTMLFormElement','HTMLHeadingElement','HTMLHeadElement',
+    'HTMLHRElement','HTMLHtmlElement','HTMLIFrameElement','HTMLImageElement',
+    'HTMLInputElement','HTMLLabelElement','HTMLLegendElement','HTMLLIElement',
+    'HTMLLinkElement','HTMLMapElement','HTMLMenuElement','HTMLMetaElement',
+    'HTMLMeterElement','HTMLObjectElement','HTMLOListElement','HTMLOptGroupElement',
+    'HTMLOptionElement','HTMLOutputElement','HTMLParagraphElement','HTMLPictureElement',
+    'HTMLPreElement','HTMLProgressElement','HTMLScriptElement','HTMLSelectElement',
+    'HTMLSlotElement','HTMLSourceElement','HTMLSpanElement','HTMLStyleElement',
+    'HTMLTableElement','HTMLTableSectionElement','HTMLTableCellElement',
+    'HTMLTableRowElement','HTMLTemplateElement','HTMLTextAreaElement','HTMLTimeElement',
+    'HTMLTitleElement','HTMLTrackElement','HTMLUListElement','HTMLVideoElement',
+    'HTMLMediaElement','HTMLUnknownElement','SVGElement','SVGSVGElement'
+  ].forEach(function (n) { if (!W[n]) W[n] = W.HTMLElement; });
   W.HTMLDocument = function () {}; W.Document = function () {}; W.DocumentFragment = function () {};
   W.Comment = function () {}; W.Window = function () {}; W.EventTarget = function () {};
   W.DOMParser = function () { this.parseFromString = function () { return W.document; }; };

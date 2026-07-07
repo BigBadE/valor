@@ -19,10 +19,12 @@ anyhow = "1.0"
 lightningcss = { version = "1.0.0-alpha.70", default-features = false, features = ["into_owned"], optional = true }
 
 [features]
+default = ["js"]
 # Execute `<script>` elements via the V8-backed `rewrite_js` engine during page
-# load. Off by default so the fixture suite (and any non-JS consumer) never
-# compiles or initializes V8. Pulls in lightningcss for the live-layout
-# subscriber that backs `getBoundingClientRect`.
+# load. On by default: real pages are JS-driven, so the engine always runs it.
+# A page with no `<script>` never boots V8 (execute_scripts early-returns), so
+# the script-free fixture suite pays no V8 cost. Pulls in lightningcss for the
+# live-layout subscriber that backs `getBoundingClientRect`.
 js = ["dep:rewrite_js", "dep:lightningcss"]
 
 [dev-dependencies]
