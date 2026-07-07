@@ -198,6 +198,47 @@ impl LayoutState {
             .map(|value| value.max(Subpixel::ZERO))
     }
 
+    /// Diagnostic dump of a node's resolved layout inputs, computed box, and
+    /// containing-block state — for tracing live-page collapses where a subtree
+    /// loses its box. Reads the same query context layout consumes, so it
+    /// reflects the actual post-JS resolved state. Not used in production paths.
+    pub fn debug_node(&self, node: NodeId) -> String {
+        use rewrite_core::{SingleRelationship, StylerAccess};
+        self.ctx.ensure_capacity(self.styler.tree().nodes.count());
+        let vw = self.ctx.viewport_width;
+        let vh = self.ctx.viewport_height;
+        let ctx = make_ctx(
+            &self.styler,
+            &self.db,
+            node,
+            vw,
+            vh,
+            Subpixel::raw(self.factory_scroll.load(Ordering::Relaxed) as i32),
+        );
+        let css = |p: PropertyId<'static>| {
+            ctx.get_css_property(&p)
+                .map_or_else(|| "-".to_owned(), |v| format!("{v:?}"))
+        };
+        let cb = ctx.related(SingleRelationship::BlockContainer);
+        let cb_id = cb.node_id();
+        let cb_box = self.get_node(cb_id);
+        let b = self.get_node(node);
+        format!(
+            "box(w={:?} h={:?}) disp={} pos={} w={} h={} minw={} maxw={} | CB=#{} CBbox(w={:?} h={:?})",
+            b.width,
+            b.height,
+            css(PropertyId::Display),
+            css(PropertyId::Position),
+            css(PropertyId::Width),
+            css(PropertyId::Height),
+            css(PropertyId::MinWidth),
+            css(PropertyId::MaxWidth),
+            cb_id.0,
+            cb_box.width,
+            cb_box.height,
+        )
+    }
+
     /// Hit-test a viewport point: return the topmost node whose computed box
     /// contains `(x, y)`, in CSS pixels. "Topmost" follows stacking order
     /// (see [`Self::paints_above`]): `z-index` is scoped to the nearest common
