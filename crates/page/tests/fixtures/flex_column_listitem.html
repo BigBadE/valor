@@ -1,0 +1,22 @@
+<!doctype html>
+<html>
+  <head><meta charset="utf-8" />
+    <style>
+      /* Mimic GitHub's marketing footer LinkColumn: a column flex container
+         (`ul`, list-style:none) whose flex items are `<li>` (display:list-item)
+         each wrapping a single inline child. The li has no explicit size; its
+         main (block) size must come from its inline content and its cross size
+         must stretch. A prior bug gave these list-item flex items no box. */
+      body { margin: 0; font: 16px/24px monospace; }
+      ul { gap: 12px; flex-direction: column; margin: 0; padding: 0; list-style: none; display: flex; width: 200px; }
+      li { line-height: 24px; }
+    </style>
+  </head>
+  <body>
+    <ul>
+      <li>Features</li>
+      <li>Enterprise</li>
+      <li>Pricing</li>
+    </ul>
+  </body>
+</html>

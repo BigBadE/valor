@@ -1,0 +1,40 @@
+<!doctype html>
+<html>
+  <head><meta charset="utf-8" />
+    <style>
+      /* GitHub marketing footer: a grid of columns
+         (repeat(4, minmax(0,1fr))), each column a `display:flex;
+         flex-direction:column` nav, containing a flex-column `ul` (list-style:
+         none) of `<li>` (display:list-item) each wrapping an inline child.
+         The whole subtree must lay out; a grid/flex-column-item collapse gave
+         the li items and their column no box. The auto grid row must measure a
+         flex-container item via its flex content height, not block sizing
+         (which cycles back through the item and collapses it to 0). */
+      body { margin: 0; font: 16px/24px sans-serif; }
+      .columns { gap: 24px; grid-template-columns: repeat(4, minmax(0, 1fr)); min-width: 0; display: grid; }
+      .column { gap: 16px; min-width: 0; flex-direction: column; display: flex; }
+      .list { gap: 12px; flex-direction: column; margin: 0; padding: 0; list-style: none; display: flex; }
+      .item { line-height: 24px; }
+      .heading { margin: 0; font-size: 16px; line-height: 24px; }
+    </style>
+  </head>
+  <body>
+    <div class="columns">
+      <nav class="column">
+        <h3 class="heading">Platform</h3>
+        <ul class="list">
+          <li class="item">Features</li>
+          <li class="item">Enterprise</li>
+          <li class="item">Copilot</li>
+        </ul>
+      </nav>
+      <nav class="column">
+        <h3 class="heading">Support</h3>
+        <ul class="list">
+          <li class="item">Docs</li>
+          <li class="item">Community</li>
+        </ul>
+      </nav>
+    </div>
+  </body>
+</html>
