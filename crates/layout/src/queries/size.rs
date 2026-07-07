@@ -240,6 +240,7 @@ fn size_query_unclamped(styler: &dyn StylerAccess, axis: Axis) -> Option<&'stati
         };
         if let Some(prop) = styler.get_css_property(&explicit_prop)
             && !is_auto_size(&prop)
+            && !is_indefinite_pct_height(&prop, axis, styler)
         {
             // A percentage width resolves against the containing block's USED
             // content width — computed here by the layout resolver — NOT its raw
@@ -677,6 +678,29 @@ fn pct_used_height(
             + resolve(css_prop!(BorderBottomWidth), node, styler).unwrap_or(Subpixel::ZERO);
     }
     Some(h)
+}
+
+/// A percentage `height` whose containing block's height is INDEFINITE computes
+/// to `auto` (CSS 2.1 §10.5) — the box is sized by its content, not the
+/// percentage. Such a height must skip the explicit-size path (which would yield
+/// the css-layer `None`/0 and collapse the box) and fall through to the
+/// aspect-ratio / flex / block-content auto sizing below. Only the block axis;
+/// a percentage width always resolves (containing-block widths are definite
+/// top-down). This is the flip side of [`pct_used_height`]'s definite case: the
+/// two together make `height:100%` mean "fill a definite parent, else shrink to
+/// content" — e.g. a `display:flex` card inside an auto-height carousel track.
+fn is_indefinite_pct_height(
+    prop: &lightningcss::properties::Property<'static>,
+    axis: Axis,
+    styler: &dyn StylerAccess,
+) -> bool {
+    axis == Axis::Vertical
+        && percentage_size_fraction(prop).is_some()
+        && !height_is_definite(
+            styler
+                .related(SingleRelationship::BlockContainer)
+                .as_ref(),
+        )
 }
 
 /// Whether a box has a DEFINITE height — one independent of its content, so a
