@@ -386,6 +386,7 @@ pub fn parse_stylesheet_collect(css_text: &str, viewport: (u32, u32)) -> ParsedS
             &face_cb,
             viewport,
             None,
+            false,
             &mut rules,
             &mut last_line_col,
         );
@@ -429,6 +430,7 @@ fn parse_and_emit<F: Fn(ParsedRule)>(
         font_face_callback,
         viewport,
         None,
+        false,
         &mut rules,
         &mut last_line_col,
     );
@@ -457,10 +459,18 @@ fn collect_rules<F: Fn(ParsedRule)>(
     // `@media` block), or `None` at top level. Rules are *tagged* with it rather
     // than dropped when it doesn't match, so a later resize can re-evaluate it.
     media: Option<&std::sync::Arc<lightningcss::media_query::MediaList<'static>>>,
+    // Whether this rule list is nested inside an `@layer` block. Layered author
+    // rules rank below unlayered ones in the cascade (CSS Cascade L5).
+    layered: bool,
     out: &mut Vec<ParsedRule>,
     last_line_col: &mut Option<(u32, u32)>,
 ) {
     use lightningcss::traits::IntoOwned;
+    let author_origin = if layered {
+        rewrite_core::Origin::AuthorLayer
+    } else {
+        rewrite_core::Origin::Author
+    };
     for rule in rule_list {
         match rule {
             CssRule::Style(style_rule) => {
@@ -469,7 +479,7 @@ fn collect_rules<F: Fn(ParsedRule)>(
                     selectors: style_rule.selectors.into_owned(),
                     properties: style_rule.declarations.into(),
                     media: media.cloned(),
-                    origin: rewrite_core::Origin::Author,
+                    origin: author_origin,
                 });
             }
             CssRule::Import(import_rule) => {
@@ -493,6 +503,7 @@ fn collect_rules<F: Fn(ParsedRule)>(
                     font_face_callback,
                     viewport,
                     Some(&inner),
+                    layered,
                     out,
                     last_line_col,
                 );
@@ -511,6 +522,7 @@ fn collect_rules<F: Fn(ParsedRule)>(
                         font_face_callback,
                         viewport,
                         media,
+                        layered,
                         out,
                         last_line_col,
                     );
@@ -521,6 +533,25 @@ fn collect_rules<F: Fn(ParsedRule)>(
                 if let Some(parsed) = crate::font_face::FontFaceRule::from_lightningcss(&font_face_rule) {
                     font_face_callback(parsed);
                 }
+            }
+            // `@layer name { … }`: descend and collect inner rules, tagged as
+            // layered (lower cascade priority than unlayered author rules).
+            // Design systems (Tailwind/Next.js/Stripe hds) put most author CSS
+            // inside `@layer` — dropping it left thousands of elements unstyled.
+            // `@layer a, b;` (a bare statement) only declares order, no rules.
+            CssRule::LayerBlock(layer_rule) => {
+                *last_line_col = Some((layer_rule.loc.line, layer_rule.loc.column));
+                collect_rules(
+                    layer_rule.rules.0,
+                    callback,
+                    import_callback,
+                    font_face_callback,
+                    viewport,
+                    media,
+                    true,
+                    out,
+                    last_line_col,
+                );
             }
             _ => {}
         }
