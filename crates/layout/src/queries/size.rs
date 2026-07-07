@@ -367,6 +367,16 @@ fn size_query_unclamped(styler: &dyn StylerAccess, axis: Axis) -> Option<&'stati
         return Some(compute!(abs_stretch_width));
     }
 
+    // Absolutely-positioned box with auto width and NOT both `left`+`right`
+    // definite: shrink-to-fit (CSS 2.2 §10.3.7) = min(max-content, available)
+    // floored by min-content — it sizes to its content, NOT filling the
+    // containing block like a normal in-flow block would. Without this an
+    // absolutely-positioned label/card sized to the full CB width (the Stripe
+    // bento-card overlay text, and the whole class).
+    if axis == Axis::Horizontal && is_absolutely_positioned(styler) {
+        return Some(compute!(fit_content_width));
+    }
+
     // Inline element containing a block child: per CSS 2.2 §9.2.1.1,
     // the inline is broken around the block and treated as block-level
     // for sizing purposes (fills parent content width).
