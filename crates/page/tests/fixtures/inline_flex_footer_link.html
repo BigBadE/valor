@@ -1,0 +1,21 @@
+<!-- Stripe footer link repro: `.footer-links-block` is a column flex whose items
+     are `a.hds-link` anchors computed `display:inline-flex; width:fit-content`.
+     On the live site Valor gave these anchors NO box (zero width) — the
+     `a.hds-link` cluster was the single largest no-box deficit. An inline-flex
+     flex item must blockify to `flex` and size its cross axis (here the column's
+     horizontal axis) to `fit-content` of its contents; Chrome lays each out at
+     its content width.
+     Content is fixed-size blocks (not text) so this fixture isolates the flex
+     fit-content cross-sizing + blockification fix from unrelated font-metric /
+     `normal` line-height concerns. -->
+<style>
+  .footer-links-block { display: flex; flex-direction: column; row-gap: 4px; width: 200px; }
+  .hds-link { display: inline-flex; width: fit-content; }
+  .icon { display: block; width: 54px; height: 16px; background: #cceeff; }
+  .wide { width: 148px; }
+</style>
+<div class="footer-links-block">
+  <a class="hds-link"><span class="icon"></span></a>
+  <a class="hds-link"><span class="icon wide"></span></a>
+  <a class="hds-link"><span class="icon"></span></a>
+</div>

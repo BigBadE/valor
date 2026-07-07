@@ -1,0 +1,16 @@
+<!-- Stripe case-study carousel card: li.carousel__item > div.carousel__inner >
+     a.case-study-card > div.case-study-card__media > picture > img[width height].
+     The anchor is a block-broken inline (`<a>` wrapping a `<div>`) whose leaf is
+     an inline replaced `<img>` inside a `<picture>`. Sized here entirely by
+     attributes + a fixed track width (the live page uses external CSS the bench
+     loads; this fixture pins the geometry so it compares at zero epsilon). -->
+<style>
+  ul { display: flex; list-style: none; margin: 0; padding: 0; gap: 16px; }
+  .carousel__inner { width: 300px; }
+  a.case-study-card { display: block; }
+  .case-study-card__media img { display: block; width: 100%; height: auto; aspect-ratio: 3 / 2; }
+</style>
+<ul>
+  <li class="carousel__item"><div class="carousel__inner"><a class="case-study-card" href="/a"><div class="case-study-card__media"><picture><img src="c.png" width="864" height="576" alt="" loading="lazy"></picture></div></a></div></li>
+  <li class="carousel__item"><div class="carousel__inner"><a class="case-study-card" href="/b"><div class="case-study-card__media"><picture><img src="c.png" width="864" height="576" alt="" loading="lazy"></picture></div></a></div></li>
+</ul>

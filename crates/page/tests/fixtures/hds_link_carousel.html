@@ -1,0 +1,20 @@
+<!-- Repro of Stripe's `a.hds-link` logo carousel: a flex row (ul) of list
+     items, each a *block-broken* inline anchor (`<a>` wrapping a `<div>`) whose
+     only content is an inline replaced element (a logo). Before the fix, the
+     inline replaced element (default `display:inline`) ignored its explicit
+     `width`/`height`, collapsing to the parent's font line box — so the anchor
+     got NO box and the whole carousel row was ~15px instead of the logo height.
+     Chrome lays every level out to the 34px logo height; Valor must match.
+     `<img>` is used (rather than `<svg>`) so the layout comparison isn't
+     perturbed by Chrome's SVG shadow-child bookkeeping — the sizing path (an
+     inline replaced element honoring width/height + a flex/block ancestor
+     growing to it) is identical. -->
+<style>
+  ul { display: flex; list-style: none; margin: 0; padding: 0; gap: 20px; }
+  a.hds-link { color: #000; text-decoration: none; }
+  img { display: inline; }
+</style>
+<ul>
+  <li class="logo-carousel__item"><a class="hds-link" href="/a"><div><img src="logo_a.png" width="142" height="34" alt=""></div></a></li>
+  <li class="logo-carousel__item"><a class="hds-link" href="/b"><div><img src="logo_b.png" width="120" height="34" alt=""></div></a></li>
+</ul>
