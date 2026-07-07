@@ -155,7 +155,7 @@ impl<'br> Page<'br> {
                     let ua_styler = self.styler.clone();
                     let ua_interner = css_interner.clone();
                     let mut ua_parser = CssParser::new(
-                        move |rule: ParsedRule| ua_styler.add_rule(rule),
+                        move |rule: ParsedRule| ua_styler.add_rule(rule.with_ua_origin()),
                         ua_interner,
                         viewport,
                     );

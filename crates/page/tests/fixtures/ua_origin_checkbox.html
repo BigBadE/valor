@@ -1,0 +1,10 @@
+<!DOCTYPE html>
+<html><head><style>
+  body { margin: 0; }
+  .box { display: block; width: 100px; height: 50px; }
+  /* Author rule, low specificity — must beat UA input[type=checkbox] (0,1,1) */
+  input { width: 40px; height: 40px; }
+</style></head>
+<body>
+  <div class="box"><input type="checkbox"></div>
+</body></html>

@@ -91,6 +91,11 @@ pub enum ParsedRule {
         /// it on/off. Evaluated at parse time for the initial cascade and again
         /// on resize via [`crate::Styler::reevaluate_media`].
         media: Option<std::sync::Arc<lightningcss::media_query::MediaList<'static>>>,
+        /// Cascade origin. `Author` for all author sheets/inline styles (the
+        /// default from the parser); the UA sheet loader retags its rules
+        /// `UserAgent` via [`ParsedRule::with_ua_origin`] so author rules win
+        /// the cascade regardless of UA selector specificity.
+        origin: rewrite_core::Origin,
     },
     /// An inline style rule targeting a specific node.
     Inline {
@@ -172,10 +177,13 @@ impl ParsedRule {
         }
     }
 
-    /// Get the base specificity for this rule (without importance flag).
+    /// Get the base specificity for this rule (without importance flag), tagged
+    /// with the rule's cascade origin so UA rules rank below author rules.
     pub fn specificity(&self) -> rewrite_core::Specificity {
         match self {
-            Self::Stylesheet { selectors, .. } => {
+            Self::Stylesheet {
+                selectors, origin, ..
+            } => {
                 let spec = selectors
                     .0
                     .iter()
@@ -185,11 +193,21 @@ impl ParsedRule {
                 let ids = (spec >> 20) & 0x3FF;
                 let classes = (spec >> 10) & 0x3FF;
                 let elements = spec & 0x3FF;
-                rewrite_core::Specificity::new(ids, classes, elements)
+                rewrite_core::Specificity::new(ids, classes, elements).with_origin(*origin)
             }
             Self::Inline { .. } => rewrite_core::Specificity::INLINE,
             Self::Keyframes { .. } => rewrite_core::Specificity::ZERO,
         }
+    }
+
+    /// Retag a stylesheet rule as user-agent origin (used by the UA sheet
+    /// loader). No-op for inline/keyframes rules.
+    #[must_use]
+    pub fn with_ua_origin(mut self) -> Self {
+        if let Self::Stylesheet { origin, .. } = &mut self {
+            *origin = rewrite_core::Origin::UserAgent;
+        }
+        self
     }
 }
 
@@ -451,6 +469,7 @@ fn collect_rules<F: Fn(ParsedRule)>(
                     selectors: style_rule.selectors.into_owned(),
                     properties: style_rule.declarations.into(),
                     media: media.cloned(),
+                    origin: rewrite_core::Origin::Author,
                 });
             }
             CssRule::Import(import_rule) => {
