@@ -462,6 +462,33 @@ impl Styler {
             || self.confident_display.contains(&node)
     }
 
+    /// Diagnostic: dump every matched rule that declares `prop_name` for `node`,
+    /// with the rule's specificity and the declared value. Reveals whether a
+    /// rule (e.g. `display:inline-flex`) MATCHED at all, and which value won.
+    /// Also reports the total rule-table size (a small count means a stylesheet
+    /// was dropped during fetch/parse).
+    pub fn debug_prop_rules(&self, node: NodeId, prop_name: &str) -> String {
+        use lightningcss::traits::ToCss;
+        let mut out = format!("(rules_total={}) ", self.rules.count());
+        let Some(node_rules) = self.matched_rules.get(node.0 as usize) else {
+            return out + "<no matched_rules slot>";
+        };
+        for (_, &idx) in node_rules.iter() {
+            let rule = &self.rules[idx];
+            let props = rule.properties();
+            for p in props.normal.iter().chain(props.important.iter()) {
+                let pid = format!("{:?}", p.property_id());
+                if pid.to_ascii_lowercase().contains(&prop_name.to_ascii_lowercase()) {
+                    let val = p
+                        .value_to_css_string(lightningcss::printer::PrinterOptions::default())
+                        .unwrap_or_default();
+                    out.push_str(&format!("[spec={:?} {pid}={val}] ", rule.specificity()));
+                }
+            }
+        }
+        out
+    }
+
     /// The bucket keys a node carries: its tag (lowercased), each class, its id.
     fn node_bucket_keys(&self, node: NodeId) -> SmallVec<[BucketKey; 4]> {
         let mut keys = SmallVec::new();
