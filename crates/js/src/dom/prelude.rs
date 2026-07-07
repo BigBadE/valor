@@ -578,6 +578,22 @@ pub(crate) const DOM_PRELUDE: &str = r#"
   def('naturalWidth', function () { return 0; }, function () {});
   def('naturalHeight', function () { return 0; }, function () {});
 
+  // Fire a `load`/`error` event on a dynamically-injected `<script>` after the
+  // engine has fetched+run it. This is the linchpin of webpack/rspack dynamic
+  // chunk loading: `__webpack_require__.l` sets `script.onload` and resolves the
+  // `__webpack_require__.e(chunkId)` promise from it, so code-split bundles
+  // (React.lazy, route chunks, GitHub's react-partial hydration) only advance
+  // once this fires. Called from the engine event loop via __valor_fire_script_event.
+  W.__valor_fire_script_event = function (id, ok) {
+    var el; try { el = wrap(id); } catch (e) { return; }
+    if (!el) return;
+    var type = ok ? 'load' : 'error';
+    el.__complete = true;
+    var ev = { type: type, target: el, currentTarget: el, bubbles: false };
+    try { if (typeof el['on' + type] === 'function') el['on' + type](ev); } catch (e) {}
+    try { dispatch(id, type, ev); } catch (e) {}
+  };
+
   // --- Events: listeners + capture/bubble dispatch ---------------------------
   var listeners = Object.create(null); // id -> { type -> [ { fn, capture } ] }
   function normCapture(opts) { return (opts && typeof opts === 'object') ? !!opts.capture : !!opts; }

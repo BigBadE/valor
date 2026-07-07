@@ -58,8 +58,12 @@ pub type UsedValueQuery = Box<dyn Fn(NodeId, &str) -> Option<f32>>;
 pub(crate) enum PendingScript {
     /// An inline script: its source text, ready to evaluate.
     Inline(String),
-    /// An external script: an absolute URL to fetch, then evaluate.
-    External(String),
+    /// An external script: an absolute URL to fetch, then evaluate. Carries the
+    /// script element's `NodeId` so the engine can fire its `load`/`error` event
+    /// after execution — webpack/rspack's `__webpack_require__.l` resolves the
+    /// dynamic-chunk-load promise on `script.onload`, so without it every
+    /// code-split `import()` (React lazy, route chunks) hangs forever.
+    External { url: String, node: NodeId },
 }
 
 /// Host state shared with every native DOM callback (via an `External` pointer).
@@ -225,7 +229,7 @@ impl DomBindings {
             if let Some(url) = self.resolve_url(src.trim()) {
                 self.pending_scripts
                     .borrow_mut()
-                    .push_back(PendingScript::External(url));
+                    .push_back(PendingScript::External { url, node });
             }
             return;
         }
