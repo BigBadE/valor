@@ -272,12 +272,25 @@ impl JsEngine {
             // bundle boots before the callbacks it schedules run.
             if let Some(script) = bindings.take_script() {
                 budget -= 1;
-                let source = match script {
-                    PendingScript::Inline(text) => Some(text),
-                    PendingScript::External(url) => runtime.block_on(fetch_str(&url)).ok(),
+                // An external injected `<script>` fires `load` (or `error`) after
+                // it runs; an inline one fires nothing (matches the browser).
+                let (source, notify) = match script {
+                    PendingScript::Inline(text) => (Some(text), None),
+                    PendingScript::External { url, node } => {
+                        (runtime.block_on(fetch_str(&url)).ok(), Some(node))
+                    }
                 };
-                if let Some(source) = source {
-                    Self::run_source(isolate_mut, context, &source);
+                match &source {
+                    Some(source) => Self::run_source(isolate_mut, context, source),
+                    None => {}
+                }
+                if let Some(node) = notify {
+                    let ok = source.is_some();
+                    let fire = format!(
+                        "globalThis.__valor_fire_script_event && __valor_fire_script_event({}, {})",
+                        node.0, ok
+                    );
+                    Self::run_source(isolate_mut, context, &fire);
                 }
                 continue;
             }
