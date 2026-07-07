@@ -15,7 +15,12 @@ pub use lightningcss::properties::Property;
 pub enum Origin {
     /// The built-in user-agent stylesheet (lowest priority when not important).
     UserAgent,
-    /// Author stylesheets, inline styles, and presentational hints.
+    /// Author declarations inside an `@layer` (CSS Cascade L5). Normal layered
+    /// declarations rank BELOW normal unlayered author ones and above the UA
+    /// sheet. (Inter-layer ordering is not modeled — all layers share this tier,
+    /// resolved by specificity then source order.)
+    AuthorLayer,
+    /// Author stylesheets (unlayered), inline styles, and presentational hints.
     #[default]
     Author,
 }
@@ -82,14 +87,18 @@ impl Specificity {
     }
 
     /// Combined origin/importance cascade tier (higher wins). Encodes the
-    /// CSS Cascade §6.3 order where `!important` reverses origin precedence:
-    /// UA-normal < Author-normal < Author-important < UA-important.
+    /// CSS Cascade §6.3 order where `!important` reverses origin precedence
+    /// (layers included):
+    ///   UA < layered-author < unlayered-author            (normal)
+    ///     < unlayered-important < layered-important < UA-important.
     const fn tier(&self) -> u8 {
         match (self.origin, self.important) {
             (Origin::UserAgent, false) => 0,
-            (Origin::Author, false) => 1,
-            (Origin::Author, true) => 2,
-            (Origin::UserAgent, true) => 3,
+            (Origin::AuthorLayer, false) => 1,
+            (Origin::Author, false) => 2,
+            (Origin::Author, true) => 3,
+            (Origin::AuthorLayer, true) => 4,
+            (Origin::UserAgent, true) => 5,
         }
     }
 }

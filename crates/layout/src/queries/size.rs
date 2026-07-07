@@ -746,10 +746,19 @@ fn height_is_definite(styler: &dyn StylerAccess) -> bool {
 /// Whether an explicit `width`/`height` value is `auto` — not a definite size,
 /// so it must NOT short-circuit aspect-ratio / content sizing (e.g. `height:
 /// auto` on an image with an implicit aspect-ratio derives the height instead).
+///
+/// An `Unparsed` width/height also counts as `auto`: it reaches layout only when
+/// a `var()` in the value could not be substituted (an UNDEFINED custom
+/// property — often one a site's JS sets at runtime, e.g. Stripe's
+/// `--graphic-source-width`). Per CSS Variables §3, such a declaration is
+/// invalid at computed-value time and computes to the property's initial value,
+/// which for `width`/`height` is `auto`. Treating it as a definite value instead
+/// resolved it to `None` and collapsed the box (and its subtree) to zero.
 pub(crate) fn is_auto_size(prop: &lightningcss::properties::Property<'static>) -> bool {
-    use lightningcss::properties::Property::{Height, Width};
+    use lightningcss::properties::Property::{Height, Unparsed, Width};
     use lightningcss::properties::size::Size;
     matches!(prop, Width(Size::Auto) | Height(Size::Auto))
+        || matches!(prop, Unparsed(u) if matches!(u.property_id, PropertyId::Width | PropertyId::Height))
 }
 
 /// If `aspect-ratio` specifies a ratio, return a formula deriving the box's
