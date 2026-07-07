@@ -4943,6 +4943,48 @@ fn content_based_size(styler: &dyn StylerAccess, axis: Axis) -> Option<&'static 
     }
 }
 
+/// The content-based **border-box** auto size of a node used as a *grid item*
+/// (an `auto`-track's content contribution), resolved to a value.
+///
+/// For a plain block item this is `block::block_size` (which already yields the
+/// border box). But when the item is itself a **flex container**, sizing it via
+/// `block_size` walks its flex-item children through `block_child_height_query`,
+/// and each such child's main size re-enters this container's size — a cycle
+/// (grid auto-row → nav's block height → ul flex-item main → nav's grid item
+/// height) that the resolver breaks by returning a stale 0, collapsing the whole
+/// footer subtree to no box. `flex_size` instead sums the items' *bases* (which
+/// never read the container's own size), so it is acyclic; we add the
+/// container's own padding + border to convert its content size to the border
+/// box the grid track expects.
+pub fn grid_item_content_size(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    axis: Axis,
+    resolve: &mut dyn FnMut(&'static Formula, NodeId, &dyn StylerAccess) -> Option<Subpixel>,
+) -> Option<Subpixel> {
+    if let Some(super::DisplayType::Flex(dir, _)) = super::DisplayType::of_element(styler) {
+        let content = resolve(flex_size(dir, axis, styler), node, styler)?;
+        let (pa, pb, ba, bb) = match axis {
+            Axis::Horizontal => (
+                PropertyId::PaddingLeft,
+                PropertyId::PaddingRight,
+                PropertyId::BorderLeftWidth,
+                PropertyId::BorderRightWidth,
+            ),
+            Axis::Vertical => (
+                PropertyId::PaddingTop,
+                PropertyId::PaddingBottom,
+                PropertyId::BorderTopWidth,
+                PropertyId::BorderBottomWidth,
+            ),
+        };
+        let read = |p: &PropertyId<'static>| styler.get_property(p).unwrap_or(Subpixel::ZERO);
+        let extra = read(&pa) + read(&pb) + read(&ba) + read(&bb);
+        return Some(content + extra);
+    }
+    resolve(super::block::block_size(styler, axis), node, styler)
+}
+
 /// The MIN-content analog of [`content_based_size`] — the smallest the node's
 /// content can be without overflowing (text wraps to its longest word; a flex
 /// container sums/maxes its items' min-content; a definite-width child keeps that

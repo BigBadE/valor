@@ -101,6 +101,40 @@ enum TestResult {
     Skip(String),
 }
 
+/// Probe: dump Valor's serialized layout for a fixture named by env
+/// VALOR_PROBE (path). No Chrome. Run with:
+///   VALOR_PROBE=crates/page/tests/fixtures/foo.html \
+///     cargo test -p rewrite_page --test chromium_tests probe_dump -- --nocapture --ignored
+#[test]
+#[ignore]
+fn probe_dump() {
+    let path = std::env::var("VALOR_PROBE").expect("set VALOR_PROBE");
+    let html = fs::read_to_string(&path).expect("read fixture");
+    let html_with_reset = common::prepend_css_reset(&html);
+    let browser = Browser::default();
+    let page = browser.new_page_headless();
+    let collector = Arc::new(LayoutCollector::new(
+        page.styler.clone(),
+        page.db.clone(),
+        common::VIEWPORT_WIDTH,
+        common::VIEWPORT_HEIGHT,
+    ));
+    browser
+        .subscriptions()
+        .add_subscriber(Box::new(CollectorSubscriber(collector.clone())));
+    page.load_html(stream::iter(vec![html_with_reset]));
+    let valor_json = valor_serialization::serialize_valor_layout(
+        &page.tree,
+        &page.db,
+        &collector.layout,
+    )
+    .expect("serialize");
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&valor_json["layout"]).unwrap()
+    );
+}
+
 /// Run all fixture tests.
 fn run_all_fixtures(fixtures: &[&str]) {
     // Clean up old failure artifacts so only current failures remain.

@@ -768,12 +768,12 @@ fn item_pref_height(item: &dyn StylerAccess, resolve: &mut ResolveFn<'_>) -> Sub
     if item.get_css_property(&PropertyId::Height).is_some() {
         return resolve(css_val!(Height), item.node_id(), item).unwrap_or(Subpixel::ZERO);
     }
-    resolve(
-        super::block::block_size(item, Axis::Vertical),
-        item.node_id(),
-        item,
-    )
-    .unwrap_or(Subpixel::ZERO)
+    // A flex-container grid item must be measured via its flex content size, not
+    // `block_size`: block-sizing a flex container reaches into its flex-item
+    // children, whose main size cycles back into this item's grid-track height
+    // and collapses the whole subtree to 0 (see `grid_item_content_size`).
+    super::flex::grid_item_content_size(item.node_id(), item, Axis::Vertical, resolve)
+        .unwrap_or(Subpixel::ZERO)
 }
 
 /// Whether any of the first `n` tracks is content-sized (`auto`) — either an
