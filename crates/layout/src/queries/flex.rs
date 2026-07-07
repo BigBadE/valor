@@ -2347,8 +2347,21 @@ fn flex_resolve_main_nowrap_impl(
         return Some(Vec::new());
     }
 
-    let container_main = resolve_container_content_main(parent.as_ref(), axis, resolve)?;
     let gap = resolve_main_gap(parent.as_ref(), axis);
+    // When the container's main size is INDEFINITE (e.g. a `flex-direction:
+    // column` container whose height resolves against an indefinite/absolute
+    // ancestor — GitHub's mobile `.HeaderMenu`), there is no free space to
+    // distribute: each item uses its flex base size (CSS Flexbox §9.2/§9.7).
+    // Returning `None` here instead collapsed every item to no box, wiping whole
+    // subtrees. Fall back to the sum of bases+gaps so `resolve_flexible_lengths`
+    // sees zero free space and leaves items at their (min/max-clamped) bases.
+    let container_main = match resolve_container_content_main(parent.as_ref(), axis, resolve) {
+        Some(m) => m,
+        None => {
+            let n = items.len() as f32;
+            items.iter().map(|it| it.basis).sum::<f32>() + gap * (n - 1.0).max(0.0)
+        }
+    };
 
     resolve_flexible_lengths(&mut items, container_main, gap);
     Some(build_batch_result(&items))
@@ -2391,8 +2404,17 @@ fn flex_resolve_main_wrap_impl(
         return Some(Vec::new());
     }
 
-    let container_main = resolve_container_content_main(parent.as_ref(), axis, resolve)?;
     let gap = resolve_main_gap(parent.as_ref(), axis);
+    // Indefinite container main size → no free space, items keep their bases and
+    // (with infinite available main) never wrap. See the nowrap variant. Sum of
+    // bases+gaps makes line-breaking below place everything on one line.
+    let container_main = match resolve_container_content_main(parent.as_ref(), axis, resolve) {
+        Some(m) => m,
+        None => {
+            let n = all_items.len() as f32;
+            all_items.iter().map(|it| it.basis).sum::<f32>() + gap * (n - 1.0).max(0.0)
+        }
+    };
 
     // Greedy line breaking: accumulate basis sizes, break when exceeding
     // available main. This matches the resolver's compute_line_assignments.

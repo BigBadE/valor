@@ -403,6 +403,50 @@ fn load_site(url: &str) -> Outcome {
                     if laid {
                         laid_out += 1;
                     }
+                    // Deep layout-state trace: for the first no-box element whose
+                    // class contains `VALOR_NOBOX_TRACE`, walk up the ancestor
+                    // chain and dump each node's resolved CSS + box + containing
+                    // block. Locates exactly where a subtree loses its box.
+                    if let Some(want) = std::env::var_os("VALOR_NOBOX_TRACE")
+                        && !laid
+                    {
+                        let want = want.to_string_lossy().into_owned();
+                        let cls = page
+                            .tree
+                            .with_node_attribute(id, "class", |s| s.to_owned())
+                            .unwrap_or_default();
+                        if !want.is_empty() && cls.contains(&want) {
+                            eprintln!("[nobox-trace] chain for no-box .{want} #{}:", id.0);
+                            let mut cur = Some(id);
+                            let mut depth = 0;
+                            while let Some(c) = cur {
+                                let tag = match page.tree.get_node(c) {
+                                    Some(rewrite_html::NodeData::Element { tag, .. }) => {
+                                        page.tree.interner.resolve(tag).to_owned()
+                                    }
+                                    _ => "?".to_owned(),
+                                };
+                                let fc = page
+                                    .tree
+                                    .with_node_attribute(c, "class", |s| {
+                                        s.split_whitespace().next().unwrap_or("").to_owned()
+                                    })
+                                    .unwrap_or_default();
+                                eprintln!(
+                                    "[nobox-trace] {:>2} {}.{} :: {}",
+                                    depth,
+                                    tag,
+                                    fc,
+                                    layout.debug_node(c)
+                                );
+                                cur = page.tree.parent(c);
+                                depth += 1;
+                                if depth > 25 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     if debug {
                         let class = page
                             .tree
