@@ -254,6 +254,22 @@ fn size_query_unclamped(styler: &dyn StylerAccess, axis: Axis) -> Option<&'stati
             if axis == Axis::Horizontal && percentage_size_fraction(&prop).is_some() {
                 return Some(compute!(pct_used_width));
             }
+            // A percentage HEIGHT resolves against the containing block's USED
+            // content height — but only when that height is DEFINITE (explicit,
+            // aspect-ratio-derived, or an abs box stretched between top+bottom).
+            // Per CSS 2.1 §10.5 a percentage height whose containing block has an
+            // indefinite (content-derived) height computes to `auto`; routing it
+            // through the resolver there would cycle (the CB height depends on
+            // this child). The definite case is the ubiquitous responsive card:
+            // parent `aspect-ratio:16/9`, media `height:100%` — which previously
+            // collapsed to 0 (no box) because the css layer saw the parent's CSS
+            // `height:auto` and yielded `auto`.
+            if axis == Axis::Vertical && percentage_size_fraction(&prop).is_some() {
+                let cb = styler.related(SingleRelationship::BlockContainer);
+                if height_is_definite(cb.as_ref()) {
+                    return Some(compute!(pct_used_height));
+                }
+            }
             // Handle keyword sizes (min-content, max-content) which cannot
             // be resolved to a numeric value by css_val!.
             if let Some(keyword_formula) = keyword_size_formula(prop, styler, axis) {
@@ -632,6 +648,65 @@ fn pct_used_width(
             + resolve(css_prop!(BorderRightWidth), node, styler).unwrap_or(Subpixel::ZERO);
     }
     Some(w)
+}
+
+/// Used border-box height for a `height: <pct>%` element, resolving the
+/// percentage against the containing block's USED content height (from the
+/// layout resolver), not its raw CSS `height`. Mirrors [`pct_used_width`].
+/// Only called when [`height_is_definite`] holds for the containing block, so
+/// the resolve below is acyclic (the CB height does not depend on this child).
+fn pct_used_height(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
+    let pct = styler
+        .get_css_property(&PropertyId::Height)
+        .as_ref()
+        .and_then(percentage_size_fraction)?;
+    let cb = styler.related(SingleRelationship::BlockContainer);
+    let cb_height = content_size_query(cb.as_ref(), Axis::Vertical)
+        .and_then(|f| resolve(f, cb.node_id(), cb.as_ref()))
+        .unwrap_or(Subpixel::ZERO);
+    let mut h = Subpixel::from_f32(cb_height.to_f32() * pct);
+    if !is_border_box(styler) {
+        h = h
+            + resolve(css_prop!(PaddingTop), node, styler).unwrap_or(Subpixel::ZERO)
+            + resolve(css_prop!(PaddingBottom), node, styler).unwrap_or(Subpixel::ZERO)
+            + resolve(css_prop!(BorderTopWidth), node, styler).unwrap_or(Subpixel::ZERO)
+            + resolve(css_prop!(BorderBottomWidth), node, styler).unwrap_or(Subpixel::ZERO);
+    }
+    Some(h)
+}
+
+/// Whether a box has a DEFINITE height — one independent of its content, so a
+/// percentage-height child may resolve against it without cycling. Definite
+/// when: an explicit non-auto length height; a percentage height whose own
+/// containing block is definite (recursing toward the root); an `aspect-ratio`
+/// (its used width is definite by construction, deriving the height); or an
+/// absolutely-positioned box stretched between definite `top` and `bottom`.
+fn height_is_definite(styler: &dyn StylerAccess) -> bool {
+    use lightningcss::properties::Property;
+    if let Some(prop) = styler.get_css_property(&PropertyId::Height)
+        && !is_auto_size(&prop)
+    {
+        // A length height is definite outright; a percentage height is definite
+        // only if its own containing block's height is.
+        if percentage_size_fraction(&prop).is_some() {
+            let cb = styler.related(SingleRelationship::BlockContainer);
+            return height_is_definite(cb.as_ref());
+        }
+        return true;
+    }
+    if matches!(
+        styler.get_css_property(&PropertyId::AspectRatio),
+        Some(Property::AspectRatio(ar)) if ar.ratio.is_some()
+    ) {
+        return true;
+    }
+    is_absolutely_positioned(styler)
+        && inset_definite(styler, &PropertyId::Top)
+        && inset_definite(styler, &PropertyId::Bottom)
 }
 
 /// Whether an explicit `width`/`height` value is `auto` — not a definite size,
