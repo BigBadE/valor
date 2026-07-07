@@ -1520,37 +1520,72 @@ fn flex_cross_pct_width_impl(
     styler: &dyn StylerAccess,
     resolve: &mut dyn FnMut(&'static Formula, NodeId, &dyn StylerAccess) -> Option<Subpixel>,
 ) -> Option<Vec<(NodeId, Subpixel)>> {
+    flex_cross_pct_all(node, styler, Axis::Horizontal, resolve)
+}
+
+/// Percentage of a container axis for a child's Width/Height property, if it is
+/// a pure percentage; `None` otherwise.
+fn child_cross_pct(styler: &dyn StylerAccess, axis: Axis) -> Option<f32> {
     use lightningcss::properties::size::Size;
     use lightningcss::values::percentage::DimensionPercentage;
-
-    // Extract percentage value from the element's Width property.
-    let prop = styler.get_css_property(&PropertyId::Width)?;
-    let pct = match prop {
-        Property::Width(Size::LengthPercentage(DimensionPercentage::Percentage(p))) => p.0,
-        _ => return None,
+    let prop = match axis {
+        Axis::Horizontal => styler.get_css_property(&PropertyId::Width)?,
+        Axis::Vertical => styler.get_css_property(&PropertyId::Height)?,
     };
+    match prop {
+        Property::Width(Size::LengthPercentage(DimensionPercentage::Percentage(p)))
+        | Property::Height(Size::LengthPercentage(DimensionPercentage::Percentage(p))) => Some(p.0),
+        _ => None,
+    }
+}
 
-    // Get parent's resolved size using the formula system.
+/// Batch imperative for a flex item's percentage CROSS size. The batch is cached
+/// per CONTAINER (`(parent, imp_ptr)`), so it MUST produce a value for EVERY
+/// percentage-cross child of the container, not just the item that triggered it
+/// — otherwise the first sibling's single-entry map is marked verified for the
+/// revision and every other sibling looks it up and gets `None` (width/height 0).
+/// Resolves each child's percentage against the container's content cross size.
+fn flex_cross_pct_all(
+    _node: NodeId,
+    styler: &dyn StylerAccess,
+    axis: Axis,
+    resolve: &mut dyn FnMut(&'static Formula, NodeId, &dyn StylerAccess) -> Option<Subpixel>,
+) -> Option<Vec<(NodeId, Subpixel)>> {
     let parent = styler.related(SingleRelationship::Parent);
-    let parent_size_formula = size_query(parent.as_ref(), Axis::Horizontal)?;
+    let parent_size_formula = size_query(parent.as_ref(), axis)?;
     let parent_size = resolve(parent_size_formula, parent.node_id(), parent.as_ref())?;
 
-    // Get parent's padding and border.
-    let pad_left = parent
-        .get_property(&PropertyId::PaddingLeft)
-        .unwrap_or(Subpixel::ZERO);
-    let pad_right = parent
-        .get_property(&PropertyId::PaddingRight)
-        .unwrap_or(Subpixel::ZERO);
-    let border_left = parent
-        .get_property(&PropertyId::BorderLeftWidth)
-        .unwrap_or(Subpixel::ZERO);
-    let border_right = parent
-        .get_property(&PropertyId::BorderRightWidth)
-        .unwrap_or(Subpixel::ZERO);
-    let parent_content = parent_size - pad_left - pad_right - border_left - border_right;
-    let result = Subpixel::from_f32(parent_content.to_f32() * pct);
-    Some(vec![(node, result)])
+    let (pad_a, pad_b, bdr_a, bdr_b) = match axis {
+        Axis::Horizontal => (
+            PropertyId::PaddingLeft,
+            PropertyId::PaddingRight,
+            PropertyId::BorderLeftWidth,
+            PropertyId::BorderRightWidth,
+        ),
+        Axis::Vertical => (
+            PropertyId::PaddingTop,
+            PropertyId::PaddingBottom,
+            PropertyId::BorderTopWidth,
+            PropertyId::BorderBottomWidth,
+        ),
+    };
+    let pa = parent.get_property(&pad_a).unwrap_or(Subpixel::ZERO);
+    let pb = parent.get_property(&pad_b).unwrap_or(Subpixel::ZERO);
+    let ba = parent.get_property(&bdr_a).unwrap_or(Subpixel::ZERO);
+    let bb = parent.get_property(&bdr_b).unwrap_or(Subpixel::ZERO);
+    let parent_content = parent_size - pa - pb - ba - bb;
+
+    let children = parent.related_iter(MultiRelationship::OrderedChildren);
+    let mut out = Vec::new();
+    for child in &children {
+        if let Some(pct) = child_cross_pct(child.as_ref(), axis) {
+            out.push((
+                child.node_id(),
+                Subpixel::from_f32(parent_content.to_f32() * pct),
+            ));
+        }
+    }
+    Some(out)
 }
 
 /// Imperative formula for percentage height on flex items.
@@ -1563,37 +1598,7 @@ fn flex_cross_pct_height_impl(
     styler: &dyn StylerAccess,
     resolve: &mut dyn FnMut(&'static Formula, NodeId, &dyn StylerAccess) -> Option<Subpixel>,
 ) -> Option<Vec<(NodeId, Subpixel)>> {
-    use lightningcss::properties::size::Size;
-    use lightningcss::values::percentage::DimensionPercentage;
-
-    // Extract percentage value from the element's Height property.
-    let prop = styler.get_css_property(&PropertyId::Height)?;
-    let pct = match prop {
-        Property::Height(Size::LengthPercentage(DimensionPercentage::Percentage(p))) => p.0,
-        _ => return None,
-    };
-
-    // Get parent's resolved size using the formula system.
-    let parent = styler.related(SingleRelationship::Parent);
-    let parent_size_formula = size_query(parent.as_ref(), Axis::Vertical)?;
-    let parent_size = resolve(parent_size_formula, parent.node_id(), parent.as_ref())?;
-
-    // Get parent's padding and border.
-    let pad_top = parent
-        .get_property(&PropertyId::PaddingTop)
-        .unwrap_or(Subpixel::ZERO);
-    let pad_bottom = parent
-        .get_property(&PropertyId::PaddingBottom)
-        .unwrap_or(Subpixel::ZERO);
-    let border_top = parent
-        .get_property(&PropertyId::BorderTopWidth)
-        .unwrap_or(Subpixel::ZERO);
-    let border_bottom = parent
-        .get_property(&PropertyId::BorderBottomWidth)
-        .unwrap_or(Subpixel::ZERO);
-    let parent_content = parent_size - pad_top - pad_bottom - border_top - border_bottom;
-    let result = Subpixel::from_f32(parent_content.to_f32() * pct);
-    Some(vec![(node, result)])
+    flex_cross_pct_all(node, styler, Axis::Vertical, resolve)
 }
 
 /// Query: returns the item's cross size as margin-box for container sizing.
