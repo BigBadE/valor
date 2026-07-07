@@ -568,6 +568,23 @@ pub trait StylerAccess: Send + Sync {
         None
     }
 
+    /// Whether this element is a *replaced* element (`<img>`, `<svg>`,
+    /// `<canvas>`, `<video>`, `<embed>`, `<iframe>`, `<object>`). Replaced
+    /// elements have an intrinsic size and, unlike ordinary inline boxes, DO
+    /// honor an explicit `width`/`height` even while inline-level (they generate
+    /// an inline-block-like box). The HTML presentation-attribute pass maps a
+    /// replaced element's `width`/`height` attributes to CSS `width`/`height`,
+    /// but the inline-sizing guard would otherwise discard them, collapsing the
+    /// box to its line-box height (the Stripe `a.hds-link` logo-carousel bug).
+    fn is_replaced(&self) -> bool {
+        self.tag_name().is_some_and(|tag| {
+            matches!(
+                tag.as_ref(),
+                "img" | "svg" | "canvas" | "video" | "embed" | "iframe" | "object"
+            )
+        })
+    }
+
     /// Whether this element forces a line break *after* itself while still sitting
     /// on the current line — i.e. `<br>`. Distinct from a block-level child (which
     /// returns `None` from the inline main-size query and gets its own line). The

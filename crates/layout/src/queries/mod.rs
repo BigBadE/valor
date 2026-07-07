@@ -37,6 +37,28 @@ pub(crate) fn is_inline_block(styler: &dyn StylerAccess) -> bool {
     )
 }
 
+/// True if this element participates in the inline flow as an *atomic inline*:
+/// a box that sits on the line contributing its whole border/margin box (like an
+/// image), rather than a text run whose line box is driven by font metrics.
+///
+/// Covers `display: inline-block` AND replaced elements that keep their default
+/// inline-level `display` (an inline `<img>`/`<svg>` icon). Both size and format
+/// their own box and align on the line by their margin box, so the block
+/// container must take their box height/ascent — not a font line box — as their
+/// inline-flow contribution. Without this, an inline `<svg width height>`
+/// contributes only the parent's line-box height, collapsing tall icons (the
+/// Stripe `a.hds-link` logo carousel gave no box).
+pub(crate) fn is_atomic_inline(styler: &dyn StylerAccess) -> bool {
+    if is_inline_block(styler) {
+        return true;
+    }
+    styler.is_replaced()
+        && matches!(
+            DisplayType::of_element(styler),
+            Some(DisplayType::Inline)
+        )
+}
+
 /// True if an explicit (non-`normal`) `line-height` applies to this node.
 ///
 /// Gates the inline-box / half-leading split: with `normal` line-height the
@@ -154,7 +176,14 @@ impl DisplayType {
         // gets no box — Chrome lays such elements out at their specified size.
         // `inline-flex` blockifies to (block-level) `flex`. Other inner display
         // types keep their inside; only the outside changes.
-        if is_out_of_flow(styler) || is_floated(styler) {
+        //
+        // A flex/grid ITEM is likewise blockified (CSS Display §2.7 / Flexbox
+        // §4, Grid §6): an in-flow child of a flex or grid container takes the
+        // block-level form of its display. Without this an inline (e.g. an
+        // `inline-flex` `<a class="hds-link">` in a flex nav) stayed inline and
+        // collapsed to width 0 with no box — Chrome lays it out as a `flex`
+        // (resp. `block`) item at its content size.
+        if is_out_of_flow(styler) || is_floated(styler) || Self::is_flex_or_grid_item(styler) {
             return Some(match raw {
                 Self::Inline => Self::Block,
                 Self::Flex(dir, true) => Self::Flex(dir, false),
@@ -162,6 +191,21 @@ impl DisplayType {
             });
         }
         Some(raw)
+    }
+
+    /// True if this element is an in-flow child of a flex or grid container, and
+    /// therefore a flex/grid item whose display is blockified. Determined from
+    /// the parent's *raw* inner display (blockification of the parent never
+    /// changes whether it establishes a flex/grid formatting context), so this
+    /// does not recurse.
+    fn is_flex_or_grid_item(styler: &dyn StylerAccess) -> bool {
+        let parent = styler.related(SingleRelationship::Parent);
+        // `related(Parent)` yields the node itself at the root; a node is never
+        // its own item, and a root flex container blockifies to itself anyway.
+        matches!(
+            Self::of_element_raw(parent.as_ref()),
+            Some(Self::Flex(..) | Self::Grid)
+        )
     }
 
     /// Determine the display type from an element's own Display property.

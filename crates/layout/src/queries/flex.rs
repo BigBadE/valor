@@ -1341,6 +1341,12 @@ fn fused_flex_item_cross_h(
         if let Some(formula) = flex_cross_percentage_formula(&prop, Axis::Horizontal) {
             return resolve(formula, node, styler);
         }
+        // Keyword widths (`fit-content`/`min-content`/`max-content`) on the item
+        // are not lengths, so `css_val!` yields 0; route them through the
+        // size-query keyword machinery (which honors the item's own content).
+        if let Some(f) = super::size::keyword_size_formula(prop, styler, Axis::Horizontal) {
+            return resolve(f, node, styler);
+        }
         return resolve(css_val!(Width), node, styler);
     }
     if effective_cross_alignment(styler) == CrossAlign::Stretch {

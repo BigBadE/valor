@@ -239,6 +239,7 @@ fn serialize_text(node_id: NodeId, text: &str, parent_id: NodeId, ctx: &SerCtx<'
     let font_weight = query_css_string(parent_id, &PropertyId::FontWeight, ctx);
     let color = query_css_string(parent_id, &PropertyId::Color, ctx);
     let line_height = query_css_string(parent_id, &PropertyId::LineHeight, ctx);
+    let line_height = normalize_line_height(&line_height, &font_size);
 
     json!({
         "type": "text",
@@ -251,6 +252,20 @@ fn serialize_text(node_id: NodeId, text: &str, parent_id: NodeId, ctx: &SerCtx<'
             "lineHeight": line_height
         }
     })
+}
+
+/// Chrome's `getComputedStyle().lineHeight` reports a *unitless* line-height as
+/// its used px (`number × font-size`). Keep `normal` and explicit lengths as-is.
+fn normalize_line_height(line_height: &str, font_size: &str) -> String {
+    if let Ok(mult) = line_height.parse::<f64>() {
+        if let Some(fs) = font_size
+            .strip_suffix("px")
+            .and_then(|s| s.parse::<f64>().ok())
+        {
+            return format!("{}px", mult * fs);
+        }
+    }
+    line_height.to_string()
 }
 
 fn serialize_style(node_id: NodeId, ctx: &SerCtx<'_>) -> JsonValue {
@@ -267,7 +282,16 @@ fn serialize_style(node_id: NodeId, ctx: &SerCtx<'_>) -> JsonValue {
     // `flex`, `inline-block` becomes `block`. Mirror that here so the serialized
     // display matches Chrome for these elements.
     let is_out_of_flow = matches!(position.as_str(), "absolute" | "fixed");
-    let display = if is_out_of_flow {
+    // A flex/grid item is also blockified (Flexbox §4 / Grid §6): Chrome's
+    // getComputedStyle reports the item's used (block-level) display.
+    let parent_display = ctx
+        .tree
+        .parent(node_id)
+        .map(|pid| query_css_string(pid, &PropertyId::Display, ctx))
+        .unwrap_or_default();
+    let is_flex_grid_item =
+        matches!(parent_display.as_str(), "flex" | "inline-flex" | "grid" | "inline-grid");
+    let display = if is_out_of_flow || is_flex_grid_item {
         match display.as_str() {
             "inline" | "inline-block" | "" => "block".to_string(),
             "inline-flex" => "flex".to_string(),
@@ -284,6 +308,7 @@ fn serialize_style(node_id: NodeId, ctx: &SerCtx<'_>) -> JsonValue {
     let font_family = query_css_string(node_id, &PropertyId::FontFamily, ctx);
     let color = query_css_string(node_id, &PropertyId::Color, ctx);
     let line_height = query_css_string(node_id, &PropertyId::LineHeight, ctx);
+    let line_height = normalize_line_height(&line_height, &font_size);
     let opacity = query_css_string(node_id, &PropertyId::Opacity, ctx);
     let z_index = query_css_string(node_id, &PropertyId::ZIndex, ctx);
 

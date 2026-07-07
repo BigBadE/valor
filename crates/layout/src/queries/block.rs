@@ -110,18 +110,19 @@ fn inline_main_size_query(styler: &dyn StylerAccess) -> Option<&'static Formula>
     if super::is_out_of_flow(styler) || styler.float_side().is_some() {
         return Some(constant!(Subpixel::ZERO));
     }
+    // An atomic inline (inline-block OR an inline replaced element such as an
+    // `<svg>`/`<img>` icon) sits *on* the line contributing its own border-box
+    // width to the line advance, rather than being measured as a text run. Check
+    // this before the plain-`Inline` branch so a replaced inline svg takes its
+    // box width, not a font-metric measurement.
+    if super::is_atomic_inline(styler) {
+        return super::size::size_query(styler, Axis::Horizontal);
+    }
     if matches!(
         super::DisplayType::of_element(styler),
         Some(super::DisplayType::Inline)
     ) {
         return Some(inline_width!());
-    }
-    // An inline-block is an atomic inline: it sits *on* the line (contributing
-    // its own border-box width to the line advance) rather than forcing a break
-    // the way a block-level child does. `DisplayType` folds inline-block to
-    // `Block`, so detect it explicitly.
-    if super::is_inline_block(styler) {
-        return super::size::size_query(styler, Axis::Horizontal);
     }
     // Block-level child: return None to force line break.
     None
@@ -155,6 +156,24 @@ fn block_child_height_query(styler: &dyn StylerAccess) -> Option<&'static Formul
     // size entry) makes a `display` toggle reflow the container: the
     // `DisplayType::of_element` read records the aggregate's dependency on this
     // child's display, and skipping avoids reading the child's stale height entry.
+    // An atomic inline (inline-block or an inline replaced `<svg>`/`<img>`)
+    // contributes its own margin-box height to the line, not a font line box.
+    if super::is_atomic_inline(styler) {
+        return margin_box_size_query(styler, Axis::Vertical);
+    }
+    // An inline element that itself CONTAINS a block child (`<a><div>…`) is broken
+    // around that block and sized like a block (CSS 2.2 §9.2.1.1) — its size query
+    // already routes to `block_size`. Its height contribution to the container is
+    // therefore its own (block-derived) box height, not a font line box, so a
+    // flex item / block wrapping such an anchor grows to the block's height (the
+    // Stripe `a.hds-link` wraps a `<div>` around its logo `<svg>`).
+    if matches!(
+        super::DisplayType::of_element(styler),
+        Some(super::DisplayType::Inline)
+    ) && super::inline_contains_block(styler)
+    {
+        return collapsed_margin_box_height(styler);
+    }
     match super::DisplayType::of_element(styler) {
         None => None,
         // Inline elements are inline content.
@@ -188,7 +207,7 @@ fn block_child_ascent_query(styler: &dyn StylerAccess) -> Option<&'static Formul
         None => None,
         Some(super::DisplayType::Inline) => Some(compute!(inline_item_va_ascent)),
         Some(_) => {
-            if super::is_inline_block(styler) {
+            if super::is_atomic_inline(styler) {
                 Some(compute!(inline_item_va_ascent))
             } else {
                 collapsed_margin_box_height(styler)
@@ -217,7 +236,14 @@ fn inline_block_ascent(
         // Half the vertical control inset sits above the text.
         return Some(bt + Subpixel::from_f32(1.0) + ascent);
     }
-    if let Some(inner) = resolve(inline_baseline!(), node, styler) {
+    // A replaced element (an inline `<svg>`/`<img>`) has no in-flow line box of
+    // its own, so its baseline is its bottom margin edge — the whole margin-box
+    // height is ascent. Skip the inner-baseline path, which would otherwise read
+    // a spurious font baseline and place the box too high (Stripe `a.hds-link`:
+    // the svg sat on the text baseline, over-tall div + mispositioned icon).
+    if !styler.is_replaced()
+        && let Some(inner) = resolve(inline_baseline!(), node, styler)
+    {
         let mt = resolve(css_prop!(MarginTop), node, styler).unwrap_or(Subpixel::ZERO);
         let bt = resolve(css_prop!(BorderTopWidth), node, styler).unwrap_or(Subpixel::ZERO);
         let pt = resolve(css_prop!(PaddingTop), node, styler).unwrap_or(Subpixel::ZERO);
@@ -261,7 +287,7 @@ fn item_base_a_d(
     styler: &dyn StylerAccess,
     resolve: &mut ResolveFn<'_>,
 ) -> (Subpixel, Subpixel) {
-    if super::is_inline_block(styler) {
+    if super::is_atomic_inline(styler) {
         (
             inline_block_ascent(node, styler, resolve).unwrap_or(Subpixel::ZERO),
             inline_block_descent(node, styler, resolve).unwrap_or(Subpixel::ZERO),
@@ -385,6 +411,15 @@ pub(crate) fn block_has_atomic_inline(styler: &dyn StylerAccess) -> bool {
         if super::is_out_of_flow(child) || child.float_side().is_some() {
             continue;
         }
+        // An inline element wrapping a block child (`<a><div>…`) is block-broken
+        // (CSS 2.2 §9.2.1.1) and sizes like a block — it does not share a line
+        // box, so it disqualifies the container from the IFC model exactly like a
+        // block-level child (the container then takes the child's block height,
+        // letting a flex item / block grow to the wrapped block: Stripe
+        // `a.hds-link`).
+        if super::inline_contains_block(child) {
+            return false;
+        }
         match super::DisplayType::of_element(child) {
             None => continue, // display:none
             Some(super::DisplayType::Inline) => has_inline_element = true,
@@ -392,6 +427,42 @@ pub(crate) fn block_has_atomic_inline(styler: &dyn StylerAccess) -> bool {
         }
     }
     has_inline_element
+}
+
+/// Whether the block's inline content is exactly one-or-more `display:inline`
+/// **replaced** elements (an `<svg>`/`<img>` icon) and nothing else — no text
+/// run, no `inline-block`. In that case a tall replaced box defines the line box
+/// exactly (its bottom edge is the baseline and Chrome does not extend the line
+/// below it with the font strut's descent). An `inline-block` atom, by contrast,
+/// keeps the strut descent as a genuine floor (Chrome measures `img{display:
+/// inline-block}` 48px tall as a 51px line), so those blocks are excluded.
+fn block_inline_content_is_only_replaced(styler: &dyn StylerAccess) -> bool {
+    let mut saw_replaced = false;
+    for child in styler.related_iter(MultiRelationship::Children).iter() {
+        let child = child.as_ref();
+        if child.is_intrinsic() {
+            // Any non-empty text run keeps the normal strut floor.
+            if child.text_content().is_some_and(|t| !t.trim().is_empty()) {
+                return false;
+            }
+            continue;
+        }
+        if super::is_out_of_flow(child) || child.float_side().is_some() {
+            continue; // not in the inline flow
+        }
+        if child.is_replaced()
+            && matches!(
+                super::DisplayType::of_element(child),
+                Some(super::DisplayType::Inline)
+            )
+        {
+            saw_replaced = true;
+            continue;
+        }
+        // inline-block, or anything else on the line → keep the strut floor.
+        return false;
+    }
+    saw_replaced
 }
 
 /// The inline formatting context *strut*: a phantom inline box on every line box
@@ -734,6 +805,25 @@ fn fused_block_height(
     let mut height = if block_has_atomic_inline(styler) {
         let ascent = resolve(children_ascent_formula!(), node, styler).unwrap_or(Subpixel::ZERO);
         let descent = resolve(children_descent_formula!(), node, styler).unwrap_or(Subpixel::ZERO);
+        // The strut floors the *total* line height, not the ascent and descent
+        // independently. Chrome places the baseline so a block whose only inline
+        // content is a tall baseline-aligned replaced box (an inline `<svg>`/`<img>`
+        // icon, no text) is exactly the box's height — the strut's descent does
+        // not poke below the box's bottom edge. `children_descent_formula` floors
+        // each line's descent to the strut descent in isolation, which would add
+        // that descent below a replaced box already taller than the whole strut.
+        // Only when the block holds NO text run (so the strut descent is the sole
+        // source of `descent` below the atom's baseline) subtract it back off,
+        // clamped so the total never drops below the strut's own height. Blocks
+        // that mix text keep the genuine text descent untouched.
+        let mut descent = descent;
+        if block_inline_content_is_only_replaced(styler) {
+            let (strut_a, strut_d) =
+                strut_metrics(styler).unwrap_or((Subpixel::ZERO, Subpixel::ZERO));
+            let strut_total = strut_a + strut_d;
+            let slack = (ascent + descent - strut_total).max(Subpixel::ZERO);
+            descent -= slack.min(strut_d);
+        }
         return Some(
             ascent
                 + descent

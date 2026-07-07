@@ -155,7 +155,15 @@ fn size_query_unclamped(styler: &dyn StylerAccess, axis: Axis) -> Option<&'stati
     // CSS 2.2 §10.2 / §10.5: width and height do not apply to
     // non-replaced inline elements. Skip the explicit CSS check
     // so inline elements size from their content.
-    let is_inline = matches!(display_type, Some(DisplayType::Inline));
+    //
+    // Replaced elements (`<img>`, inline `<svg>` icons, …) are the exception:
+    // they keep their default inline-level `display` yet DO honor explicit
+    // `width`/`height` (and an intrinsic aspect ratio), generating an
+    // inline-block-like box. Treat them as non-inline here so the explicit-size
+    // and aspect-ratio paths below apply — otherwise a `<svg width height>`
+    // collapses to the parent's line-box height (the Stripe logo carousel:
+    // `a.hds-link` gave no box).
+    let is_inline = matches!(display_type, Some(DisplayType::Inline)) && !styler.is_replaced();
 
     // Root element check: use viewport dimensions if this node is at the top
     // of the layout tree. The root is detected by checking if the parent is
@@ -452,7 +460,7 @@ fn fused_content_height(
 ///
 /// Returns `None` if the property is not a keyword size (e.g. a length),
 /// in which case the caller should fall back to `css_val!`.
-fn keyword_size_formula(
+pub(crate) fn keyword_size_formula(
     prop: lightningcss::properties::Property<'static>,
     styler: &dyn StylerAccess,
     axis: Axis,
@@ -507,8 +515,59 @@ fn keyword_size_formula(
                 })
             }
         }
+        // `fit-content` = max(min-content, min(max-content, available)). Sizes to
+        // content but never overflows the containing block — the common idiom for
+        // Stripe's `a.hds-link` footer items (inline-flex, `width: fit-content`).
+        // The clamp is a runtime combination of resolved values, so it lives in a
+        // `compute!` function rather than composed formula macros.
+        Size::FitContent(_) => match axis {
+            Axis::Horizontal => Some(compute!(fit_content_width)),
+            // `fit-content` on the block axis resolves to the auto (content) height.
+            Axis::Vertical => {
+                return DisplayType::of_element(styler).and_then(|dt| dt.size(styler, axis));
+            }
+        },
         _ => None,
     }
+}
+
+/// Horizontal `width: fit-content` = `max(min-content, min(max-content,
+/// available))`. Border-box, matching the other explicit-size paths. For a flex
+/// container the min/max-content come from the flex intrinsic sizes (which never
+/// read this node's used size, so this stays acyclic); for a block they are the
+/// inline content measurements plus the horizontal padding + border.
+fn fit_content_width(
+    node: NodeId,
+    styler: &dyn StylerAccess,
+    resolve: &mut ResolveFn<'_>,
+) -> Option<Subpixel> {
+    let (max_c, min_c) = if let Some(DisplayType::Flex(dir, _)) = DisplayType::of_element(styler) {
+        (
+            resolve(super::flex::flex_size(dir, Axis::Horizontal, styler), node, styler)?,
+            resolve(
+                super::flex::flex_min_content_size(dir, Axis::Horizontal, styler),
+                node,
+                styler,
+            )
+            .unwrap_or(Subpixel::ZERO),
+        )
+    } else {
+        let pb = resolve(css_prop!(PaddingLeft), node, styler).unwrap_or(Subpixel::ZERO)
+            + resolve(css_prop!(PaddingRight), node, styler).unwrap_or(Subpixel::ZERO)
+            + resolve(css_prop!(BorderLeftWidth), node, styler).unwrap_or(Subpixel::ZERO)
+            + resolve(css_prop!(BorderRightWidth), node, styler).unwrap_or(Subpixel::ZERO);
+        (
+            resolve(max_content_width!(), node, styler)? + pb,
+            resolve(min_content_width!(), node, styler).unwrap_or(Subpixel::ZERO) + pb,
+        )
+    };
+    // min(max-content, available) floored by min-content. No containing block →
+    // unclamped max-content (still >= min-content).
+    let clamped = match resolve(available_inline_width_formula(), node, styler) {
+        Some(available) => max_c.min(available).max(min_c),
+        None => max_c,
+    };
+    Some(clamped)
 }
 
 /// If the size is a percentage (`width: 50%`), return the fraction (`0.5`).
