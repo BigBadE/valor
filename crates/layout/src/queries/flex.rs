@@ -1154,7 +1154,15 @@ fn flex_item_basis_query(styler: &dyn StylerAccess, axis: Axis) -> Option<&'stat
         Axis::Horizontal => PropertyId::Width,
         Axis::Vertical => PropertyId::Height,
     };
-    if styler.get_css_property(&size_prop).is_some() {
+    if let Some(prop) = styler.get_css_property(&size_prop) {
+        // A keyword main size (`fit-content`/`min-content`/`max-content`) is not
+        // a length, so `css_val!` yields 0 and the item collapses. Route it
+        // through the keyword-size machinery so the flex base size is the item's
+        // content size (e.g. a `width:fit-content` flex item — Stripe's `hds-*`
+        // nav links/buttons — sizes to its label/icon instead of vanishing).
+        if let Some(f) = super::size::keyword_size_formula(prop, styler, axis) {
+            return Some(f);
+        }
         return Some(match axis {
             Axis::Horizontal => css_val!(Width),
             Axis::Vertical => css_val!(Height),
