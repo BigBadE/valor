@@ -335,6 +335,14 @@ impl<'br> Page<'br> {
                     let faces = std::mem::take(&mut *font_faces.lock().unwrap());
                     register_font_faces(faces, base.as_ref()).await;
 
+                    // Fetch each raster `<img>`'s header and inject its intrinsic
+                    // dimensions (natural width + aspect ratio) as zero-specificity
+                    // hints, so an attribute-less/CSS-less image gets a real box
+                    // instead of collapsing to 0 (CSS Images §5.1). Runs before the
+                    // flush so the first (only) layout pass already sees the sizes.
+                    // Header-only decode — the full RGBA is decoded later at paint.
+                    inject_image_intrinsics(&self.tree, &self.styler, base.as_ref()).await;
+
                     let t3 = Instant::now();
 
                     // Flush low-confidence rules now that all stylesheets are loaded.
@@ -471,6 +479,116 @@ async fn parse_sheets_parallel(texts: Vec<String>, viewport: (u32, u32)) -> Vec<
 /// entries are skipped here (matched by the system font database directly).
 /// Fonts for all faces are fetched concurrently, then registered in source
 /// order (a later face for the same family shadows an earlier one, per CSS).
+/// Fetch every raster `<img>`'s bytes, decode only the header for its natural
+/// pixel dimensions, and inject them as presentational hints (see
+/// [`rewrite_css::Styler::apply_image_intrinsic`]). Images that carry a
+/// `width`/`height` attribute are skipped (the styler's attribute path owns
+/// those). Fetches run concurrently; a failed/unsupported image is silently
+/// skipped so one bad URL never blocks the rest. No-op without a base URL
+/// (relative `src`s can't resolve) — matching the external-CSS/font behavior.
+async fn inject_image_intrinsics(tree: &DomTree, styler: &rewrite_css::Styler, base: Option<&Url>) {
+    let Some(base) = base else { return };
+    // Collect (node, resolved-url) for raster `<img>` with a src and no explicit
+    // width/height attribute (the styler already sized those from the attrs).
+    let mut targets: Vec<(NodeId, Url)> = Vec::new();
+    for n in 0..tree.nodes.count() as u32 {
+        let node = NodeId(n);
+        let is_img = matches!(
+            tree.get_node(node),
+            Some(NodeData::Element { tag, .. }) if tree.interner.resolve(tag).eq_ignore_ascii_case("img")
+        );
+        if !is_img {
+            continue;
+        }
+        // Both dimension attributes present → styler already sized it fully.
+        // Only ONE (or none) still needs the decoded aspect ratio to derive the
+        // other axis (the ubiquitous `height`-only responsive logo).
+        if tree.node_attribute(node, "width").is_some()
+            && tree.node_attribute(node, "height").is_some()
+        {
+            continue;
+        }
+        let Some(src) = tree.node_attribute(node, "src") else {
+            continue;
+        };
+        if let Ok(url) = net::resolve(base, &src) {
+            targets.push((node, url));
+        }
+    }
+    if targets.is_empty() {
+        return;
+    }
+
+    let fetches = targets.into_iter().map(|(node, url)| async move {
+        let bytes = net::fetch_bytes(&url).await.ok()?;
+        // Header-only for raster formats: `image` reads just enough to report
+        // dimensions without decoding the full pixel buffer.
+        if let Ok(reader) =
+            image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format()
+            && let Ok(dims) = reader.into_dimensions()
+        {
+            return Some((node, dims.0 as f32, dims.1 as f32));
+        }
+        // Not a raster `image` understands — try SVG: its intrinsic ratio comes
+        // from `width`/`height` or the `viewBox`. (An `<img src=*.svg>` is a
+        // replaced element; unlike inline `<svg>` it has no styler viewBox path.)
+        let (w, h) = svg_intrinsic_size(&bytes)?;
+        Some((node, w, h))
+    });
+    let results = futures::future::join_all(fetches).await;
+    for (node, w, h) in results.into_iter().flatten() {
+        // Pre-flush: no box is cached yet, so no notify needed — the first
+        // layout pass reads the injected hints directly.
+        styler.apply_image_intrinsic(node, w, h, false);
+    }
+}
+
+/// Extract an `<svg>`'s intrinsic pixel size from its root element for use as an
+/// aspect ratio: prefer explicit `width`/`height` (px), else the `viewBox`'s
+/// `width height`. Returns `None` if neither yields a positive ratio. A tiny
+/// hand parse over the leading bytes — enough for the `<img src=*.svg>` logo
+/// case without pulling a full XML/SVG stack into the load path.
+fn svg_intrinsic_size(bytes: &[u8]) -> Option<(f32, f32)> {
+    let head = std::str::from_utf8(bytes.get(..bytes.len().min(4096))?).ok()?;
+    // Locate the opening `<svg ...>` tag.
+    let start = head.find("<svg")?;
+    let tag = &head[start..head[start..].find('>').map(|i| start + i)?];
+
+    // Read an attribute's raw value (`name="..."` or `name='...'`).
+    let attr = |name: &str| -> Option<&str> {
+        let key = format!("{name}=");
+        let pos = tag.find(&key)? + key.len();
+        let rest = tag.get(pos..)?;
+        let quote = rest.chars().next()?;
+        if quote != '"' && quote != '\'' {
+            return None;
+        }
+        let body = &rest[1..];
+        Some(&body[..body.find(quote)?])
+    };
+    // A px length: a bare number or one suffixed `px` (percentages/other units
+    // don't give an intrinsic pixel size).
+    let px = |v: &str| -> Option<f32> {
+        let t = v.trim();
+        let n = t.strip_suffix("px").unwrap_or(t);
+        n.trim().parse::<f32>().ok().filter(|x| *x > 0.0)
+    };
+
+    if let (Some(w), Some(h)) = (attr("width").and_then(px), attr("height").and_then(px)) {
+        return Some((w, h));
+    }
+    let vb = attr("viewBox")?;
+    let nums: Vec<f32> = vb
+        .split([' ', ','])
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<f32>().ok())
+        .collect();
+    match nums.as_slice() {
+        [_, _, w, h] if *w > 0.0 && *h > 0.0 => Some((*w, *h)),
+        _ => None,
+    }
+}
+
 async fn register_font_faces(faces: Vec<FontFaceRule>, base: Option<&Url>) {
     if faces.is_empty() {
         return;

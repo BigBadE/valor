@@ -167,6 +167,13 @@ pub struct Styler {
     /// The safe form of incremental matching: no work for a write that provably
     /// can't affect style (the framework `data-`/`aria-*` churn pattern).
     referenced_attrs: dashmap::DashSet<Box<str>, FxBuildHasher>,
+    /// Decoded intrinsic size (natural `w`, `h` px) of each raster/SVG `<img>`,
+    /// recorded by [`Self::apply_image_intrinsic`]. Kept so the presentational
+    /// aspect-ratio/width hints can be *re-applied* after JS runs: framework
+    /// hydration re-cascades the SSR'd `<img>` subtree, dropping the zero-spec
+    /// hints from the initial load. Re-injected alongside the attribute hints in
+    /// [`Self::apply_replaced_size_hints_all`].
+    image_intrinsics: DashMap<NodeId, (f32, f32), FxBuildHasher>,
     /// Class names that appear in a *non-subject* (ancestor/sibling) compound of
     /// some combinator rule. Changing such a class on a node can flip a
     /// *descendant/later-sibling's* match, so it needs a subtree re-cascade; a
@@ -223,6 +230,7 @@ impl Styler {
             pending_restyle: std::sync::Mutex::new(Vec::new()),
             pending_restyle_self: std::sync::Mutex::new(Vec::new()),
             referenced_attrs: dashmap::DashSet::with_hasher(FxBuildHasher),
+            image_intrinsics: DashMap::with_hasher(FxBuildHasher),
             descendant_affecting_classes: dashmap::DashSet::with_hasher(FxBuildHasher),
             descendant_affecting_ids: dashmap::DashSet::with_hasher(FxBuildHasher),
             has_opaque_combinator_pseudo: std::sync::atomic::AtomicBool::new(false),
@@ -988,6 +996,19 @@ impl Styler {
         for n in 0..self.tree.nodes.count() as u32 {
             self.apply_dimension_hints_inner(NodeId(n), true);
         }
+        // Re-apply decoded `<img>` intrinsics (aspect-ratio / natural width): JS
+        // hydration re-cascaded the SSR'd image subtrees between the initial load
+        // (when these were first injected) and now, dropping the zero-spec hints.
+        // Snapshot the keys first — `apply_image_intrinsic` re-inserts into the
+        // same map.
+        let recorded: Vec<(NodeId, f32, f32)> = self
+            .image_intrinsics
+            .iter()
+            .map(|e| (*e.key(), e.value().0, e.value().1))
+            .collect();
+        for (node, w, h) in recorded {
+            self.apply_image_intrinsic(node, w, h, true);
+        }
     }
 
     fn apply_dimension_hints_inner(&self, node_id: NodeId, notify: bool) {
@@ -1089,6 +1110,60 @@ impl Styler {
                         set(node_id, property);
                     }
                 }
+            }
+        }
+    }
+
+    /// Inject a raster `<img>`'s *decoded* intrinsic size as presentational hints
+    /// (CSS Images §5.1), all at zero specificity so any author CSS still wins:
+    ///
+    /// * the intrinsic **aspect-ratio** (`w / h`) — always, so whichever axis is
+    ///   definite (from a CSS length or a dimension attribute) derives the other,
+    ///   exactly like a real replaced element (`height:32` → `width = 32×ratio`);
+    /// * a definite natural **width** — ONLY when the element has neither a
+    ///   `width` nor a `height` attribute, i.e. it is otherwise fully auto-sized.
+    ///   With a dimension attribute present, that axis is already fixed and the
+    ///   ratio derives the other, so injecting a definite width would wrongly
+    ///   pin it to the natural size (a `height:32` logo would render at its full
+    ///   source width instead of `32×ratio`).
+    ///
+    /// Skipped entirely when BOTH dimension attributes are present (the styler's
+    /// attribute-hint path already set both sizes and the ratio) or when a
+    /// decoded dimension is degenerate.
+    ///
+    /// `notify` broadcasts each change to layout — pass `true` when a box may
+    /// already be cached (post-parse image loads) so it invalidates.
+    pub fn apply_image_intrinsic(&self, node: NodeId, w: f32, h: f32, notify: bool) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        // Remember the decoded size so the hints can be re-applied after JS
+        // hydration re-cascades this subtree (see field doc + the re-apply in
+        // `apply_replaced_size_hints_all`).
+        self.image_intrinsics.insert(node, (w, h));
+        let has_w = self.tree.node_attribute(node, "width").is_some();
+        let has_h = self.tree.node_attribute(node, "height").is_some();
+        if has_w && has_h {
+            return;
+        }
+        use lightningcss::properties::size::{AspectRatio, Size};
+        use lightningcss::values::length::{LengthPercentage, LengthValue};
+        use lightningcss::values::ratio::Ratio;
+        let mut props = vec![Property::AspectRatio(AspectRatio {
+            auto: true,
+            ratio: Some(Ratio(w, h)),
+        })];
+        // Fully auto (no dimension attribute): give it its natural width; the
+        // ratio then yields the natural height. With an attribute present, the
+        // fixed axis + ratio already determine both, so we add only the ratio.
+        if !has_w && !has_h {
+            props.push(Property::Width(Size::LengthPercentage(
+                LengthPercentage::Dimension(LengthValue::Px(w)),
+            )));
+        }
+        for prop in props {
+            if self.db.set_property(node, prop.clone(), Specificity::ZERO) && notify {
+                self.subscriptions.notify_property(node, &prop);
             }
         }
     }

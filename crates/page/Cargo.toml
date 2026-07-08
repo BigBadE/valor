@@ -16,6 +16,7 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync"] }
 futures = "0.3"
 url = "2"
 anyhow = "1.0"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 lightningcss = { version = "1.0.0-alpha.70", default-features = false, features = ["into_owned"], optional = true }
 
 [features]
