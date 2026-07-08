@@ -267,7 +267,10 @@ fn size_query_unclamped(styler: &dyn StylerAccess, axis: Axis) -> Option<&'stati
             // `height:auto` and yielded `auto`.
             if axis == Axis::Vertical && percentage_size_fraction(&prop).is_some() {
                 let cb = styler.related(SingleRelationship::BlockContainer);
-                if height_is_definite(cb.as_ref()) {
+                // Definite CB height, OR this box is abs-positioned (its CB — the
+                // positioned ancestor's padding box — is definite by the time it
+                // is sized; see `is_indefinite_pct_height`).
+                if height_is_definite(cb.as_ref()) || is_absolutely_positioned(styler) {
                     return Some(compute!(pct_used_height));
                 }
             }
@@ -706,6 +709,14 @@ fn is_indefinite_pct_height(
 ) -> bool {
     axis == Axis::Vertical
         && percentage_size_fraction(prop).is_some()
+        // An absolutely-positioned box's containing block is the padding box of
+        // its nearest positioned ancestor, whose used height is already
+        // determined (independently of this out-of-flow child) by the time this
+        // box is sized — so its percentage height is always definite and
+        // resolves against that height. The §10.5 "indefinite CB → auto" rule is
+        // for in-flow children only. (Acyclic: the CB's content height sums its
+        // *in-flow* children, which excludes this abs box.)
+        && !is_absolutely_positioned(styler)
         && !height_is_definite(
             styler
                 .related(SingleRelationship::BlockContainer)
