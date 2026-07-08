@@ -108,15 +108,32 @@ fn resolve_length_with_context(
             Subpixel::from_f32(v * lh)
         }
 
-        // Font-metric-dependent lengths — require glyph measurement (not yet implemented)
-        LengthValue::Ex(_)
-        | LengthValue::Rex(_)
-        | LengthValue::Cap(_)
-        | LengthValue::Rcap(_)
-        | LengthValue::Ch(_)
-        | LengthValue::Rch(_)
-        | LengthValue::Ic(_)
-        | LengthValue::Ric(_) => Subpixel::ZERO,
+        // Font-metric-dependent lengths (CSS Values §5.1.3). Resolving these to 0
+        // (the old behavior) made `max-width: 50ch` — the ubiquitous readable-
+        // measure cap on text columns — collapse to `max-width: 0`, zeroing the
+        // element and its subtree. `ch` is the advance of the "0" glyph, measured
+        // from the element's own font; the rest use the spec's em-based fallbacks
+        // (`ch`/`ex` = 0.5em, `cap` ≈ 0.7em cap-height, `ic` = 1em) when a precise
+        // metric isn't (yet) measured here.
+        LengthValue::Ch(v) => {
+            let fs = query_font_size(font_ctx);
+            let adv = font_ctx
+                .measure_text("0", None)
+                .map(|m| m.width)
+                .filter(|w| *w > 0.0)
+                .unwrap_or(0.5 * fs);
+            Subpixel::from_f32(v * adv)
+        }
+        LengthValue::Ex(v) => Subpixel::from_f32(v * 0.5 * query_font_size(font_ctx)),
+        LengthValue::Cap(v) => Subpixel::from_f32(v * 0.7 * query_font_size(font_ctx)),
+        LengthValue::Ic(v) => Subpixel::from_f32(v * query_font_size(font_ctx)),
+        // Root-font-relative variants: em-based fallback against the root font
+        // size (no root glyph measurement here).
+        LengthValue::Rch(v) | LengthValue::Rex(v) => {
+            Subpixel::from_f32(v * 0.5 * query_root_font_size(styler))
+        }
+        LengthValue::Rcap(v) => Subpixel::from_f32(v * 0.7 * query_root_font_size(styler)),
+        LengthValue::Ric(v) => Subpixel::from_f32(v * query_root_font_size(styler)),
 
         // Viewport-relative lengths (1 unit = 1% of viewport dimension). Each
         // records a dependency on the viewport axis it reads, so a resize
